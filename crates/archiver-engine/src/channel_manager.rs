@@ -5104,7 +5104,7 @@ mod pva_mapping_tests {
     fn empty_untyped_string_array_is_typed_by_the_introspection() {
         let canonical = FieldDesc::Structure {
             struct_id: "epics:nt/NTScalarArray:1.0".into(),
-            fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::String))],
+            fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::String))].into(),
         };
         let wrap = |items: Vec<ScalarValue>| {
             let mut root = PvStructure::new("epics:nt/NTScalarArray:1.0");
@@ -5456,7 +5456,8 @@ mod pva_mapping_tests {
                     struct_id: String::new(),
                     variants: union_variants.clone(),
                 },
-            )],
+            )]
+            .into(),
         };
 
         // Build the runtime value: union currently holds the
