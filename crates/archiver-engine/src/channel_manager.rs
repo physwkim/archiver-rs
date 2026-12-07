@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use dashmap::DashMap;
 use epics_rs::base::server::snapshot::DbrClass;
 use epics_rs::base::types::{DbFieldType, EpicsValue};
+use epics_rs::ca::CaError;
 use epics_rs::ca::client::{CaChannel, CaClient, ConnectionEvent};
 use epics_rs::pva::client_native::PvaClient;
 use epics_rs::pva::client_native::ops_v2::MonitorConnEvent;
@@ -29,6 +30,8 @@ const CA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CA_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Delay before retrying a failed CA subscription.
 const CA_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Bound on a scan-mode CA get.
+const CA_GET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest a caller of `ChannelManager::stop_and_finalize` waits for a
 /// PV's stop transition before it gets an error. The transition itself
 /// is not bounded: it sets the registry status when the PV's tasks
@@ -1442,10 +1445,12 @@ impl ChannelManager {
                 "channel not connected within {timeout:?}"
             )));
         }
-        match tokio::time::timeout(timeout, channel.get()).await {
-            Ok(Ok((_dbr_type, val))) => Some(Ok(epics_value_to_archiver(dbr_type, &val))),
-            Ok(Err(e)) => Some(Err(anyhow::anyhow!("CA get failed: {e}"))),
-            Err(_) => Some(Err(anyhow::anyhow!("CA get timed out after {timeout:?}"))),
+        match channel.get_with_timeout(timeout).await {
+            Ok((_dbr_type, val)) => Some(Ok(epics_value_to_archiver(dbr_type, &val))),
+            Err(CaError::Timeout) => {
+                Some(Err(anyhow::anyhow!("CA get timed out after {timeout:?}")))
+            }
+            Err(e) => Some(Err(anyhow::anyhow!("CA get failed: {e}"))),
         }
     }
 
@@ -1497,25 +1502,23 @@ async fn refresh_ctrl_metadata(
     // `metadata_fetch_failures` so operators can spot PVs that never get
     // PREC/EGU populated.
     const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-    let snapshot = match tokio::time::timeout(
-        FETCH_TIMEOUT,
-        channel.get_with_metadata(DbrClass::Ctrl),
-    )
-    .await
+    let snapshot = match channel
+        .get_with_metadata(DbrClass::Ctrl, FETCH_TIMEOUT)
+        .await
     {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            counters
-                .metadata_fetch_failures
-                .fetch_add(1, Ordering::Relaxed);
-            debug!(pv = pv_name, "Ctrl metadata fetch failed: {e}");
-            return;
-        }
-        Err(_) => {
+        Ok(s) => s,
+        Err(CaError::Timeout) => {
             counters
                 .metadata_fetch_failures
                 .fetch_add(1, Ordering::Relaxed);
             debug!(pv = pv_name, "Ctrl metadata fetch timed out");
+            return;
+        }
+        Err(e) => {
+            counters
+                .metadata_fetch_failures
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(pv = pv_name, "Ctrl metadata fetch failed: {e}");
             return;
         }
     };
@@ -2842,7 +2845,7 @@ async fn scan_loop(
 
         let got = tokio::select! {
             _ = cancel_token.cancelled() => return,
-            r = channel.get() => r,
+            r = channel.get_with_timeout(CA_GET_TIMEOUT) => r,
         };
         match got {
             Ok((_dbr_type, epics_val)) => {
