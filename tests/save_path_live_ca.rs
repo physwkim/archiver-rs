@@ -113,7 +113,7 @@ impl Stack {
             .await
             .expect("writer connects");
         ch.put_with_timeout(
-            &EpicsValue::DoubleArray(vec![0.0; NELM as usize]),
+            &EpicsValue::DoubleArray(vec![0.0; NELM as usize].into()),
             CA_TIMEOUT,
         )
         .await
@@ -201,7 +201,7 @@ async fn ca_waveform_samples_land_as_waveform_double() {
     // archiver's monitor sees it as a DoubleArray event.
     let arrays: Vec<Vec<f64>> = vec![vec![1.0, 2.0, 3.0], vec![5.0], vec![7.0, 8.0, 9.0]];
     for a in &arrays {
-        s.ch.put_with_timeout(&EpicsValue::DoubleArray(a.clone()), CA_TIMEOUT)
+        s.ch.put_with_timeout(&EpicsValue::DoubleArray(a.clone().into()), CA_TIMEOUT)
             .await
             .expect("caput");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -292,7 +292,7 @@ async fn resume_does_not_re_store_the_current_value() {
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     wait_on_disk(&s, t0, &first).await;
@@ -311,7 +311,7 @@ async fn resume_does_not_re_store_the_current_value() {
     }
 
     let second = vec![4.0, 5.0, 6.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(second.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(second.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     let got = wait_on_disk(&s, t0, &second).await;
@@ -338,7 +338,7 @@ async fn restart_does_not_re_store_the_committed_value() {
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     wait_on_disk(&s, t0, &first).await;
@@ -389,7 +389,7 @@ async fn restart_does_not_re_store_the_committed_value() {
     }
 
     let second = vec![4.0, 5.0, 6.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(second.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(second.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     let got = wait_on_disk(&s, t0, &second).await;
@@ -420,9 +420,12 @@ async fn restart_does_not_re_store_the_committed_value() {
 async fn shutdown_stops_producers_and_refuses_new_starts() {
     let s = Stack::start().await;
     s.archive().await;
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0]), CA_TIMEOUT)
-        .await
-        .expect("caput");
+    s.ch.put_with_timeout(
+        &EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()),
+        CA_TIMEOUT,
+    )
+    .await
+    .expect("caput");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while counters(&s.mgr, PV).events_received < 2 {
         assert!(
@@ -437,9 +440,12 @@ async fn shutdown_stops_producers_and_refuses_new_starts() {
         .expect("producers stop");
 
     let before = counters(&s.mgr, PV).events_received;
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(vec![4.0, 5.0, 6.0]), CA_TIMEOUT)
-        .await
-        .expect("caput after shutdown");
+    s.ch.put_with_timeout(
+        &EpicsValue::DoubleArray(vec![4.0, 5.0, 6.0].into()),
+        CA_TIMEOUT,
+    )
+    .await
+    .expect("caput after shutdown");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         counters(&s.mgr, PV).events_received,
@@ -549,7 +555,7 @@ async fn paused_pv_stays_in_the_counters_reports() {
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     wait_on_disk(&s, t0, &first).await;
@@ -664,7 +670,7 @@ async fn stop_restarted(
 /// The record's TIME once `value` is its processed current value: two
 /// consecutive DBR_TIME gets agree on it.
 async fn record_time_of(ch: &CaChannel, value: &[f64]) -> SystemTime {
-    let want = EpicsValue::DoubleArray(value.to_vec());
+    let want = EpicsValue::DoubleArray(value.into());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut seen: Option<SystemTime> = None;
     loop {
@@ -697,7 +703,7 @@ async fn restart_with_a_registry_behind_the_store_does_not_re_store_the_value() 
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     wait_on_disk(&s, t0, &first).await;
@@ -714,7 +720,7 @@ async fn restart_with_a_registry_behind_the_store_does_not_re_store_the_value() 
 
     let (mgr2, pool2, pool2_shutdown) = restart(&s, behind).await;
     let second = vec![4.0, 5.0, 6.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(second.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(second.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     let got = wait_on_disk(&s, t0, &second).await;
@@ -743,7 +749,7 @@ async fn restart_with_a_registry_ahead_of_the_store_stores_the_current_value() {
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(first.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     wait_on_disk(&s, t0, &first).await;
@@ -755,7 +761,7 @@ async fn restart_with_a_registry_ahead_of_the_store_stores_the_current_value() {
     // claims the new value is on disk, as it does after losing the
     // bytes.
     let lost = vec![4.0, 5.0, 6.0];
-    s.ch.put_with_timeout(&EpicsValue::DoubleArray(lost.clone()), CA_TIMEOUT)
+    s.ch.put_with_timeout(&EpicsValue::DoubleArray(lost.clone().into()), CA_TIMEOUT)
         .await
         .expect("caput");
     let lost_ts = record_time_of(&s.ch, &lost).await;
