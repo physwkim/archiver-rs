@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.4.3 — 2026-12-07
+
+Builds against `epics-rs` 0.37.0 (from 0.28.1). Archiving, stored data and
+the REST API are unchanged.
+
+### Changed
+
+- The pinned toolchain moves to 1.99.1 and `rust-version` to 1.98, the
+  oldest toolchain that builds `epics-rs` 0.37.0; `async-trait` moves to
+  0.1.92, whose generated code passes that toolchain's clippy.
+- The custom-request PVA path (PVs archived with extra fields) monitors
+  through `pvmonitor_events`, which replaces the deprecated call; it takes
+  data events only, as before.
+
 ## v0.4.2 — 2026-09-03
 
 Write-path integrity release. Nine review rounds over the data-saving
