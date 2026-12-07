@@ -9,7 +9,7 @@ use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::CaError;
 use epics_rs::ca::client::{CaChannel, CaClient, ConnectionEvent};
 use epics_rs::pva::client_native::PvaClient;
-use epics_rs::pva::client_native::ops_v2::MonitorConnEvent;
+use epics_rs::pva::client_native::ops_v2::{MonitorConnEvent, MonitorEvent, MonitorEventMask};
 use epics_rs::pva::proto::ByteOrder;
 use epics_rs::pva::pvdata::encode::{encode_pv_field, encode_type_desc};
 use epics_rs::pva::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue, TypedScalarArray};
@@ -1595,7 +1595,7 @@ async fn refresh_ctrl_metadata(
 
 /// Body shared by the two PVA monitor callback variants
 /// (`pvmonitor_handle` takes `(FieldDesc, PvField)`,
-/// `pvmonitor_with_request` takes `(PvField)`). Lifted out so we
+/// `pvmonitor_events` takes a `MonitorEvent`). Lifted out so we
 /// can write the once-per-event logic in one place.
 ///
 /// `canonical_desc` is the channel-INIT introspection descriptor —
@@ -1747,7 +1747,7 @@ async fn monitor_loop_pva(
     };
 
     // Subscribe loop with retry. The custom-request path uses
-    // `pvmonitor_with_request` (no SubscriptionHandle) inside a
+    // `pvmonitor_events` (no SubscriptionHandle) inside a
     // tokio::select! so cancellation drops the future cleanly; the
     // empty-request path keeps the SubscriptionHandle form and
     // watches its reactor task through `SubscriptionEnd`. Both paths
@@ -1755,10 +1755,10 @@ async fn monitor_loop_pva(
     // than our own cancel waits `CA_RETRY_DELAY` and re-subscribes.
     loop {
         if let Some(ref req) = request_expr {
-            // Custom-request path: 1-arg callback. `pvmonitor_with_request`
-            // does not surface the channel's FieldDesc per event, so we
-            // pre-fetch it once via `pvinfo` and reuse the Arc across
-            // every event in this subscription generation. A failed
+            // Custom-request path. The FieldDesc a `MonitorEvent::Data`
+            // carries is the request's projection, not the channel's, so
+            // we pre-fetch the channel's once via `pvinfo` and reuse the
+            // Arc across every event in this subscription generation. A failed
             // pvinfo aborts this subscribe attempt and retries — the
             // archiver invariant is that every V4 sample on disk
             // carries the channel-INIT descriptor, so degrading to
@@ -1791,9 +1791,18 @@ async fn monitor_loop_pva(
             let extras_cb = extras.clone();
             let extras_paths_cb = extras_paths.clone();
             let canonical_cb = canonical.clone();
-            let cb = move |field: &PvField| {
+            // Connection events are masked and Finished ignored: this
+            // path's disconnects come from `pva_state_watchdog`.
+            let mask = MonitorEventMask {
+                mask_connected: true,
+                mask_disconnected: true,
+            };
+            let cb = move |event: MonitorEvent| {
+                let MonitorEvent::Data { value, .. } = event else {
+                    return;
+                };
                 pva_handle_event(
-                    field,
+                    &value,
                     &canonical_cb,
                     &pv_name_cb,
                     dbr_type,
@@ -1811,16 +1820,16 @@ async fn monitor_loop_pva(
                     debug!(pv = pv_name, "PVA monitor (custom request) cancelled");
                     return;
                 }
-                res = pva_client.pvmonitor_with_request(&pv_name, req, cb) => {
+                res = pva_client.pvmonitor_events(&pv_name, Some(req), mask, cb) => {
                     match res {
                         Ok(()) => {
-                            debug!(pv = pv_name, "PVA pvmonitor_with_request returned Ok; resubscribing");
+                            debug!(pv = pv_name, "PVA pvmonitor_events returned Ok; resubscribing");
                         }
                         Err(e) => {
                             counters
                                 .transient_error_count
                                 .fetch_add(1, Ordering::Relaxed);
-                            warn!(pv = pv_name, "PVA pvmonitor_with_request failed: {e}; retrying");
+                            warn!(pv = pv_name, "PVA pvmonitor_events failed: {e}; retrying");
                         }
                     }
                     tokio::select! {
