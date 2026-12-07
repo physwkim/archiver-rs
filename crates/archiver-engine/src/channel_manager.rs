@@ -3638,12 +3638,12 @@ fn epics_value_to_archiver(dbr_type: ArchDbType, val: &EpicsValue) -> ArchiverVa
         EpicsValue::ShortArray(v) => {
             ArchiverValue::VectorShort(v.iter().map(|x| *x as i32).collect())
         }
-        EpicsValue::FloatArray(v) => ArchiverValue::VectorFloat(v.clone()),
+        EpicsValue::FloatArray(v) => ArchiverValue::VectorFloat(v.to_vec()),
         EpicsValue::EnumArray(v) => {
             ArchiverValue::VectorEnum(v.iter().map(|x| *x as i32).collect())
         }
-        EpicsValue::DoubleArray(v) => ArchiverValue::VectorDouble(v.clone()),
-        EpicsValue::LongArray(v) => ArchiverValue::VectorInt(v.clone()),
+        EpicsValue::DoubleArray(v) => ArchiverValue::VectorDouble(v.to_vec()),
+        EpicsValue::LongArray(v) => ArchiverValue::VectorInt(v.to_vec()),
         EpicsValue::Int64Array(v) => {
             ArchiverValue::VectorInt(v.iter().map(|x| *x as i32).collect())
         }
@@ -3656,8 +3656,8 @@ fn epics_value_to_archiver(dbr_type: ArchDbType, val: &EpicsValue) -> ArchiverVa
         EpicsValue::UShortArray(v) => {
             ArchiverValue::VectorShort(v.iter().map(|x| *x as i32).collect())
         }
-        EpicsValue::CharArray(v) => ArchiverValue::VectorChar(v.clone()),
-        EpicsValue::UCharArray(v) => ArchiverValue::VectorChar(v.clone()),
+        EpicsValue::CharArray(v) => ArchiverValue::VectorChar(v.to_vec()),
+        EpicsValue::UCharArray(v) => ArchiverValue::VectorChar(v.to_vec()),
         EpicsValue::StringArray(v) => {
             ArchiverValue::VectorString(v.iter().map(|s| s.to_string()).collect())
         }
@@ -3696,7 +3696,7 @@ mod ca_value_tests {
         assert_eq!(
             epics_value_to_archiver(
                 ArchDbType::WaveformDouble,
-                &EpicsValue::DoubleArray(vec![1.0, 2.0])
+                &EpicsValue::DoubleArray(vec![1.0, 2.0].into())
             ),
             ArchiverValue::VectorDouble(vec![1.0, 2.0])
         );
@@ -3704,7 +3704,7 @@ mod ca_value_tests {
         assert_eq!(
             epics_value_to_archiver(
                 ArchDbType::ScalarDouble,
-                &EpicsValue::DoubleArray(vec![1.0])
+                &EpicsValue::DoubleArray(vec![1.0].into())
             )
             .db_type(),
             ArchDbType::WaveformDouble
