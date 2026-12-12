@@ -1915,6 +1915,7 @@ async fn monitor_loop_pva(
                         }
                         debug!(pv = pv_name_ev, "PVA monitor connection lost");
                     }
+                    _ => {}
                 }
             };
             // Safe to drop mid-call: its only await is the channel
