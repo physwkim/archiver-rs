@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.0 — 2026-12-12
+
+Builds against `epics-rs` 0.38.0 (from 0.37.0). Archiving, stored data and
+the REST API are unchanged.
+
+### Changed
+
+- `archiver-api`'s `pva` functions take and return `epics-rs` types
+  (`SharedSource`, `PvaServer`), which are now 0.38's: a breaking change
+  for code that calls them, hence the minor bump.
+
 ## v0.4.3 — 2026-12-07
 
 Builds against `epics-rs` 0.37.0 (from 0.28.1). Archiving, stored data and
