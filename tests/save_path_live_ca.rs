@@ -27,7 +27,8 @@ use epics_rs::ca::client::{CaChannel, CaClient};
 use epics_rs::ca::server::CaServer;
 use epics_rs::pva::client_native::PvaClient;
 
-const PV: &str = "SMOKE:CA:WF";
+// Each test declares its own waveform `PV`; the two other names are used by
+// one test each.
 const OTHER_PV: &str = "SMOKE:CA:OTHER";
 /// Not served by the in-process server: its channels never connect.
 const MISSING_PV: &str = "SMOKE:CA:MISSING";
@@ -89,10 +90,11 @@ async fn manager(
 }
 
 /// In-process CA server, archiver manager, write pool, and a writer
-/// client connected to `PV` (seeded once so the record carries a real
+/// client connected to `pv` (seeded once so the record carries a real
 /// timestamp: a never-processed record reports TIME = 0, which the
 /// drift filter rejects).
 struct Stack {
+    pv: &'static str,
     _dir: tempfile::TempDir,
     storage: Arc<dyn StoragePlugin>,
     registry: Arc<PvRegistry>,
@@ -108,15 +110,15 @@ struct Stack {
 }
 
 impl Stack {
-    async fn start() -> Self {
-        let mut s = Self::start_without_pool().await;
+    async fn start(pv: &'static str) -> Self {
+        let mut s = Self::start_without_pool(pv).await;
         s.start_pool();
         s
     }
 
     /// Everything but the write pool: the samples the producers queue
     /// stay in the channel until `start_pool`.
-    async fn start_without_pool() -> Self {
+    async fn start_without_pool(pv: &'static str) -> Self {
         // Quiet unless RUST_LOG is set (e.g. archiver_engine=debug).
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -133,7 +135,7 @@ impl Stack {
         loopback_env();
         let server = CaServer::builder()
             .port(0)
-            .record(PV, WaveformRecord::new(NELM, DbFieldType::Double))
+            .record(pv, WaveformRecord::new(NELM, DbFieldType::Double))
             .record(OTHER_PV, WaveformRecord::new(1, DbFieldType::Double))
             .build()
             .await
@@ -148,7 +150,7 @@ impl Stack {
         let (pool_shutdown, _) = tokio::sync::watch::channel(false);
 
         let writer = ca_client(port).await;
-        let ch = writer.create_channel(PV);
+        let ch = writer.create_channel(pv);
         ch.wait_connected(Duration::from_secs(10))
             .await
             .expect("writer connects");
@@ -160,6 +162,7 @@ impl Stack {
         .expect("seed caput");
 
         Self {
+            pv,
             _dir: dir,
             storage,
             registry,
@@ -192,17 +195,17 @@ impl Stack {
         )));
     }
 
-    /// Start archiving `PV` and wait for the connect-time event, so the
+    /// Start archiving the PV and wait for the connect-time event, so the
     /// seed value is the first sample stored and the puts that follow
     /// are ordered after it. A put that lands before the subscription's
     /// initial snapshot would be the connect-time event instead.
     async fn archive(&self) {
         self.mgr
-            .archive_pv(PV, &SampleMode::Monitor, Protocol::Ca)
+            .archive_pv(self.pv, &SampleMode::Monitor, Protocol::Ca)
             .await
             .expect("archive_pv over CA");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while counters(&self.mgr, PV).events_received == 0 {
+        while counters(&self.mgr, self.pv).events_received == 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "connect-time event never delivered"
@@ -229,7 +232,8 @@ impl Stack {
 /// event; it must still be stored as a one-element waveform.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ca_waveform_samples_land_as_waveform_double() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:LAND";
+    let s = Stack::start(PV).await;
 
     let t0 = SystemTime::now();
     s.archive().await;
@@ -252,7 +256,7 @@ async fn ca_waveform_samples_land_as_waveform_double() {
     let to = t0 + Duration::from_secs(3600);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let stored = loop {
-        let mut stream = query_data(&*s.storage, PV, from, to, None)
+        let mut stream = query_data(&*s.storage, s.pv, from, to, None)
             .await
             .expect("query_data");
         let mut got: Vec<Vec<f64>> = Vec::new();
@@ -287,11 +291,11 @@ async fn ca_waveform_samples_land_as_waveform_double() {
     s.finish().await;
 }
 
-/// Every `VectorDouble` sample on disk for `PV`, in stream order.
+/// Every `VectorDouble` sample on disk for the PV, in stream order.
 async fn stored_arrays(s: &Stack, t0: SystemTime) -> Vec<Vec<f64>> {
     let from = t0 - Duration::from_secs(3600);
     let to = t0 + Duration::from_secs(3600);
-    let mut stream = query_data(&*s.storage, PV, from, to, None)
+    let mut stream = query_data(&*s.storage, s.pv, from, to, None)
         .await
         .expect("query_data");
     let mut got = Vec::new();
@@ -316,7 +320,7 @@ async fn wait_on_disk(s: &Stack, t0: SystemTime, want: &[f64]) -> Vec<Vec<f64>> 
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for {want:?} on disk; have {got:?}; counters {:?}",
-            counters(&s.mgr, PV)
+            counters(&s.mgr, s.pv)
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -329,7 +333,8 @@ async fn wait_on_disk(s: &Stack, t0: SystemTime, want: &[f64]) -> Vec<Vec<f64>> 
 /// time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_does_not_re_store_the_current_value() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:RESUME";
+    let s = Stack::start(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
@@ -375,7 +380,8 @@ async fn resume_does_not_re_store_the_current_value() {
 /// not stored again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_does_not_re_store_the_committed_value() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:RESTART";
+    let s = Stack::start(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
@@ -459,7 +465,8 @@ async fn restart_does_not_re_store_the_committed_value() {
 /// shutdown returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_stops_producers_and_refuses_new_starts() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:SHUTDOWN";
+    let s = Stack::start(PV).await;
     s.archive().await;
     s.ch.put_with_timeout(
         &EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()),
@@ -512,7 +519,8 @@ async fn shutdown_stops_producers_and_refuses_new_starts() {
 /// delete) act on the whole data set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_waits_for_the_queued_sample_to_land() {
-    let mut s = Stack::start_without_pool().await;
+    const PV: &str = "SMOKE:CA:PAUSEWAIT";
+    let mut s = Stack::start_without_pool(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
 
@@ -557,7 +565,8 @@ async fn pause_waits_for_the_queued_sample_to_land() {
 /// `pause_pv` returns at once instead of after the wait's bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_returns_promptly_while_producers_wait_to_connect() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:PAUSECONNECT";
+    let s = Stack::start(PV).await;
     s.registry
         .register_pv(
             MISSING_PV,
@@ -592,7 +601,8 @@ async fn pause_returns_promptly_while_producers_wait_to_connect() {
 /// and event-rate reports still show it. `destroy_pv` is what removes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paused_pv_stays_in_the_counters_reports() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:COUNTERS";
+    let s = Stack::start(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
@@ -621,7 +631,8 @@ async fn paused_pv_stays_in_the_counters_reports() {
 /// is gone; the queued sample lands and the status follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abandoned_pause_still_completes() {
-    let mut s = Stack::start_without_pool().await;
+    const PV: &str = "SMOKE:CA:ABANDONED";
+    let mut s = Stack::start_without_pool(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
 
@@ -685,7 +696,7 @@ async fn restart(
     ));
     assert_eq!(mgr2.restore_from_registry().await.unwrap(), 1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while counters(&mgr2, PV).events_received == 0 {
+    while counters(&mgr2, s.pv).events_received == 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
             "restored monitor never delivered"
@@ -696,11 +707,12 @@ async fn restart(
 }
 
 async fn stop_restarted(
+    pv: &str,
     mgr2: ChannelManager,
     pool2: tokio::task::JoinHandle<()>,
     pool2_shutdown: tokio::sync::watch::Sender<bool>,
 ) {
-    mgr2.stop_pv(PV).await.unwrap();
+    mgr2.stop_pv(pv).await.unwrap();
     pool2_shutdown.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(10), pool2)
         .await
@@ -740,7 +752,8 @@ async fn record_time_of(ch: &CaChannel, value: &[f64]) -> SystemTime {
 /// at all is the extreme of that lag.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_with_a_registry_behind_the_store_does_not_re_store_the_value() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:BEHIND";
+    let s = Stack::start(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
@@ -774,7 +787,7 @@ async fn restart_with_a_registry_behind_the_store_does_not_re_store_the_value() 
     assert_eq!(c.timestamp_drops, 1, "{c:?}");
     assert_eq!(c.events_stored, 1, "{c:?}");
 
-    stop_restarted(mgr2, pool2, pool2_shutdown).await;
+    stop_restarted(PV, mgr2, pool2, pool2_shutdown).await;
     s.finish().await;
 }
 
@@ -786,7 +799,8 @@ async fn restart_with_a_registry_behind_the_store_does_not_re_store_the_value() 
 /// registry's claim that it is already on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_with_a_registry_ahead_of_the_store_stores_the_current_value() {
-    let s = Stack::start().await;
+    const PV: &str = "SMOKE:CA:AHEAD";
+    let s = Stack::start(PV).await;
     let t0 = SystemTime::now();
     s.archive().await;
     let first = vec![1.0, 2.0, 3.0];
@@ -816,6 +830,6 @@ async fn restart_with_a_registry_ahead_of_the_store_stores_the_current_value() {
     assert_eq!(c.timestamp_drops, 0, "{c:?}");
     assert_eq!(c.events_stored, 1, "{c:?}");
 
-    stop_restarted(mgr2, pool2, pool2_shutdown).await;
+    stop_restarted(PV, mgr2, pool2, pool2_shutdown).await;
     s.finish().await;
 }
