@@ -3,11 +3,11 @@
 //! sharded write pool → PlainPB on disk + on-disk SQLite registry →
 //! read-back through `query_data`.
 //!
-//! The archiver's own `CaClient` is built from the environment, so the
-//! server is reached through `EPICS_CA_ADDR_LIST`. Sets process env;
-//! run under nextest (one process per test).
+//! Each test hands the manager a `CaClient` whose search list is its own
+//! server.
 
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 
 use archiver_core::registry::{Protocol, PvRegistry, PvStatus, SampleMode};
@@ -25,6 +25,7 @@ use epics_rs::base::server::snapshot::DbrClass;
 use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::client::{CaChannel, CaClient};
 use epics_rs::ca::server::CaServer;
+use epics_rs::pva::client_native::PvaClient;
 
 const PV: &str = "SMOKE:CA:WF";
 const OTHER_PV: &str = "SMOKE:CA:OTHER";
@@ -41,6 +42,52 @@ fn counters(mgr: &ChannelManager, pv: &str) -> PvCountersSnapshot {
         .expect("counters for PV")
 }
 
+/// Keep CA traffic off the LAN. The server takes its interfaces and
+/// beacon destinations only from the environment. The values are the
+/// same for every test and written once, before any server or client
+/// reads them.
+fn loopback_env() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        for (name, value) in [
+            ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_CA_NAME_SERVERS", ""),
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ] {
+            // SAFETY: every test passes through this `Once` before it
+            // creates anything that reads the environment.
+            unsafe { std::env::set_var(name, value) };
+        }
+    });
+}
+
+/// A CA client searching only the test's own server.
+async fn ca_client(port: u16) -> CaClient {
+    let client = CaClient::new().await.expect("CA client");
+    client.set_address_list(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+    client
+}
+
+async fn manager(
+    registry: Arc<PvRegistry>,
+    port: u16,
+) -> (ChannelManager, tokio::sync::mpsc::Receiver<PvSample>) {
+    ChannelManager::new_with_clients(
+        registry,
+        None,
+        30 * 60,
+        ca_client(port).await,
+        PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(Vec::new())
+            .name_servers(Vec::new())
+            .build(),
+    )
+}
+
 /// In-process CA server, archiver manager, write pool, and a writer
 /// client connected to `PV` (seeded once so the record carries a real
 /// timestamp: a never-processed record reports TIME = 0, which the
@@ -55,6 +102,7 @@ struct Stack {
     pool: Option<tokio::task::JoinHandle<()>>,
     pool_shutdown: tokio::sync::watch::Sender<bool>,
     server_task: tokio::task::JoinHandle<()>,
+    port: u16,
     _writer: CaClient,
     ch: CaChannel,
 }
@@ -82,6 +130,7 @@ impl Stack {
         ));
         let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
 
+        loopback_env();
         let server = CaServer::builder()
             .port(0)
             .record(PV, WaveformRecord::new(NELM, DbFieldType::Double))
@@ -94,20 +143,11 @@ impl Stack {
             let _ = server.run().await;
         });
 
-        // SAFETY: nextest runs each test in its own process; nothing
-        // else reads these variables concurrently, and they are set
-        // before any CaClient snapshots its resolver configuration.
-        unsafe {
-            std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
-        }
-
-        let (mgr, rx) = ChannelManager::new(registry.clone(), None).await.unwrap();
+        let (mgr, rx) = manager(registry.clone(), port).await;
         let mgr = Arc::new(mgr);
         let (pool_shutdown, _) = tokio::sync::watch::channel(false);
 
-        let writer = CaClient::new().await.expect("writer client");
+        let writer = ca_client(port).await;
         let ch = writer.create_channel(PV);
         ch.wait_connected(Duration::from_secs(10))
             .await
@@ -128,6 +168,7 @@ impl Stack {
             pool: None,
             pool_shutdown,
             server_task,
+            port,
             _writer: writer,
             ch,
         }
@@ -362,7 +403,7 @@ async fn restart_does_not_re_store_the_committed_value() {
     tokio::time::timeout(Duration::from_secs(10), s.mgr.shutdown())
         .await
         .expect("producers stop");
-    let (mgr2, rx2) = ChannelManager::new(s.registry.clone(), None).await.unwrap();
+    let (mgr2, rx2) = manager(s.registry.clone(), s.port).await;
     let (pool2_shutdown, shutdown_rx2) = tokio::sync::watch::channel(false);
     let pool2 = tokio::spawn(run_sharded_write_pool(
         s.storage.clone(),
@@ -626,7 +667,7 @@ async fn restart(
     tokio::task::JoinHandle<()>,
     tokio::sync::watch::Sender<bool>,
 ) {
-    let (mgr2, rx2) = ChannelManager::new(registry.clone(), None).await.unwrap();
+    let (mgr2, rx2) = manager(registry.clone(), s.port).await;
     let (pool2_shutdown, shutdown_rx2) = tokio::sync::watch::channel(false);
     let pool2 = tokio::spawn(run_sharded_write_pool(
         s.storage.clone(),

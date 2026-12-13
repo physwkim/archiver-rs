@@ -3,9 +3,8 @@
 //! `ChannelManager` PVA monitor → sharded write pool → PlainPB on disk
 //! + on-disk SQLite registry → read-back through `query_data`.
 //!
-//! The archiver's own `PvaClient` is built from the environment, so the
-//! isolated server is reached through `EPICS_PVA_NAME_SERVERS`. Each test
-//! sets process env; run under nextest (one process per test).
+//! Each test hands the manager a `PvaClient` pinned to its own isolated
+//! server.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +19,7 @@ use archiver_engine::channel_manager::{
     ChannelManager, PvCountersSnapshot, ShardedWritePoolConfig, WriteLoopConfig,
     run_sharded_write_pool,
 };
+use epics_rs::ca::client::CaClient;
 use epics_rs::pva::nt::NTScalar;
 use epics_rs::pva::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
 use epics_rs::pva::server_native::{PvaServer, SharedPV, SharedSource};
@@ -98,15 +98,15 @@ impl Live {
         source.add(PV, pv.clone());
         let server = PvaServer::isolated(Arc::new(source)).expect("isolated PVA server");
 
-        // SAFETY: nextest runs each test in its own process; nothing else
-        // reads these variables concurrently.
-        unsafe {
-            std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-            std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        }
-
-        let (mgr, rx) = ChannelManager::new(registry.clone(), None).await.unwrap();
+        let ca_client = CaClient::new().await.expect("CA client");
+        ca_client.set_address_list(Vec::new());
+        let (mgr, rx) = ChannelManager::new_with_clients(
+            registry.clone(),
+            None,
+            30 * 60,
+            ca_client,
+            server.client_config(),
+        );
         let mgr = Arc::new(mgr);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let pool = tokio::spawn(run_sharded_write_pool(
