@@ -249,6 +249,10 @@ async fn test_get_data_json_post_processor() {
 
 // --- Binary search / open_seeked tests ---
 
+/// Half past an hour, so 100 samples from here share one hourly partition
+/// file whenever the test runs.
+const SEEK_BASE_SECS: u64 = 1_750_001_400;
+
 /// Write a PB file with many samples and return the file path and timestamps.
 async fn write_large_pb_file() -> (
     tempfile::TempDir,
@@ -261,7 +265,7 @@ async fn write_large_pb_file() -> (
         PlainPbStoragePlugin::new("sts", dir.path().to_path_buf(), PartitionGranularity::Hour);
 
     // Write 100 samples, 1 second apart.
-    let base_time = SystemTime::now() - Duration::from_secs(200);
+    let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(SEEK_BASE_SECS);
     for i in 0..100 {
         let ts = base_time + Duration::from_secs(i);
         let val = i as f64;
@@ -337,7 +341,7 @@ async fn test_get_data_seeked_correctness() {
         PartitionGranularity::Hour,
     ));
 
-    let base_time = SystemTime::now() - Duration::from_secs(200);
+    let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(SEEK_BASE_SECS);
     for i in 0..100 {
         let ts = base_time + Duration::from_secs(i);
         let val = i as f64;
