@@ -149,7 +149,7 @@ impl StoragePlugin for TieredStorage {
         // around a wedged NFS-backed LTS without restarting the appliance
         // (Java's namedFlags retrieval gate, 9f636c14).
         for tier in self.read_order() {
-            if crate::flags::skip_tier_for_retrieval(tier.name()) {
+            if tier.named_flags().skip_tier_for_retrieval(tier.name()) {
                 tracing::debug!(tier = tier.name(), pv, "skipping tier for retrieval");
                 continue;
             }
@@ -163,17 +163,27 @@ impl StoragePlugin for TieredStorage {
         // Try STS first (most recent), then MTS, then LTS. Honor the
         // SKIP_<NAME>_FOR_RETRIEVAL flags here too so a flag flipped for
         // outage routing affects every read path, not just `get_data`.
-        if !crate::flags::skip_tier_for_retrieval(self.sts.name())
+        if !self
+            .sts
+            .named_flags()
+            .skip_tier_for_retrieval(self.sts.name())
             && let Some(sample) = self.sts.get_last_known_event(pv).await?
         {
             return Ok(Some(sample));
         }
-        if !crate::flags::skip_tier_for_retrieval(self.mts.name())
+        if !self
+            .mts
+            .named_flags()
+            .skip_tier_for_retrieval(self.mts.name())
             && let Some(sample) = self.mts.get_last_known_event(pv).await?
         {
             return Ok(Some(sample));
         }
-        if crate::flags::skip_tier_for_retrieval(self.lts.name()) {
+        if self
+            .lts
+            .named_flags()
+            .skip_tier_for_retrieval(self.lts.name())
+        {
             return Ok(None);
         }
         self.lts.get_last_known_event(pv).await
@@ -198,17 +208,27 @@ impl StoragePlugin for TieredStorage {
         // walks its own partition list newest-first, so this preserves the
         // overall newest-first contract. Skipped tiers are silently
         // bypassed.
-        if !crate::flags::skip_tier_for_retrieval(self.sts.name())
+        if !self
+            .sts
+            .named_flags()
+            .skip_tier_for_retrieval(self.sts.name())
             && let Some(sample) = self.sts.get_last_event_before(pv, target).await?
         {
             return Ok(Some(sample));
         }
-        if !crate::flags::skip_tier_for_retrieval(self.mts.name())
+        if !self
+            .mts
+            .named_flags()
+            .skip_tier_for_retrieval(self.mts.name())
             && let Some(sample) = self.mts.get_last_event_before(pv, target).await?
         {
             return Ok(Some(sample));
         }
-        if crate::flags::skip_tier_for_retrieval(self.lts.name()) {
+        if self
+            .lts
+            .named_flags()
+            .skip_tier_for_retrieval(self.lts.name())
+        {
             return Ok(None);
         }
         self.lts.get_last_event_before(pv, target).await
@@ -341,12 +361,12 @@ mod tests {
         use crate::types::ArchiverValue;
 
         let dir = tempfile::tempdir().unwrap();
+        let flags = Arc::new(crate::flags::NamedFlags::default());
         let tier = |name: &str| {
-            Arc::new(PlainPbStoragePlugin::new(
-                name,
-                dir.path().join(name),
-                PartitionGranularity::Year,
-            ))
+            Arc::new(
+                PlainPbStoragePlugin::new(name, dir.path().join(name), PartitionGranularity::Year)
+                    .with_named_flags(flags.clone()),
+            )
         };
         let tiered = TieredStorage {
             sts: tier("STS"),
@@ -367,10 +387,9 @@ mod tests {
             .await
             .unwrap();
 
-        crate::flags::set("SKIP_STS_FOR_RETRIEVAL", true);
+        flags.set("SKIP_STS_FOR_RETRIEVAL", true);
         let read = tiered.get_last_known_event("TIER:PV").await;
         let stored = tiered.get_last_stored_event("TIER:PV").await;
-        crate::flags::set("SKIP_STS_FOR_RETRIEVAL", false);
 
         assert_eq!(read.unwrap().unwrap().timestamp, older.timestamp);
         assert_eq!(stored.unwrap().unwrap().timestamp, newer.timestamp);
