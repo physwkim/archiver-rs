@@ -3,6 +3,8 @@
 //! verifies that the local archiver merges + dedupes peer samples with its
 //! local stream.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -20,7 +22,6 @@ use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::traits::{AppendMeta, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
-use archiver_engine::channel_manager::ChannelManager;
 use archiver_proto::epics_event;
 
 /// Build a getData.raw response body with the given samples. Same on-the-wire
@@ -151,7 +152,7 @@ async fn failover_merges_and_dedupes_peer_samples() {
     );
     let (peer_url, _peer_task) = start_fake_peer(peer_body).await;
 
-    let (channel_mgr, _rx) = ChannelManager::new(registry.clone(), None).await.unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
     let repo = Arc::new(RegistryRepository::new(registry.clone()));
     let archiver = Arc::new(ChannelArchiverControl::new(channel_mgr));
@@ -235,7 +236,7 @@ async fn failover_tolerates_unreachable_peer() {
         .unwrap();
     storage.flush_writes().await.unwrap();
 
-    let (channel_mgr, _rx) = ChannelManager::new(registry.clone(), None).await.unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
     let repo = Arc::new(RegistryRepository::new(registry.clone()));
     let archiver = Arc::new(ChannelArchiverControl::new(channel_mgr));

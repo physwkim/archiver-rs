@@ -6,6 +6,8 @@
 //! Each test hands the manager a `PvaClient` pinned to its own isolated
 //! server.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +21,6 @@ use archiver_engine::channel_manager::{
     ChannelManager, PvCountersSnapshot, ShardedWritePoolConfig, WriteLoopConfig,
     run_sharded_write_pool,
 };
-use epics_rs::ca::client::CaClient;
 use epics_rs::pva::nt::NTScalar;
 use epics_rs::pva::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
 use epics_rs::pva::server_native::{PvaServer, SharedPV, SharedSource};
@@ -97,15 +98,8 @@ impl Live {
         source.add(name, pv.clone());
         let server = PvaServer::isolated(Arc::new(source)).expect("isolated PVA server");
 
-        let ca_client = CaClient::new().await.expect("CA client");
-        ca_client.set_address_list(Vec::new());
-        let (mgr, rx) = ChannelManager::new_with_clients(
-            registry.clone(),
-            None,
-            30 * 60,
-            ca_client,
-            server.client_config(),
-        );
+        let (mgr, rx) =
+            common::manager(registry.clone(), Vec::new(), Some(server.client_config())).await;
         let mgr = Arc::new(mgr);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let pool = tokio::spawn(run_sharded_write_pool(
@@ -373,6 +367,7 @@ async fn library_pvmonitor_handle_finishes_on_server_close() {
     use epics_rs::pva::client_native::ops_v2::MonitorConnEvent;
     use std::sync::Mutex;
 
+    common::loopback_env();
     let t0 = SystemTime::now();
     let pv = SharedPV::build_readonly();
     pv.open(nt_desc(), nt_double(0.0, t0)).unwrap();

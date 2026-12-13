@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -14,7 +16,6 @@ use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::plainpb::reader::PbFileReader;
 use archiver_core::storage::traits::{EventStream, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
-use archiver_engine::channel_manager::ChannelManager;
 
 /// Build a test app with sample data pre-populated in storage.
 async fn build_retrieval_app() -> (axum::Router, SystemTime, SystemTime, tempfile::TempDir) {
@@ -49,7 +50,7 @@ async fn build_retrieval_app() -> (axum::Router, SystemTime, SystemTime, tempfil
     let data_start = base_time;
     let data_end = base_time + Duration::from_secs(19);
 
-    let (channel_mgr, _rx) = ChannelManager::new(registry.clone(), None).await.unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let repo = Arc::new(RegistryRepository::new(registry));
     let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
     let state = AppState {

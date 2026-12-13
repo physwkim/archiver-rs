@@ -6,8 +6,10 @@
 //! Each test hands the manager a `CaClient` whose search list is its own
 //! server.
 
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use archiver_core::registry::{Protocol, PvRegistry, PvStatus, SampleMode};
@@ -25,7 +27,6 @@ use epics_rs::base::server::snapshot::DbrClass;
 use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::client::{CaChannel, CaClient};
 use epics_rs::ca::server::CaServer;
-use epics_rs::pva::client_native::PvaClient;
 
 // Each test declares its own waveform `PV`; the two other names are used by
 // one test each.
@@ -35,58 +36,16 @@ const MISSING_PV: &str = "SMOKE:CA:MISSING";
 const NELM: i32 = 3;
 const CA_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn loopback(port: u16) -> Vec<SocketAddr> {
+    vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
+}
+
 fn counters(mgr: &ChannelManager, pv: &str) -> PvCountersSnapshot {
     mgr.all_pv_counters()
         .into_iter()
         .find(|(n, _)| n == pv)
         .map(|(_, c)| c)
         .expect("counters for PV")
-}
-
-/// Keep CA traffic off the LAN. The server takes its interfaces and
-/// beacon destinations only from the environment. The values are the
-/// same for every test and written once, before any server or client
-/// reads them.
-fn loopback_env() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        for (name, value) in [
-            ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
-            ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_CA_NAME_SERVERS", ""),
-            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
-            ("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1"),
-            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
-        ] {
-            // SAFETY: every test passes through this `Once` before it
-            // creates anything that reads the environment.
-            unsafe { std::env::set_var(name, value) };
-        }
-    });
-}
-
-/// A CA client searching only the test's own server.
-async fn ca_client(port: u16) -> CaClient {
-    let client = CaClient::new().await.expect("CA client");
-    client.set_address_list(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
-    client
-}
-
-async fn manager(
-    registry: Arc<PvRegistry>,
-    port: u16,
-) -> (ChannelManager, tokio::sync::mpsc::Receiver<PvSample>) {
-    ChannelManager::new_with_clients(
-        registry,
-        None,
-        30 * 60,
-        ca_client(port).await,
-        PvaClient::builder()
-            .auto_addr_list(false)
-            .addr_list(Vec::new())
-            .name_servers(Vec::new())
-            .build(),
-    )
 }
 
 /// In-process CA server, archiver manager, write pool, and a writer
@@ -132,7 +91,7 @@ impl Stack {
         ));
         let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
 
-        loopback_env();
+        common::loopback_env();
         let server = CaServer::builder()
             .port(0)
             .record(pv, WaveformRecord::new(NELM, DbFieldType::Double))
@@ -145,11 +104,11 @@ impl Stack {
             let _ = server.run().await;
         });
 
-        let (mgr, rx) = manager(registry.clone(), port).await;
+        let (mgr, rx) = common::manager(registry.clone(), loopback(port), None).await;
         let mgr = Arc::new(mgr);
         let (pool_shutdown, _) = tokio::sync::watch::channel(false);
 
-        let writer = ca_client(port).await;
+        let writer = common::ca_client(loopback(port)).await;
         let ch = writer.create_channel(pv);
         ch.wait_connected(Duration::from_secs(10))
             .await
@@ -409,7 +368,7 @@ async fn restart_does_not_re_store_the_committed_value() {
     tokio::time::timeout(Duration::from_secs(10), s.mgr.shutdown())
         .await
         .expect("producers stop");
-    let (mgr2, rx2) = manager(s.registry.clone(), s.port).await;
+    let (mgr2, rx2) = common::manager(s.registry.clone(), loopback(s.port), None).await;
     let (pool2_shutdown, shutdown_rx2) = tokio::sync::watch::channel(false);
     let pool2 = tokio::spawn(run_sharded_write_pool(
         s.storage.clone(),
@@ -678,7 +637,7 @@ async fn restart(
     tokio::task::JoinHandle<()>,
     tokio::sync::watch::Sender<bool>,
 ) {
-    let (mgr2, rx2) = manager(registry.clone(), s.port).await;
+    let (mgr2, rx2) = common::manager(registry.clone(), loopback(s.port), None).await;
     let (pool2_shutdown, shutdown_rx2) = tokio::sync::watch::channel(false);
     let pool2 = tokio::spawn(run_sharded_write_pool(
         s.storage.clone(),
