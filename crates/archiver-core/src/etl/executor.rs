@@ -154,7 +154,7 @@ impl EtlExecutor {
         // Operator-controlled bypass (Java's SKIP_<NAME>_FOR_ETL named flag,
         // adc5889a). Set during e.g. an OS migration to pause writes into a
         // particular tier without restarting the appliance.
-        if crate::flags::skip_tier_for_etl(self.dest.name()) {
+        if self.dest.named_flags().skip_tier_for_etl(self.dest.name()) {
             debug!(
                 dest = self.dest.name(),
                 "ETL skipped: SKIP_<DEST>_FOR_ETL flag set"

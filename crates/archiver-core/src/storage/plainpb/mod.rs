@@ -268,6 +268,7 @@ impl crate::storage::traits::EventStream for BoundedReader {
     }
 }
 
+use crate::flags::NamedFlags;
 use crate::retrieval::query::SingleSampleStream;
 
 /// PlainPB storage plugin — binary-compatible with Java EPICS Archiver Appliance.
@@ -300,6 +301,8 @@ pub struct PlainPbStoragePlugin {
     /// `false` (default) = page-cache durability only (Java parity).
     /// See [`crate::config::StorageConfig::fsync_on_flush`].
     fsync_on_flush: bool,
+    /// Flags that gate reads from and ETL into this store.
+    flags: Arc<NamedFlags>,
 }
 
 impl PlainPbStoragePlugin {
@@ -346,6 +349,7 @@ impl PlainPbStoragePlugin {
             fd_budget,
             evicted_with_loss: Mutex::new(Vec::new()),
             fsync_on_flush: false,
+            flags: NamedFlags::process(),
         }
     }
 
@@ -357,6 +361,17 @@ impl PlainPbStoragePlugin {
     pub fn with_fsync_on_flush(mut self, on: bool) -> Self {
         self.fsync_on_flush = on;
         self
+    }
+
+    /// Read `flags` instead of [`NamedFlags::process`].
+    pub fn with_named_flags(mut self, flags: Arc<NamedFlags>) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// The flags that gate reads from and ETL into this store.
+    pub fn named_flags(&self) -> &NamedFlags {
+        &self.flags
     }
 
     /// Flush a dirty cached writer, then `sync_all` it to disk when

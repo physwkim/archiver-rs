@@ -3,9 +3,10 @@
 //! `ChannelManager` PVA monitor → sharded write pool → PlainPB on disk
 //! + on-disk SQLite registry → read-back through `query_data`.
 //!
-//! The archiver's own `PvaClient` is built from the environment, so the
-//! isolated server is reached through `EPICS_PVA_NAME_SERVERS`. Each test
-//! sets process env; run under nextest (one process per test).
+//! Each test hands the manager a `PvaClient` pinned to its own isolated
+//! server.
+
+mod common;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,8 +24,6 @@ use archiver_engine::channel_manager::{
 use epics_rs::pva::nt::NTScalar;
 use epics_rs::pva::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
 use epics_rs::pva::server_native::{PvaServer, SharedPV, SharedSource};
-
-const PV: &str = "SMOKE:PVA:DBL";
 
 fn set_scalar(field: &mut PvField, path: &[&str], val: ScalarValue) {
     match path {
@@ -67,6 +66,7 @@ fn secs(ts: SystemTime) -> u64 {
 }
 
 struct Live {
+    name: &'static str,
     _dir: tempfile::TempDir,
     storage: Arc<dyn StoragePlugin>,
     registry: Arc<PvRegistry>,
@@ -78,7 +78,7 @@ struct Live {
 }
 
 impl Live {
-    async fn start(initial: PvField) -> Self {
+    async fn start(name: &'static str, initial: PvField) -> Self {
         // Quiet unless RUST_LOG is set (e.g. archiver_engine=debug).
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -95,18 +95,11 @@ impl Live {
         let pv = SharedPV::build_readonly();
         pv.open(nt_desc(), initial).unwrap();
         let source = SharedSource::new();
-        source.add(PV, pv.clone());
+        source.add(name, pv.clone());
         let server = PvaServer::isolated(Arc::new(source)).expect("isolated PVA server");
 
-        // SAFETY: nextest runs each test in its own process; nothing else
-        // reads these variables concurrently.
-        unsafe {
-            std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-            std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        }
-
-        let (mgr, rx) = ChannelManager::new(registry.clone(), None).await.unwrap();
+        let (mgr, rx) =
+            common::manager(registry.clone(), Vec::new(), Some(server.client_config())).await;
         let mgr = Arc::new(mgr);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let pool = tokio::spawn(run_sharded_write_pool(
@@ -124,6 +117,7 @@ impl Live {
             },
         ));
         Self {
+            name,
             _dir: dir,
             storage,
             registry,
@@ -135,9 +129,9 @@ impl Live {
         }
     }
 
-    /// Doubles stored on disk for `PV` in `[start, end)`, in stream order.
+    /// Doubles stored on disk for this PV in `[start, end)`, in stream order.
     async fn stored(&self, start: SystemTime, end: SystemTime) -> Vec<(u64, f64)> {
-        let mut stream = query_data(&*self.storage, PV, start, end, None)
+        let mut stream = query_data(&*self.storage, self.name, start, end, None)
             .await
             .expect("query_data");
         let mut out = Vec::new();
@@ -177,7 +171,7 @@ impl Live {
         self.mgr
             .all_pv_counters()
             .into_iter()
-            .find(|(n, _)| n == PV)
+            .find(|(n, _)| n == self.name)
             .map(|(_, c)| c)
             .expect("counters for PV")
     }
@@ -185,7 +179,7 @@ impl Live {
     async fn wait_connected(&self, want: bool, budget: Duration) {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
-            let ci = self.mgr.get_connection_info(PV).expect("conn info");
+            let ci = self.mgr.get_connection_info(self.name).expect("conn info");
             if ci.is_connected == want {
                 return;
             }
@@ -199,7 +193,7 @@ impl Live {
     }
 
     async fn shutdown(self) {
-        self.mgr.stop_pv(PV).await.unwrap();
+        self.mgr.stop_pv(self.name).await.unwrap();
         self.shutdown_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(10), self.pool)
             .await
@@ -211,8 +205,9 @@ impl Live {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pva_monitor_samples_land_in_plainpb_and_registry() {
+    const PV: &str = "SMOKE:PVA:MONITOR";
     let t0 = SystemTime::now();
-    let live = Live::start(nt_double(0.0, t0)).await;
+    let live = Live::start(PV, nt_double(0.0, t0)).await;
 
     live.mgr
         .archive_pv(PV, &SampleMode::Monitor, Protocol::Pva)
@@ -286,9 +281,10 @@ async fn pva_monitor_samples_land_in_plainpb_and_registry() {
 /// bypass instead of dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pva_reconnect_first_sample_bypasses_drift_filter() {
+    const PV: &str = "SMOKE:PVA:RECONNECT";
     let t0 = SystemTime::now();
     let ioc_t0 = t0 - Duration::from_secs(2 * 3600);
-    let live = Live::start(nt_double(0.0, ioc_t0)).await;
+    let live = Live::start(PV, nt_double(0.0, ioc_t0)).await;
     live.mgr
         .archive_pv(PV, &SampleMode::Monitor, Protocol::Pva)
         .await
@@ -331,9 +327,10 @@ async fn pva_reconnect_first_sample_bypasses_drift_filter() {
 /// stamped sample until restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn future_first_sample_must_not_block_corrected_clock() {
+    const PV: &str = "SMOKE:PVA:FUTURE";
     let t0 = SystemTime::now();
     let future = t0 + Duration::from_secs(2 * 3600);
-    let live = Live::start(nt_double(0.0, future)).await;
+    let live = Live::start(PV, nt_double(0.0, future)).await;
     live.mgr
         .archive_pv(PV, &SampleMode::Monitor, Protocol::Pva)
         .await
@@ -366,9 +363,11 @@ async fn future_first_sample_must_not_block_corrected_clock() {
 /// own after `open()`; `monitor_loop_pva` does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn library_pvmonitor_handle_finishes_on_server_close() {
+    const PV: &str = "SMOKE:PVA:CLOSE";
     use epics_rs::pva::client_native::ops_v2::MonitorConnEvent;
     use std::sync::Mutex;
 
+    common::loopback_env();
     let t0 = SystemTime::now();
     let pv = SharedPV::build_readonly();
     pv.open(nt_desc(), nt_double(0.0, t0)).unwrap();

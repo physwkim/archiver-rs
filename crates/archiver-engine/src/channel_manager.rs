@@ -552,6 +552,24 @@ impl ChannelManager {
     ) -> anyhow::Result<(Self, mpsc::Receiver<PvSample>)> {
         let ca_client = CaClient::new().await.map_err(|e| anyhow::anyhow!("{e}"))?;
         let pva_client = PvaClient::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Self::new_with_clients(
+            registry,
+            policy,
+            server_ioc_drift_secs,
+            ca_client,
+            pva_client,
+        ))
+    }
+
+    /// Construct over caller-built clients, so where they search is not
+    /// taken from the `EPICS_CA_*` / `EPICS_PVA_*` environment alone.
+    pub fn new_with_clients(
+        registry: Arc<PvRegistry>,
+        policy: Option<PolicyConfig>,
+        server_ioc_drift_secs: u64,
+        ca_client: CaClient,
+        pva_client: PvaClient,
+    ) -> (Self, mpsc::Receiver<PvSample>) {
         let (tx, rx) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
 
         let mgr = Self {
@@ -569,7 +587,7 @@ impl ChannelManager {
             counters: Arc::new(DashMap::new()),
         };
 
-        Ok((mgr, rx))
+        (mgr, rx)
     }
 
     /// Get-or-insert the per-PV operation mutex, taken through
@@ -5871,7 +5889,20 @@ mod quiesce_bound_tests {
         registry
             .register_pv(PV, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
             .unwrap();
-        let (mgr, _rx) = ChannelManager::new(registry, None).await.unwrap();
+        // Clients that search nowhere. The name servers have no setter:
+        // this is the only test of the crate that builds a client.
+        static ENV: std::sync::Once = std::sync::Once::new();
+        // SAFETY: every test that builds a client passes this `Once` first.
+        ENV.call_once(|| unsafe { std::env::set_var("EPICS_CA_NAME_SERVERS", "") });
+        let ca_client = CaClient::new().await.unwrap();
+        ca_client.set_address_list(Vec::new());
+        let pva_client = PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(Vec::new())
+            .name_servers(Vec::new())
+            .build();
+        let (mgr, _rx) =
+            ChannelManager::new_with_clients(registry, None, 30 * 60, ca_client, pva_client);
         Arc::new(mgr)
     }
 
