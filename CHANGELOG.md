@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.1 — 2026-12-15
+
+Builds against `epics-rs` 0.38.1 (from 0.38.0). Archiving, stored data and
+the REST API are unchanged, and so is `archiver-api`'s public API: none of
+0.38.1's breaking changes touch the `epics-rs` types it exposes.
+
 ## v0.5.0 — 2026-12-12
 
 Builds against `epics-rs` 0.38.0 (from 0.37.0). Archiving, stored data and
