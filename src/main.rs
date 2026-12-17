@@ -40,6 +40,36 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
     }
 }
 
+/// Installed before startup: a SIGTERM that arrives while PVs are being
+/// restored must still drain and flush, not kill the process.
+struct Termination {
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+}
+
+impl Termination {
+    fn install() -> anyhow::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("Failed to install the SIGTERM handler")?,
+        })
+    }
+
+    async fn wait(mut self) -> &'static str {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = self.term.recv() => "SIGTERM",
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl-C"
+        }
+    }
+}
+
 /// Print short usage / help text to stdout. Hand-rolled (no clap)
 /// because the binary takes at most one positional argument and
 /// otherwise reads everything from `archiver.toml`.
@@ -92,6 +122,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_timer(LocalTimer)
         .init();
+
+    let termination = Termination::install()?;
 
     // Load configuration.
     let config_path = first_arg.unwrap_or_else(|| "archiver.toml".to_string());
@@ -399,7 +431,7 @@ async fn main() -> anyhow::Result<()> {
     let producer_stop_timeout = Duration::from_secs(10);
     let shutdown_signal = async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => info!("Shutdown signal received"),
+            signal = termination.wait() => info!(signal, "Shutdown signal received"),
             _ = supervisor_shutdown => {
                 tracing::warn!("Shutdown requested by the supervisor");
             }
