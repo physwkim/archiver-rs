@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.2 — 2026-12-17
+
+Builds against `epics-rs` 0.38.2 (from 0.38.1), a patch release with no API
+change. Archiving, stored data, the REST API and `archiver-api`'s public API
+are unchanged.
+
 ## v0.5.1 — 2026-12-15
 
 Builds against `epics-rs` 0.38.1 (from 0.38.0). Archiving, stored data and
