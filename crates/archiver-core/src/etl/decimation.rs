@@ -37,6 +37,10 @@ impl PostProcessor for MeanDecimation {
         self.interval_secs
     }
 
+    fn summarizes(&self) -> bool {
+        true
+    }
+
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
         let mut desc = input.description().clone();
         // Java parity (9a5f7a0): mean always emits ScalarDouble; the

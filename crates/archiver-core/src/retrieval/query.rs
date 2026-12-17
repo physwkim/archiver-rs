@@ -11,7 +11,10 @@ use crate::types::{ArchiverSample, EventStreamDesc};
 /// `getLastEventOfPreviousPartitionBeforeTimeAsStream` (5666a8b5) does the
 /// same: a slow PV last sampled 10 days ago, queried for the last 5
 /// minutes, returns that 10-day-old sample as the leading point instead
-/// of an empty stream.
+/// of an empty stream. A [`PostProcessor::summarizes`] one bins it alone,
+/// in the bin before `start`'s, unless a sample falls on `start`, as Java's
+/// `SummaryStatsPostProcessor.wrap` does (l.175-201, l.226-236). What a
+/// caller sends of the result goes through [`Leading`].
 pub async fn query_data(
     storage: &dyn StoragePlugin,
     pv: &str,
@@ -51,20 +54,83 @@ pub async fn query_data(
         }
     };
 
-    let mut all_streams = Vec::with_capacity(streams.len() + 1);
-    if let Some(sample) = prefix {
-        all_streams.push(Box::new(SingleSampleStream {
+    let one = |sample: ArchiverSample| -> Box<dyn EventStream> {
+        Box::new(SingleSampleStream {
             sample: Some(sample),
             desc: desc.clone(),
-        }) as Box<dyn EventStream>);
-    }
-    all_streams.extend(streams);
-
-    let merged: Box<dyn EventStream> = Box::new(MergedEventStream::new(desc, all_streams));
-
+        })
+    };
     match post_processor {
-        Some(pp) => Ok(pp.process(merged)),
-        None => Ok(merged),
+        Some(pp) if pp.summarizes() => {
+            let mut in_window = MergedEventStream::new(desc.clone(), streams);
+            let first = in_window.next_event()?;
+            let on_start = first.as_ref().is_some_and(|s| s.timestamp == start);
+            let mut in_window: Vec<Box<dyn EventStream>> = vec![Box::new(in_window)];
+            in_window.extend(first.map(one));
+            let mut bins = Vec::with_capacity(2);
+            if let Some(mut sample) = prefix.filter(|_| !on_start) {
+                let interval = pp.interval_secs();
+                let first_bin = epoch_secs(start) / interval;
+                let before = first_bin.saturating_sub(1) * interval;
+                sample.timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(before);
+                bins.push(pp.process(one(sample)));
+            }
+            bins.push(pp.process(Box::new(MergedEventStream::new(desc, in_window))));
+            let binned = bins[bins.len() - 1].description().clone();
+            Ok(Box::new(MergedEventStream::new(binned, bins)))
+        }
+        pp => {
+            let mut all_streams = Vec::with_capacity(streams.len() + 1);
+            all_streams.extend(prefix.map(one));
+            all_streams.extend(streams);
+            let merged: Box<dyn EventStream> = Box::new(MergedEventStream::new(desc, all_streams));
+            match pp {
+                Some(pp) => Ok(pp.process(merged)),
+                None => Ok(merged),
+            }
+        }
+    }
+}
+
+fn epoch_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// What goes out of a getData answer, as Java's `MergeDedupConsumer` sends
+/// it (`consumeEventStreamAndOutputToMimeResponse`, l.117-150;
+/// `pushRemainingEvents`, l.75-86): of the items at or before `start` only
+/// the latest, ahead of the first one after `start`, or at the end when
+/// none comes after; then every item.
+pub struct Leading<T> {
+    start: SystemTime,
+    held: Option<T>,
+    past_start: bool,
+}
+
+impl<T> Leading<T> {
+    pub fn new(start: SystemTime) -> Self {
+        Self {
+            start,
+            held: None,
+            past_start: false,
+        }
+    }
+
+    /// What goes out for `item`, stamped `at`, in order.
+    pub fn admit(&mut self, at: SystemTime, item: T) -> [Option<T>; 2] {
+        if !self.past_start && at <= self.start {
+            self.held = Some(item);
+            return [None, None];
+        }
+        self.past_start = true;
+        [self.held.take(), Some(item)]
+    }
+
+    /// The item held when none came after `start`.
+    pub fn finish(&mut self) -> Option<T> {
+        self.held.take()
     }
 }
 

@@ -60,6 +60,31 @@ async fn pva_rpc_get_data_end_to_end() {
     // ── Client built against the isolated server ──
     let client = server.client_config();
 
+    let at = |s: i64| SystemTime::from(year_start + chrono::Duration::seconds(s));
+    let (values_doubles, secs_len) = get_data(&client, at(0), at(60)).await;
+    assert_eq!(values_doubles.len(), 2);
+    assert!((values_doubles[0] - 1.5).abs() < 1e-9);
+    assert!((values_doubles[1] - 2.5).abs() < 1e-9);
+
+    // Sanity: secondsPastEpoch column also present and has 2 entries.
+    assert_eq!(secs_len, 2);
+
+    // A window the PV holds 2.5 through answers 2.5, the sample before
+    // `from`, as Java's MergeDedupConsumer sends it.
+    let (values, secs) = get_data(&client, at(30), at(60)).await;
+    assert_eq!((values, secs), (vec![2.5], 1));
+
+    // Tear down so the test exits promptly.
+    server.stop();
+}
+
+/// `archappl/getData` of `PV:Pva` from `from` to `to`: its value column and
+/// how many seconds it has.
+async fn get_data(
+    client: &epics_rs::pva::client_native::context::PvaClient,
+    from: SystemTime,
+    to: SystemTime,
+) -> (Vec<f64>, usize) {
     // ── Build the NTURI request ──
     let nturi = NTURI::new()
         .arg_scalar("pv", ScalarType::String)
@@ -75,7 +100,7 @@ async fn pva_rpc_get_data_end_to_end() {
     query.fields.push((
         "from".into(),
         PvField::Scalar(ScalarValue::String(
-            chrono::DateTime::<chrono::Utc>::from(SystemTime::from(year_start))
+            chrono::DateTime::<chrono::Utc>::from(from)
                 .to_rfc3339()
                 .into(),
         )),
@@ -83,11 +108,9 @@ async fn pva_rpc_get_data_end_to_end() {
     query.fields.push((
         "to".into(),
         PvField::Scalar(ScalarValue::String(
-            chrono::DateTime::<chrono::Utc>::from(SystemTime::from(
-                year_start + chrono::Duration::seconds(60),
-            ))
-            .to_rfc3339()
-            .into(),
+            chrono::DateTime::<chrono::Utc>::from(to)
+                .to_rfc3339()
+                .into(),
         )),
     ));
     let mut root = PvStructure::new("epics:nt/NTURI:1.0");
@@ -159,11 +182,6 @@ async fn pva_rpc_get_data_end_to_end() {
             }
         })
         .expect("value column");
-    assert_eq!(values_doubles.len(), 2);
-    assert!((values_doubles[0] - 1.5).abs() < 1e-9);
-    assert!((values_doubles[1] - 2.5).abs() < 1e-9);
-
-    // Sanity: secondsPastEpoch column also present and has 2 entries.
     let secs_len = value_struct
         .fields
         .iter()
@@ -178,8 +196,5 @@ async fn pva_rpc_get_data_end_to_end() {
             }
         })
         .expect("secondsPastEpoch column");
-    assert_eq!(secs_len, 2);
-
-    // Tear down so the test exits promptly.
-    server.stop();
+    (values_doubles, secs_len)
 }

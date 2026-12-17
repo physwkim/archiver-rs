@@ -24,6 +24,9 @@ macro_rules! stat_processor {
             fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
                 Box::new(StatStream::new(input, self.interval_secs, $op))
             }
+            fn summarizes(&self) -> bool {
+                true
+            }
         }
     };
 }

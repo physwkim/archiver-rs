@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
-use archiver_core::retrieval::query::{TwoWeekRawProcessor, parse_post_processor};
+use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
 use archiver_core::storage::traits::EventStream;
-use archiver_core::types::{ArchiverSample, ArchiverValue};
+use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc};
 
 use crate::AppState;
 use crate::errors::ApiError;
@@ -584,9 +584,10 @@ const RETRIEVAL_DEADLINE_SECS: u64 = 300;
 /// Sending batches instead of individual samples reduces channel overhead.
 const DRAIN_BATCH_SIZE: usize = 256;
 
-/// Iterate an EventStream, sending batches of samples through the channel.
-/// Runs synchronously (EventStream::next_event is sync) inside spawn_blocking.
-/// Terminates if the deadline is exceeded to prevent thread-pool starvation.
+/// Iterate an EventStream, sending batches of samples through the channel:
+/// those [`Leading`] lets out, up to `end`. Runs synchronously
+/// (EventStream::next_event is sync) inside spawn_blocking. Terminates if
+/// the deadline is exceeded to prevent thread-pool starvation.
 fn drain_stream(
     mut stream: Box<dyn EventStream>,
     start: SystemTime,
@@ -598,30 +599,38 @@ fn drain_stream(
         std::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS);
     let mut count = 0usize;
     let mut batch = Vec::with_capacity(DRAIN_BATCH_SIZE);
+    let mut leading = Leading::new(start);
+    // Whether the answer goes on: not once the client is gone (`Err`) or
+    // `limit` samples went out.
+    let push = |sample, batch: &mut Vec<ArchiverSample>, count: &mut usize| {
+        batch.push(sample);
+        *count += 1;
+        if batch.len() >= DRAIN_BATCH_SIZE
+            && tx
+                .send(std::mem::replace(
+                    batch,
+                    Vec::with_capacity(DRAIN_BATCH_SIZE),
+                ))
+                .is_err()
+        {
+            return Err(());
+        }
+        Ok(limit.is_none_or(|max| *count < max))
+    };
 
-    while let Ok(Some(sample)) = stream.next_event() {
+    'stream: while let Ok(Some(sample)) = stream.next_event() {
         if sample.timestamp > end {
             break;
         }
-        if sample.timestamp >= start {
-            batch.push(sample);
-            count += 1;
-
-            if batch.len() >= DRAIN_BATCH_SIZE
-                && tx
-                    .send(std::mem::replace(
-                        &mut batch,
-                        Vec::with_capacity(DRAIN_BATCH_SIZE),
-                    ))
-                    .is_err()
-            {
-                return;
-            }
-
-            if let Some(max) = limit
-                && count >= max
-            {
-                break;
+        for sample in leading
+            .admit(sample.timestamp, sample)
+            .into_iter()
+            .flatten()
+        {
+            match push(sample, &mut batch, &mut count) {
+                Ok(true) => {}
+                Ok(false) => break 'stream,
+                Err(()) => return,
             }
         }
         // Check deadline every 10k samples to avoid excessive clock reads.
@@ -629,6 +638,11 @@ fn drain_stream(
             tracing::warn!(count, "Retrieval deadline exceeded, truncating response");
             break;
         }
+    }
+    if let Some(sample) = leading.finish()
+        && push(sample, &mut batch, &mut count).is_err()
+    {
+        return;
     }
 
     // Send remaining samples.
@@ -804,6 +818,72 @@ async fn get_data_csv(
         .into_response()
 }
 
+/// One chunk of a raw answer: its PayloadInfo line, and the type its
+/// samples are encoded as.
+struct RawChunk {
+    header: Vec<u8>,
+    db_type: archiver_core::types::ArchDbType,
+}
+
+fn raw_chunk(desc: &EventStreamDesc, pv_name: &str) -> RawChunk {
+    use prost::Message;
+    let header = archiver_proto::epics_event::PayloadInfo {
+        r#type: desc.db_type as i32,
+        pvname: pv_name.to_owned(),
+        year: desc.year,
+        element_count: desc.element_count,
+        unused00: None,
+        unused01: None,
+        unused02: None,
+        unused03: None,
+        unused04: None,
+        unused05: None,
+        unused06: None,
+        unused07: None,
+        unused08: None,
+        unused09: None,
+        headers: desc
+            .headers
+            .iter()
+            .map(|(n, v)| archiver_proto::epics_event::FieldValue {
+                name: n.clone(),
+                val: v.clone(),
+            })
+            .collect(),
+    };
+    let mut line = archiver_core::storage::plainpb::codec::escape(&header.encode_to_vec());
+    line.push(archiver_core::storage::plainpb::codec::NEWLINE);
+    RawChunk {
+        header: line,
+        db_type: desc.db_type,
+    }
+}
+
+/// Sends `sample` of chunk `of`, after that chunk's header unless the last
+/// header sent says the same. `Ok(false)`: a sample that would not encode;
+/// `Err`: the client is gone.
+fn put_raw(
+    tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+    chunks: &[RawChunk],
+    of: usize,
+    sample: &ArchiverSample,
+    written: &mut Option<usize>,
+) -> Result<bool, ()> {
+    let chunk = &chunks[of];
+    let Ok(bytes) = archiver_core::storage::plainpb::writer::encode_sample(chunk.db_type, sample)
+    else {
+        return Ok(false);
+    };
+    if written.is_none_or(|w| chunks[w].header != chunk.header) {
+        tx.blocking_send(Ok(chunk.header.clone())).map_err(|_| ())?;
+        *written = Some(of);
+    }
+    let mut line = archiver_core::storage::plainpb::codec::escape(&bytes);
+    line.push(archiver_core::storage::plainpb::codec::NEWLINE);
+    tx.blocking_send(Ok(line)).map_err(|_| ())?;
+    Ok(true)
+}
+
 async fn get_data_raw(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
@@ -829,6 +909,15 @@ async fn get_data_raw(
         }
     };
 
+    // The last sample before `start`, as `query_data` gives the other
+    // formats: what `Leading` sends ahead of the window, in a chunk of its
+    // own year as Java's PBRAWResponse writes it (consumeEvent, l.75-92).
+    let prior = state
+        .storage
+        .get_last_event_before(&rp.pv_name, start)
+        .await
+        .unwrap_or(None);
+
     // Raw PB: stream header + samples from each partition file.
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
 
@@ -842,56 +931,55 @@ async fn get_data_raw(
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS);
         let mut count = 0usize;
-        for mut stream in streams {
-            let desc = stream.description().clone();
-            let header = archiver_proto::epics_event::PayloadInfo {
-                r#type: desc.db_type as i32,
-                pvname: response_pv_name.clone(),
-                year: desc.year,
-                element_count: desc.element_count,
-                unused00: None,
-                unused01: None,
-                unused02: None,
-                unused03: None,
-                unused04: None,
-                unused05: None,
-                unused06: None,
-                unused07: None,
-                unused08: None,
-                unused09: None,
-                headers: desc
-                    .headers
-                    .iter()
-                    .map(|(n, v)| archiver_proto::epics_event::FieldValue {
-                        name: n.clone(),
-                        val: v.clone(),
-                    })
-                    .collect(),
+        // Each chunk's header line and type: the prior's, then each
+        // partition's; and the chunk whose header went out last.
+        let mut chunks: Vec<RawChunk> = Vec::new();
+        let mut written: Option<usize> = None;
+        let mut leading = Leading::new(start);
+        if let Some(prior) = prior {
+            let mut desc = match streams.first() {
+                Some(s) => s.description().clone(),
+                None => EventStreamDesc {
+                    pv_name: response_pv_name.clone(),
+                    db_type: prior.value.db_type(),
+                    year: 0,
+                    element_count: None,
+                    headers: Vec::new(),
+                },
             };
-            use prost::Message;
-            let header_bytes = header.encode_to_vec();
-            let mut chunk = archiver_core::storage::plainpb::codec::escape(&header_bytes);
-            chunk.push(archiver_core::storage::plainpb::codec::NEWLINE);
-            if chunk_tx.blocking_send(Ok(chunk)).is_err() {
+            desc.db_type = prior.value.db_type();
+            let Ok((year, _, _)) = prior.decompose_timestamp() else {
+                return;
+            };
+            desc.year = year;
+            chunks.push(raw_chunk(&desc, &response_pv_name));
+            let _ = leading.admit(prior.timestamp, (0, prior));
+        }
+        for mut stream in streams {
+            let at = chunks.len();
+            chunks.push(raw_chunk(stream.description(), &response_pv_name));
+            if chunk_tx
+                .blocking_send(Ok(chunks[at].header.clone()))
+                .is_err()
+            {
                 return;
             }
+            written = Some(at);
 
             while let Ok(Some(sample)) = stream.next_event() {
                 if sample.timestamp > end {
                     break;
                 }
-                if sample.timestamp >= start
-                    && let Ok(sample_bytes) = archiver_core::storage::plainpb::writer::encode_sample(
-                        desc.db_type,
-                        &sample,
-                    )
+                for (of, sample) in leading
+                    .admit(sample.timestamp, (at, sample))
+                    .into_iter()
+                    .flatten()
                 {
-                    let mut escaped = archiver_core::storage::plainpb::codec::escape(&sample_bytes);
-                    escaped.push(archiver_core::storage::plainpb::codec::NEWLINE);
-                    if chunk_tx.blocking_send(Ok(escaped)).is_err() {
-                        return;
+                    match put_raw(&chunk_tx, &chunks, of, &sample, &mut written) {
+                        Ok(true) => count += 1,
+                        Ok(false) => {}
+                        Err(()) => return,
                     }
-                    count += 1;
                 }
                 // Bound total wall-clock time so a slow/stalled client cannot
                 // tie up a blocking worker indefinitely.
@@ -903,6 +991,9 @@ async fn get_data_raw(
                     return;
                 }
             }
+        }
+        if let Some((of, sample)) = leading.finish() {
+            let _ = put_raw(&chunk_tx, &chunks, of, &sample, &mut written);
         }
     });
 

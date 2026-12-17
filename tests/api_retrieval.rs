@@ -247,6 +247,97 @@ async fn test_get_data_json_post_processor() {
     assert!(data.len() < 20);
 }
 
+/// The 20 samples end at `end` with sin(1.9); a window after them sees the
+/// PV constant at that value.
+fn last_value() -> f64 {
+    (19.0f64 * 0.1).sin()
+}
+
+/// A window the PV holds constant through answers its value then: the
+/// last sample before `from`, as Java's MergeDedupConsumer sends it
+/// (consumeEventStreamAndOutputToMimeResponse, pushRemainingEvents).
+#[tokio::test]
+async fn test_get_data_json_constant_window_gives_the_prior_value() {
+    let (app, _start, end, _dir) = build_retrieval_app().await;
+    let from = to_rfc3339(end + Duration::from_secs(60));
+    let to = to_rfc3339(end + Duration::from_secs(120));
+    let uri = format!("/retrieval/data/getData.json?pv=SIM:Sine&from={from}&to={to}");
+    let json = body_to_json(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let data = json[0]["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0]["val"].as_f64().unwrap(), last_value());
+    let secs = chrono::DateTime::<chrono::Utc>::from(end).timestamp();
+    assert_eq!(data[0]["secs"].as_i64().unwrap(), secs);
+}
+
+/// A window that starts between samples opens with the one before it, then
+/// every sample in it.
+#[tokio::test]
+async fn test_get_data_json_window_opens_with_the_prior_sample() {
+    let (app, start, end, _dir) = build_retrieval_app().await;
+    let from = to_rfc3339(start + Duration::from_millis(5500));
+    let to = to_rfc3339(end);
+    let uri = format!("/retrieval/data/getData.json?pv=SIM:Sine&from={from}&to={to}");
+    let json = body_to_json(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let data = json[0]["data"].as_array().unwrap();
+    let vals: Vec<f64> = data.iter().map(|d| d["val"].as_f64().unwrap()).collect();
+    let want: Vec<f64> = (5..20).map(|i| (i as f64 * 0.1).sin()).collect();
+    assert_eq!(vals, want);
+}
+
+#[tokio::test]
+async fn test_get_data_csv_constant_window_gives_the_prior_value() {
+    let (app, _start, end, _dir) = build_retrieval_app().await;
+    let from = to_rfc3339(end + Duration::from_secs(60));
+    let to = to_rfc3339(end + Duration::from_secs(120));
+    let uri = format!("/retrieval/data/getData.csv?pv=SIM:Sine&from={from}&to={to}");
+    let body = body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let text = String::from_utf8(body).unwrap();
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1);
+    let val: f64 = rows[0].split(',').nth(2).unwrap().parse().unwrap();
+    assert_eq!(val, last_value());
+}
+
+#[tokio::test]
+async fn test_get_data_raw_constant_window_gives_the_prior_value() {
+    use archiver_core::storage::plainpb::reader::PbBytesReader;
+    let (app, _start, end, _dir) = build_retrieval_app().await;
+    let from = to_rfc3339(end + Duration::from_secs(60));
+    let to = to_rfc3339(end + Duration::from_secs(120));
+    let uri = format!("/retrieval/data/getData.raw?pv=SIM:Sine&from={from}&to={to}");
+    let body = body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let mut reader = PbBytesReader::from_bytes(body).unwrap();
+    let sample = reader.next_event().unwrap().expect("the prior sample");
+    assert_eq!(sample.value, ArchiverValue::ScalarDouble(last_value()));
+    let truncated = |t: SystemTime| {
+        t.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    };
+    assert_eq!(truncated(sample.timestamp), truncated(end));
+    assert!(reader.next_event().unwrap().is_none());
+}
+
+/// A summarizing post-processor bins the prior sample alone, in the bin
+/// before the window's, as Java's SummaryStatsPostProcessor.wrap does; a
+/// window it holds constant through gives that bin, the prior value.
+#[tokio::test]
+async fn test_get_data_mean_constant_window_gives_the_prior_value() {
+    let (app, _start, end, _dir) = build_retrieval_app().await;
+    let from = to_rfc3339(end + Duration::from_secs(120));
+    let to = to_rfc3339(end + Duration::from_secs(240));
+    let uri = format!("/retrieval/data/getData.json?pv=mean_60(SIM:Sine)&from={from}&to={to}");
+    let json = body_to_json(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let data = json[0]["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1, "{data:?}");
+    assert_eq!(data[0]["val"].as_f64().unwrap(), last_value());
+    let from_secs =
+        chrono::DateTime::<chrono::Utc>::from(end + Duration::from_secs(120)).timestamp();
+    let bin_before = (from_secs / 60 - 1) * 60;
+    assert_eq!(data[0]["secs"].as_i64().unwrap(), bin_before);
+}
+
 // --- Binary search / open_seeked tests ---
 
 /// Half past an hour, so 100 samples from here share one hourly partition

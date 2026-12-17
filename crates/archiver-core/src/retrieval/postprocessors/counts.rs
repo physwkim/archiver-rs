@@ -28,6 +28,9 @@ impl PostProcessor for CountPostProcessor {
     fn interval_secs(&self) -> u64 {
         self.interval_secs
     }
+    fn summarizes(&self) -> bool {
+        true
+    }
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
         Box::new(CountStream {
             input,

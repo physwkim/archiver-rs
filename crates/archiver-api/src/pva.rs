@@ -34,7 +34,7 @@ use epics_rs::pva::server_native::{
     PvaServer, PvaServerConfig, SharedPV, SharedSource, run_pva_server,
 };
 
-use archiver_core::retrieval::query::{parse_post_processor, query_data};
+use archiver_core::retrieval::query::{Leading, parse_post_processor, query_data};
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, ArchiverValue};
 
@@ -278,15 +278,23 @@ fn collect_samples(
         tokio::runtime::Handle::current().block_on(async move {
             let mut stream = query_data(storage.as_ref(), &pv, start, end, post).await?;
             let mut out = Vec::new();
-            while let Some(sample) = stream.next_event()? {
-                if sample.timestamp < start || sample.timestamp > end {
-                    continue;
-                }
-                out.push(sample);
-                if out.len() >= PVA_RPC_LIMIT {
+            let mut leading = Leading::new(start);
+            'stream: while let Some(sample) = stream.next_event()? {
+                if sample.timestamp > end {
                     break;
                 }
+                for sample in leading
+                    .admit(sample.timestamp, sample)
+                    .into_iter()
+                    .flatten()
+                {
+                    out.push(sample);
+                    if out.len() >= PVA_RPC_LIMIT {
+                        break 'stream;
+                    }
+                }
             }
+            out.extend(leading.finish());
             anyhow::Ok(out)
         })
     })
