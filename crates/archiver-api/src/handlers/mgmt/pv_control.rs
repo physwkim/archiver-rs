@@ -9,8 +9,12 @@ use crate::AppState;
 use crate::dto::mgmt::*;
 use crate::errors::ApiError;
 use crate::pv_input::{PvListInput, parse_pv_list};
+use crate::services::traits::RemoteStatusOutcomeDto;
 
 use super::{forward_all_peer_batches, route_pvs, try_mgmt_dispatch};
+
+const PEER_SILENT: &str =
+    "a cluster peer did not answer whether it archives this PV; not archived here";
 
 /// POST /mgmt/bpl/archivePV
 ///
@@ -159,10 +163,15 @@ async fn bulk_archive_requests(
                 None
             }
         } else if let Some(ref cluster) = state.cluster {
-            if cluster.resolve_peer(pv).await.is_some() {
+            let elsewhere = match cluster.remote_pv_status_detailed(pv).await {
+                RemoteStatusOutcomeDto::NotArchived => None,
+                RemoteStatusOutcomeDto::Found(_) => Some("Already archived on peer".to_string()),
+                RemoteStatusOutcomeDto::ApplianceDown => Some(PEER_SILENT.to_string()),
+            };
+            if let Some(status) = elsewhere {
                 results.push(BulkResult {
                     pv_name: pv.to_string(),
-                    status: "Already archived on peer".to_string(),
+                    status,
                 });
                 continue;
             }
@@ -331,11 +340,19 @@ async fn archive_single_pv(
                 .into_response();
         }
 
-        if let Some(ref cluster) = state.cluster
-            && cluster.resolve_peer(pv).await.is_some()
-        {
-            return ApiError::Conflict(format!("PV {pv} is already archived on another appliance"))
-                .into_response();
+        if let Some(ref cluster) = state.cluster {
+            match cluster.remote_pv_status_detailed(pv).await {
+                RemoteStatusOutcomeDto::NotArchived => {}
+                RemoteStatusOutcomeDto::Found(_) => {
+                    return ApiError::Conflict(format!(
+                        "PV {pv} is already archived on another appliance"
+                    ))
+                    .into_response();
+                }
+                RemoteStatusOutcomeDto::ApplianceDown => {
+                    return ApiError::Conflict(format!("PV {pv}: {PEER_SILENT}")).into_response();
+                }
+            }
         }
     }
 

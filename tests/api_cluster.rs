@@ -646,6 +646,41 @@ async fn test_archive_pv_rejects_duplicate() {
     assert!(text.contains("already archived"));
 }
 
+/// A peer that refuses every request, as a rate-limited peer does.
+async fn start_refusing_peer() -> String {
+    let app = axum::Router::new()
+        .fallback(|| async { (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded") });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn test_archive_pv_refuses_while_a_peer_does_not_answer() {
+    let peer_url = start_refusing_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    for body in [
+        serde_json::json!({"pv": "SILENT:PV"}),
+        serde_json::json!([{"pv": "SILENT:PV"}, {"pv": "SILENT:PV2"}]),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/archivePV")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let text = body_to_string(resp.into_body()).await;
+        assert!(text.contains("did not answer"), "{status}: {text}");
+    }
+    assert!(local_reg.get_pv("SILENT:PV").unwrap().is_none());
+    assert!(local_reg.get_pv("SILENT:PV2").unwrap().is_none());
+}
+
 // --- Cluster + Auth tests ---
 
 /// Shared cluster internal key used by both local and peer in auth tests.
