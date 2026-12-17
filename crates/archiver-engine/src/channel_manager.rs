@@ -2022,7 +2022,7 @@ async fn scan_loop_pva(
         .filter_map(|f| ca_archive_field_to_pva_path(f).map(|p| (f.clone(), p)))
         .collect();
     let period = Duration::from_secs_f64(period_secs);
-    let mut interval = tokio::time::interval(period);
+    let mut interval = Ticker::new(period);
     let drift_secs = server_ioc_drift_secs;
     // Hard timeout per pvget — at most one tick of slack so a stuck
     // PVA server can't accumulate pending requests.
@@ -2158,7 +2158,7 @@ async fn pva_metadata_refresh_loop(
     // for its `metaFieldsRefresh` cron.
     const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
     const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-    let mut tick = tokio::time::interval(REFRESH_INTERVAL);
+    let mut tick = Ticker::new(REFRESH_INTERVAL);
     // Skip the immediate first tick — initial pvget already populated
     // PREC/EGU at archive_pv time.
     tick.tick().await;
@@ -2241,7 +2241,7 @@ async fn pva_state_watchdog(
         SampleMode::Monitor => Duration::from_secs(60),
         SampleMode::Scan { period_secs } => Duration::from_secs_f64((period_secs * 3.0).max(60.0)),
     };
-    let mut interval = tokio::time::interval(POLL_INTERVAL);
+    let mut interval = Ticker::new(POLL_INTERVAL);
     interval.tick().await;
     loop {
         tokio::select! {
@@ -2531,6 +2531,72 @@ fn unix_secs(t: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// The period of a producer loop: the first tick at once, then each
+/// period start that comes after the loop asks for it. A period that
+/// began while the loop was busy (a slow read, a wait for the IOC to come
+/// back) is skipped, not caught up.
+struct Ticker {
+    interval: tokio::time::Interval,
+    started: bool,
+}
+
+impl Ticker {
+    fn new(period: Duration) -> Self {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            interval,
+            started: false,
+        }
+    }
+
+    async fn tick(&mut self) {
+        let asked = tokio::time::Instant::now();
+        let due = self.interval.tick().await;
+        let first = !std::mem::replace(&mut self.started, true);
+        if due < asked && !first {
+            self.interval.tick().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    const PERIOD: Duration = Duration::from_millis(100);
+
+    /// When each of the ticks asked for after the sleeps in `busy`
+    /// resolves, in periods since the start.
+    async fn ticks_after(busy: &[u64]) -> Vec<u64> {
+        let start = Instant::now();
+        let mut ticker = Ticker::new(PERIOD);
+        let mut at = Vec::new();
+        for ms in busy {
+            tokio::time::sleep(Duration::from_millis(*ms)).await;
+            ticker.tick().await;
+            at.push((start.elapsed().as_millis() / PERIOD.as_millis()) as u64);
+        }
+        at
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_tick_is_at_once_and_the_rest_on_the_period() {
+        assert_eq!(ticks_after(&[0, 10, 10, 10]).await, [0, 1, 2, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_period_that_began_while_busy_is_skipped() {
+        assert_eq!(ticks_after(&[0, 150]).await, [0, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periods_missed_while_busy_are_not_caught_up() {
+        assert_eq!(ticks_after(&[0, 1050, 0, 0]).await, [0, 11, 12, 13]);
+    }
+}
+
 /// Send a sample, applying backpressure when the bounded channel is
 /// full. Tries non-blocking first; on a full channel it falls back to
 /// a blocking `send().await`, so the producer stalls until the writer
@@ -2816,7 +2882,7 @@ async fn scan_loop(
     counters: Arc<PvCounters>,
 ) {
     let period = Duration::from_secs_f64(period_secs);
-    let mut interval = tokio::time::interval(period);
+    let mut interval = Ticker::new(period);
     // Reset on every detected disconnect so we re-fetch metadata after
     // each reconnect (mirrors monitor_loop's once-per-(re)connect cadence).
     let mut metadata_done = false;

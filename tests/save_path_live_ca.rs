@@ -878,6 +878,19 @@ impl Ioc {
         self.db.add_simple_pv(served).expect("serve PV");
     }
 
+    /// Serve `pv` holding `value` with no time of its own: every read of
+    /// it is stamped when it is read.
+    fn serve_unstamped(&self, pv: &str, value: f64) {
+        self.db
+            .add_simple_pv(ProcessVariable::new(pv, EpicsValue::Double(value)))
+            .expect("serve PV");
+    }
+
+    /// Stop serving `pv`: its clients see the channel disconnect.
+    async fn unserve(&self, pv: &str) {
+        self.db.remove_simple_pv(pv).await.expect("PV was served");
+    }
+
     /// Process `pv` with `snapshot`, posting it for the events in `mask`.
     fn post(&self, pv: &str, snapshot: Snapshot, mask: EventMask) {
         self.db
@@ -1027,6 +1040,53 @@ async fn an_archived_field_ignores_its_dbe_value_events() {
             .contains(&("HIHI".to_string(), "7".to_string())),
         "{:?}",
         last.field_values
+    );
+
+    s.finish().await;
+}
+
+/// A scan whose PV was gone for many periods resumes on its period: the
+/// periods missed during the outage are not read back to back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_back_from_an_outage_does_not_read_the_missed_periods() {
+    const PV: &str = "SMOKE:CA:SCANOUTAGE";
+    const PERIOD: f64 = 0.25;
+    let s = Ioc::start(&[]).await;
+    s.serve_unstamped(PV, 1.0);
+    s.archive(
+        PV,
+        SampleMode::Scan {
+            period_secs: PERIOD,
+        },
+    )
+    .await;
+    s.wait_stored(PV, 1.0).await;
+
+    s.unserve(PV).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    s.serve_unstamped(PV, 2.0);
+    let window = Duration::from_millis(1500);
+    let back = s
+        .wait_stored(PV, 2.0)
+        .await
+        .iter()
+        .find(|e| e.value == ArchiverValue::ScalarDouble(2.0))
+        .unwrap()
+        .timestamp;
+    tokio::time::sleep(window).await;
+
+    let after: Vec<SystemTime> = s
+        .stored(PV)
+        .await
+        .iter()
+        .map(|e| e.timestamp)
+        .filter(|t| *t >= back && *t < back + window)
+        .collect();
+    let most = (window.as_secs_f64() / PERIOD) as usize + 1;
+    assert!(
+        after.len() <= most,
+        "{} reads in the {window:?} after the outage, at most {most} expected: {after:?}",
+        after.len()
     );
 
     s.finish().await;
