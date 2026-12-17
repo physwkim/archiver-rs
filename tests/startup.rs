@@ -42,10 +42,11 @@ fn register_paused(registry: &PvRegistry, pv: &str) {
         .unwrap();
 }
 
-/// Starts the archiver on `dir` and returns it with its log lines.
-fn start(dir: &Path) -> (Child, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+/// Starts the archiver on `dir`, with `extra` appended to its config,
+/// and returns it with its log lines.
+fn start(dir: &Path, extra: &str) -> (Child, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
     let config_path = dir.join("archiver.toml");
-    std::fs::write(&config_path, config(dir)).unwrap();
+    std::fs::write(&config_path, config(dir) + extra).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_epics-archiver"))
         .arg(&config_path)
         .env("RUST_LOG", "info")
@@ -86,7 +87,7 @@ fn startup_moves_a_dashed_pvs_partitions_to_its_java_key() {
     std::fs::create_dir_all(&lts).unwrap();
     std::fs::write(lts.join("RING-DCCT:2026.pb"), b"partition").unwrap();
 
-    let (mut child, rx, reader) = start(dir.path());
+    let (mut child, rx, reader) = start(dir.path(), "");
     let mut log = Vec::new();
     loop {
         let line = rx
@@ -129,7 +130,48 @@ fn startup_refuses_two_pvs_with_one_storage_key() {
     std::fs::create_dir_all(&lts).unwrap();
     std::fs::write(lts.join("RING-DCCT:2026.pb"), b"partition").unwrap();
 
-    let (mut child, rx, reader) = start(dir.path());
+    let (mut child, rx, reader) = start(dir.path(), "");
+    let (listening, log) = run_until_exit_or_listening(&mut child, &rx);
+    reader.join().unwrap();
+    assert!(!listening, "archiver started; log:\n{}", log.join("\n"));
+    assert!(
+        log.iter()
+            .any(|l| l.contains("RING-DCCT") && l.contains("share a storage key")),
+        "log:\n{}",
+        log.join("\n")
+    );
+    assert!(lts.join("RING-DCCT:2026.pb").exists());
+}
+
+#[test]
+fn startup_refuses_a_policy_file_it_cannot_read_fully() {
+    let dir = tempfile::tempdir().unwrap();
+    let policies = dir.path().join("policies.toml");
+    std::fs::write(
+        &policies,
+        "[[policy]]\npv = \"SIM:*\"\nsample_mode = \"scan\"\nsamplingperiod = 5.0\n",
+    )
+    .unwrap();
+    let (mut child, rx, reader) = start(
+        dir.path(),
+        &format!("\n[engine]\npolicy_file = {policies:?}\n"),
+    );
+    let (listening, log) = run_until_exit_or_listening(&mut child, &rx);
+    reader.join().unwrap();
+    assert!(!listening, "archiver started; log:\n{}", log.join("\n"));
+    assert!(
+        log.iter().any(|l| l.contains("policy file")),
+        "log:\n{}",
+        log.join("\n")
+    );
+}
+
+/// Reads the log until the archiver exits or listens; a listening
+/// archiver is killed. Returns whether it listened, and the log.
+fn run_until_exit_or_listening(
+    child: &mut Child,
+    rx: &mpsc::Receiver<String>,
+) -> (bool, Vec<String>) {
     let mut log = Vec::new();
     let listening = loop {
         match rx.recv_timeout(Duration::from_secs(30)) {
@@ -153,14 +195,6 @@ fn startup_refuses_two_pvs_with_one_storage_key() {
         child.kill().unwrap();
     }
     let status = child.wait().unwrap();
-    reader.join().unwrap();
-    assert!(!listening, "archiver started; log:\n{}", log.join("\n"));
-    assert!(!status.success(), "log:\n{}", log.join("\n"));
-    assert!(
-        log.iter()
-            .any(|l| l.contains("RING-DCCT") && l.contains("share a storage key")),
-        "log:\n{}",
-        log.join("\n")
-    );
-    assert!(lts.join("RING-DCCT:2026.pb").exists());
+    assert!(listening || !status.success(), "log:\n{}", log.join("\n"));
+    (listening, log)
 }

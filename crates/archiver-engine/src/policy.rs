@@ -7,6 +7,7 @@ use archiver_core::types::ArchDbType;
 
 /// Per-PV archiving policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PvPolicy {
     /// The PV name pattern (supports glob).
     pub pv: String,
@@ -54,6 +55,7 @@ impl PvPolicy {
 
 /// Collection of PV policies loaded from a TOML file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     #[serde(rename = "policy")]
     pub policies: Vec<PvPolicy>,
@@ -128,6 +130,36 @@ mod tests {
         .unwrap();
         let err = PolicyConfig::load(&path).unwrap_err().to_string();
         assert!(err.contains("SIM:*"), "{err}");
+    }
+
+    #[test]
+    fn a_policy_file_with_an_unknown_key_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.toml");
+        for typo in [
+            "[[policy]]\npv = \"SIM:*\"\nsample_mode = \"scan\"\nsamplingperiod = 5.0\n",
+            "[[policies]]\npv = \"SIM:*\"\n",
+        ] {
+            std::fs::write(&path, typo).unwrap();
+            assert!(PolicyConfig::load(&path).is_err(), "{typo}");
+        }
+    }
+
+    #[test]
+    fn readme_policy_examples_load() {
+        let readme = include_str!("../../../README.md");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.toml");
+        let mut loaded = 0;
+        for block in readme.split("```toml").skip(1) {
+            let block = block.split("```").next().unwrap();
+            if block.contains("[[policy]]") {
+                std::fs::write(&path, block).unwrap();
+                PolicyConfig::load(&path).unwrap_or_else(|e| panic!("{e}\n{block}"));
+                loaded += 1;
+            }
+        }
+        assert!(loaded > 0);
     }
 
     #[test]

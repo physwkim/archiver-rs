@@ -329,6 +329,7 @@ sampling_period = 5.0
 - **`sample_mode`**: `"monitor"` (event-driven, default) or `"scan"` (periodic polling)
 - **`sampling_period`**: seconds between reads in scan mode (default: `1.0`)
 - Glob patterns support `*` (any characters) and `?` (single character)
+- A policy file with an unknown key or a `sampling_period` that is not a finite number stops the archiver at startup
 - Exact PV name matches take priority over glob patterns
 
 ## Post-Processing on Retrieval

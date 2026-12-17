@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::info;
 
 use archiver_api::AppState;
 use archiver_api::cluster::ClusterClient;
@@ -176,25 +176,19 @@ async fn main() -> anyhow::Result<()> {
     let mut supervisor = RuntimeSupervisor::new(shutdown_tx.clone());
 
     // Load policy config if specified.
-    let policy =
-        config
-            .engine
-            .policy_file
-            .as_ref()
-            .and_then(|path| match PolicyConfig::load(path) {
-                Ok(p) => {
-                    info!(
-                        ?path,
-                        policies = p.policies.len(),
-                        "Loaded PV policy config"
-                    );
-                    Some(p)
-                }
-                Err(e) => {
-                    error!(?path, "Failed to load policy file: {e}");
-                    None
-                }
-            });
+    let policy = match &config.engine.policy_file {
+        Some(path) => {
+            let p = PolicyConfig::load(path)
+                .with_context(|| format!("Failed to load policy file {path:?}"))?;
+            info!(
+                ?path,
+                policies = p.policies.len(),
+                "Loaded PV policy config"
+            );
+            Some(p)
+        }
+        None => None,
+    };
 
     // Initialize channel manager + write loop. Drift bound is per-site
     // configurable (Java parity 6538631).
