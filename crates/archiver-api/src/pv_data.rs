@@ -858,8 +858,9 @@ fn raw_chunk(desc: &EventStreamDesc, pv_name: &str) -> RawChunk {
 }
 
 /// Sends `sample` of chunk `of`, after that chunk's header unless the last
-/// header sent says the same. `Ok(false)`: a sample that would not encode;
-/// `Err`: the client is gone.
+/// header sent says the same; a header after the first follows an empty
+/// line, the only way a reader knows a header from a sample. `Ok(false)`:
+/// a sample that would not encode; `Err`: the client is gone.
 fn put_raw(
     tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
     chunks: &[RawChunk],
@@ -873,7 +874,12 @@ fn put_raw(
         return Ok(false);
     };
     if written.is_none_or(|w| chunks[w].header != chunk.header) {
-        tx.blocking_send(Ok(chunk.header.clone())).map_err(|_| ())?;
+        let mut header = Vec::with_capacity(chunk.header.len() + 1);
+        if written.is_some() {
+            header.push(archiver_core::storage::plainpb::codec::NEWLINE);
+        }
+        header.extend_from_slice(&chunk.header);
+        tx.blocking_send(Ok(header)).map_err(|_| ())?;
         *written = Some(of);
     }
     let mut line = archiver_core::storage::plainpb::codec::escape(&bytes);
@@ -956,14 +962,6 @@ async fn get_data_raw(
         for mut stream in streams {
             let at = chunks.len();
             chunks.push(raw_chunk(stream.description(), &response_pv_name));
-            if chunk_tx
-                .blocking_send(Ok(chunks[at].header.clone()))
-                .is_err()
-            {
-                return;
-            }
-            written = Some(at);
-
             while let Ok(Some(sample)) = stream.next_event() {
                 if sample.timestamp > end {
                     break;

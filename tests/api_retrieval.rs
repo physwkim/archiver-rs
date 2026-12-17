@@ -438,6 +438,92 @@ async fn test_get_data_tiers_holding_the_same_samples_send_each_once() {
     assert_eq!(total, 10.0);
 }
 
+/// What a Java client reads from a raw answer, and how many headers
+/// (InputStreamBackedEventStream.iterator, l.75-92;
+/// InputStreamBackedEventStreamIterator.hasNext, l.52-79): the first line
+/// is a header; after it an empty line says the next is a header, any
+/// other line is a sample of the last header.
+fn java_reads_raw(body: &[u8]) -> (Vec<ArchiverSample>, usize) {
+    use archiver_core::storage::plainpb::codec;
+    use archiver_core::storage::plainpb::reader::decode_sample;
+    use archiver_core::types::EventStreamDesc;
+    use archiver_proto::epics_event::PayloadInfo;
+    use prost::Message;
+
+    let header = |line: &[u8]| {
+        let info = PayloadInfo::decode(codec::unescape(line).as_slice()).unwrap();
+        EventStreamDesc::from_payload_info(&info)
+    };
+    let body = body.strip_suffix(&[codec::NEWLINE]).unwrap_or(body);
+    let mut lines = body.split(|b| *b == codec::NEWLINE);
+    let Some(first) = lines.next().filter(|l| !l.is_empty()) else {
+        return (Vec::new(), 0);
+    };
+    let mut desc = header(first);
+    let mut headers = 1;
+    let mut samples = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.len() <= 1 {
+            desc = header(lines.next().unwrap());
+            headers += 1;
+            continue;
+        }
+        let bytes = codec::unescape(line);
+        samples.push(decode_sample(desc.db_type, desc.year, &bytes).unwrap());
+    }
+    (samples, headers)
+}
+
+/// A range over three partition files: the year changes between the first
+/// two, so a header goes out there, after an empty line; the third's says
+/// what the second's does, so none goes out for it.
+#[tokio::test]
+async fn test_get_data_raw_over_partitions_reads_as_java_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let at = |y, mo, d, h, mi, s| -> SystemTime {
+        chrono::NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_opt(h, mi, s)
+            .unwrap()
+            .and_utc()
+            .into()
+    };
+    let stamps = [
+        at(2023, 12, 31, 23, 59, 58),
+        at(2023, 12, 31, 23, 59, 59),
+        at(2024, 1, 1, 0, 0, 0),
+        at(2024, 1, 1, 0, 0, 1),
+        at(2024, 1, 1, 1, 0, 0),
+    ];
+    for (i, t) in stamps.iter().enumerate() {
+        put(storage.as_ref(), "T:Raw", *t, i as f64).await;
+    }
+    let app = app_over(storage, "T:Raw").await;
+    let uri = format!(
+        "/retrieval/data/getData.raw?pv=T:Raw&from={}&to={}",
+        to_rfc3339(stamps[0]),
+        to_rfc3339(stamps[4]),
+    );
+    let body = body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let (samples, headers) = java_reads_raw(&body);
+    let got: Vec<_> = samples
+        .into_iter()
+        .map(|s| (s.timestamp, s.value))
+        .collect();
+    let want: Vec<_> = stamps
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (*t, ArchiverValue::ScalarDouble(i as f64)))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(headers, 2);
+}
+
 // --- Binary search / open_seeked tests ---
 
 /// Half past an hour, so 100 samples from here share one hourly partition
