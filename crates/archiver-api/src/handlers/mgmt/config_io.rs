@@ -51,7 +51,13 @@ pub async fn import_config(
     let records: Vec<ExportRecord> = serde_json::from_slice(&body)
         .map_err(|e| ApiError::BadRequest(format!("Invalid JSON: {e}")))?;
 
-    let result = crate::usecases::import_config::import_config(state.pv_cmd.as_ref(), &records)?;
+    let result = crate::usecases::import_config::import_config(
+        state.pv_query.as_ref(),
+        state.pv_cmd.as_ref(),
+        state.archiver_cmd.as_ref(),
+        &records,
+    )
+    .await?;
 
     let resp = serde_json::json!({
         "imported": result.imported,

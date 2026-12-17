@@ -2,7 +2,7 @@ use archiver_core::registry::PvStatus;
 
 use crate::dto::mgmt::{ExportRecord, parse_sample_mode};
 use crate::errors::ApiError;
-use crate::services::traits::PvCommandRepository;
+use crate::services::traits::{ArchiverCommand, PvCommandRepository, PvQueryRepository};
 
 pub struct ImportResult {
     pub imported: u64,
@@ -10,14 +10,24 @@ pub struct ImportResult {
     pub errors: Vec<String>,
 }
 
-pub fn import_config(
+pub async fn import_config(
+    pv_query: &dyn PvQueryRepository,
     pv_cmd: &dyn PvCommandRepository,
+    archiver_cmd: &dyn ArchiverCommand,
     records: &[ExportRecord],
 ) -> Result<ImportResult, ApiError> {
     let mut imported = 0u64;
     let mut errors = Vec::new();
 
     for r in records {
+        if pv_query
+            .get_pv(&r.pv_name)
+            .map_err(ApiError::internal)?
+            .is_some()
+        {
+            errors.push(format!("{}: already being archived", r.pv_name));
+            continue;
+        }
         let dbr_type = archiver_core::types::ArchDbType::from_i32(r.dbr_type)
             .unwrap_or(archiver_core::types::ArchDbType::ScalarDouble);
         let sample_mode = match parse_sample_mode(
@@ -39,13 +49,16 @@ pub fn import_config(
             .as_deref()
             .and_then(|s| s.parse().ok())
             .unwrap_or(PvStatus::Active);
+        // An active PV is written paused; resume_pv marks it Active only
+        // once its channel has started.
+        let start = status == PvStatus::Active;
 
-        match pv_cmd.import_pv(
+        if let Err(e) = pv_cmd.import_pv(
             &r.pv_name,
             dbr_type,
             &sample_mode,
             r.element_count,
-            status,
+            if start { PvStatus::Paused } else { status },
             r.created_at.as_deref(),
             r.prec.as_deref(),
             r.egu.as_deref(),
@@ -54,12 +67,19 @@ pub fn import_config(
             r.policy_name.as_deref(),
             r.protocol,
         ) {
-            Ok(()) => imported += 1,
-            Err(e) => {
-                tracing::warn!(pv = r.pv_name, "Import failed: {e}");
-                errors.push(format!("{}: {e}", r.pv_name));
-            }
+            tracing::warn!(pv = r.pv_name, "Import failed: {e}");
+            errors.push(format!("{}: {e}", r.pv_name));
+            continue;
         }
+        if start && let Err(e) = archiver_cmd.resume_pv(&r.pv_name).await {
+            tracing::warn!(pv = r.pv_name, "Import could not start archiving: {e}");
+            errors.push(format!(
+                "{}: imported paused, failed to start archiving: {e}",
+                r.pv_name
+            ));
+            continue;
+        }
+        imported += 1;
     }
 
     Ok(ImportResult {

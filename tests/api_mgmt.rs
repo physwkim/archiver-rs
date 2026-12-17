@@ -2526,3 +2526,64 @@ async fn test_pause_resume_delete_refuse_a_pv_that_is_not_archived() {
 
     assert!(reg.get_pv("NOPE:PV").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_import_config_refuses_existing_pvs_and_starts_new_ones() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let record = |pv: &str, dbr: i32, status: &str| {
+        serde_json::json!({
+            "pvName": pv,
+            "DBRType": dbr,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": status,
+        })
+    };
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([
+                record("SIM:Sine", 5, "paused"),
+                record("NEW:Imported", 6, "active"),
+                record("NEW:Kept", 6, "paused"),
+            ]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 2);
+    assert_eq!(
+        json["errors"],
+        serde_json::json!(["SIM:Sine: already being archived"])
+    );
+
+    let sine = reg.get_pv("SIM:Sine").unwrap().unwrap();
+    assert_eq!(sine.status, PvStatus::Active);
+    assert_eq!(
+        sine.dbr_type,
+        archiver_core::types::ArchDbType::ScalarDouble
+    );
+    assert_eq!(
+        reg.get_pv("NEW:Imported").unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    assert_eq!(
+        reg.get_pv("NEW:Kept").unwrap().unwrap().status,
+        PvStatus::Paused
+    );
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/getNeverConnectedPVsForThisAppliance",
+        ))
+        .await
+        .unwrap();
+    let never_connected = body_to_json(resp.into_body()).await;
+    let never_connected = never_connected.as_array().unwrap();
+    assert!(never_connected.contains(&serde_json::json!("NEW:Imported")));
+    assert!(!never_connected.contains(&serde_json::json!("NEW:Kept")));
+}
