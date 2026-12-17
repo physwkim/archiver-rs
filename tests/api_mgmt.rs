@@ -2365,3 +2365,39 @@ async fn test_receive_pv_migration_keeps_the_protocol() {
         archiver_core::registry::Protocol::Pva
     );
 }
+
+#[tokio::test]
+async fn test_rename_pv_refuses_an_invalid_new_name_before_touching_data() {
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (app, reg, dir) = build_test_app_with_pvs().await;
+    let seed =
+        PlainPbStoragePlugin::new("sts", dir.path().to_path_buf(), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    seed.append_event(
+        "SIM:Cosine",
+        ArchDbType::ScalarDouble,
+        &ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0)),
+    )
+    .await
+    .unwrap();
+    seed.flush_writes().await.unwrap();
+    reg.set_status("SIM:Cosine", PvStatus::Paused).unwrap();
+
+    for newname in ["SIM:Cosine2%20", "SIM%2FCosine2"] {
+        let resp = app
+            .clone()
+            .oneshot(get_request(&format!(
+                "/mgmt/bpl/renamePV?pv=SIM:Cosine&newname={newname}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{newname}");
+    }
+
+    assert!(seed.file_path_for("SIM:Cosine", ts).exists());
+    assert!(!dir.path().join("__invalid__").exists());
+    assert_eq!(reg.all_pv_names().unwrap().len(), 3);
+    let src = reg.get_pv("SIM:Cosine").unwrap().unwrap();
+    assert_eq!(src.status, PvStatus::Paused);
+}

@@ -470,8 +470,11 @@ pub async fn rename_pv(
     if q.pv == q.newname {
         return ApiError::BadRequest("pv and newname must differ".to_string()).into_response();
     }
+    if !archiver_core::registry::is_valid_pv_name(&q.newname) {
+        return ApiError::BadRequest(format!("invalid PV name: {:?}", q.newname)).into_response();
+    }
 
-    // Rename moves files on disk — only the appliance that owns the source
+    // Rename writes files on disk — only the appliance that owns the source
     // PV can do it. Forward to the peer when the source is remote.
     let qs = format!(
         "pv={}&newname={}",
@@ -510,13 +513,6 @@ pub async fn rename_pv(
         Err(e) => return ApiError::internal(e).into_response(),
     }
 
-    // Copy the data files first; if that fails, the registry change is not
-    // applied so the source remains the source of truth.
-    let copied = match state.storage.rename_pv(&q.pv, &q.newname).await {
-        Ok(c) => c,
-        Err(e) => return ApiError::internal(e).into_response(),
-    };
-
     // Insert the destination row mirroring source. Both sides remain paused
     // until the caller resumes / deletes. Java parity (9968c378): inherit
     // the source's `created_at` so age-based reports (silent PVs, recently
@@ -538,7 +534,15 @@ pub async fn rename_pv(
     ) {
         return ApiError::internal(e).into_response();
     }
-    // The moved partitions end where the source's committed
+    // The destination row is written before the data, as Java does
+    // (RenamePVAction.java:136-143): storage never writes under a name
+    // the registry refused, and a failed copy leaves a paused row that
+    // owns whatever was copied, so deletePV can remove it.
+    let copied = match state.storage.rename_pv(&q.pv, &q.newname).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    // The copied partitions end where the source's committed
     // last_timestamp says; the new row starts there so a resume drops
     // the connect-time redelivery instead of storing it again.
     if let Some(ts) = source.last_timestamp
