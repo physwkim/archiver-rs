@@ -16,7 +16,7 @@ use archiver_core::retrieval::query::query_data;
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::traits::StoragePlugin;
-use archiver_core::types::{ArchDbType, ArchiverValue};
+use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 use archiver_engine::channel_manager::{
     ChannelManager, PvCountersSnapshot, ShardedWritePoolConfig, WriteLoopConfig,
     run_sharded_write_pool,
@@ -58,6 +58,12 @@ fn nt_double(value: f64, ts: SystemTime) -> PvField {
         &["timeStamp", "nanoseconds"],
         ScalarValue::Int(d.subsec_nanos() as i32),
     );
+    v
+}
+
+fn with_alarm(mut v: PvField, severity: i32, status: i32) -> PvField {
+    set_scalar(&mut v, &["alarm", "severity"], ScalarValue::Int(severity));
+    set_scalar(&mut v, &["alarm", "status"], ScalarValue::Int(status));
     v
 }
 
@@ -129,20 +135,28 @@ impl Live {
         }
     }
 
-    /// Doubles stored on disk for this PV in `[start, end)`, in stream order.
-    async fn stored(&self, start: SystemTime, end: SystemTime) -> Vec<(u64, f64)> {
+    /// Samples stored on disk for this PV in `[start, end)`, in stream order.
+    async fn samples(&self, start: SystemTime, end: SystemTime) -> Vec<ArchiverSample> {
         let mut stream = query_data(&*self.storage, self.name, start, end, None)
             .await
             .expect("query_data");
         let mut out = Vec::new();
         while let Some(s) = stream.next_event().expect("next_event") {
-            if let ArchiverValue::ScalarDouble(d) = s.value {
-                out.push((secs(s.timestamp), d));
-            } else {
-                panic!("unexpected stored value {:?}", s.value);
-            }
+            out.push(s);
         }
         out
+    }
+
+    /// Doubles stored on disk for this PV in `[start, end)`, in stream order.
+    async fn stored(&self, start: SystemTime, end: SystemTime) -> Vec<(u64, f64)> {
+        self.samples(start, end)
+            .await
+            .into_iter()
+            .map(|s| match s.value {
+                ArchiverValue::ScalarDouble(d) => (secs(s.timestamp), d),
+                other => panic!("unexpected stored value {other:?}"),
+            })
+            .collect()
     }
 
     async fn wait_stored(
@@ -415,4 +429,59 @@ async fn library_pvmonitor_handle_finishes_on_server_close() {
     .await;
     drop(handle);
     server.stop();
+}
+
+/// Each sample keeps the `alarm` the server sent with it, as Java's
+/// `DBRAlarm.convertPVAlarm` gives it, for `mode`.
+async fn each_pva_sample_keeps_the_alarm(name: &'static str, mode: SampleMode) {
+    const MAJOR: i32 = 2;
+    const MINOR: i32 = 1;
+    const HIHI_ALARM: i32 = 3;
+    const HIGH_ALARM: i32 = 4;
+    let t0 = SystemTime::now();
+    let live = Live::start(name, with_alarm(nt_double(1.0, t0), MAJOR, HIHI_ALARM)).await;
+    live.mgr
+        .archive_pv(name, &mode, Protocol::Pva)
+        .await
+        .expect("archive_pv over PVA");
+    let from = t0 - Duration::from_secs(60);
+    let to = t0 + Duration::from_secs(60);
+    let alarm_of = |got: &[ArchiverSample], value: f64| {
+        got.iter()
+            .find(|e| e.value == ArchiverValue::ScalarDouble(value))
+            .map(|e| (e.severity, e.status))
+            .unwrap()
+    };
+    live.wait_stored(from, to, &[1.0], Duration::from_secs(20))
+        .await;
+    assert_eq!(
+        alarm_of(&live.samples(from, to).await, 1.0),
+        (MAJOR, HIHI_ALARM)
+    );
+
+    let t1 = t0 + Duration::from_secs(1);
+    live.pv
+        .try_post(with_alarm(nt_double(2.0, t1), MINOR, HIGH_ALARM));
+    live.wait_stored(from, to, &[2.0], Duration::from_secs(20))
+        .await;
+    assert_eq!(
+        alarm_of(&live.samples(from, to).await, 2.0),
+        (MINOR, HIGH_ALARM)
+    );
+
+    live.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitored_pva_sample_keeps_the_alarm() {
+    each_pva_sample_keeps_the_alarm("SMOKE:PVA:ALARM:MONITORED", SampleMode::Monitor).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scanned_pva_sample_keeps_the_alarm() {
+    each_pva_sample_keeps_the_alarm(
+        "SMOKE:PVA:ALARM:SCANNED",
+        SampleMode::Scan { period_secs: 0.2 },
+    )
+    .await;
 }

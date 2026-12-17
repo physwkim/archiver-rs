@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
-use epics_rs::base::server::snapshot::DbrClass;
+use epics_rs::base::server::snapshot::{DbrClass, Snapshot};
 use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::CaError;
 use epics_rs::ca::client::{CaChannel, CaClient, ConnectionEvent};
@@ -1667,12 +1667,12 @@ fn pva_handle_event(
         return;
     };
 
-    let ts = pv_field_extract_timestamp(field);
-    if !accept_ioc_timestamp(ts, now, drift_secs, first_after_connect) {
+    let reading = Reading::from_pva(value, field);
+    if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first_after_connect) {
         counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
         debug!(
             pv = pv_name,
-            ?ts,
+            ts = ?reading.timestamp,
             "Dropping PVA sample with out-of-window timestamp"
         );
         return;
@@ -1687,7 +1687,7 @@ fn pva_handle_event(
             extras.insert(field_name.clone(), scalar_value_to_string(s));
         }
     }
-    let mut sample = ArchiverSample::new(ts, value);
+    let mut sample = reading.into_sample();
     attach_extras(extras, &mut sample);
     let pv_sample = PvSample::new(
         pv_name.to_string(),
@@ -2123,7 +2123,11 @@ async fn scan_loop_pva(
                 extras.insert(field_name.clone(), scalar_value_to_string(s));
             }
         }
-        let mut sample = ArchiverSample::new(now, value);
+        let mut sample = Reading {
+            timestamp: now,
+            ..Reading::from_pva(value, &field)
+        }
+        .into_sample();
         attach_extras(&extras, &mut sample);
         let pv_sample = PvSample::new(
             pv_name.clone(),
@@ -2440,8 +2444,9 @@ async fn monitor_loop(
                                 ci.state = PvConnectionState::Connected;
                                 first
                             };
+                            let reading = Reading::from_ca(dbr_type, &snapshot);
                             if !accept_ioc_timestamp(
-                                snapshot.timestamp.into(),
+                                reading.timestamp,
                                 now,
                                 server_ioc_drift_secs,
                                 first_after_connect,
@@ -2449,7 +2454,7 @@ async fn monitor_loop(
                                 counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
                                 debug!(
                                     pv = pv_name,
-                                    ?snapshot.timestamp,
+                                    ts = ?reading.timestamp,
                                     "Dropping sample with out-of-window IOC timestamp"
                                 );
                                 continue;
@@ -2464,10 +2469,7 @@ async fn monitor_loop(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                             );
-                            let archiver_val =
-                                epics_value_to_archiver(dbr_type, &snapshot.value);
-                            let mut sample =
-                                ArchiverSample::new(snapshot.timestamp.into(), archiver_val);
+                            let mut sample = reading.into_sample();
                             attach_extras(&extras, &mut sample);
                             if first_after_connect {
                                 let lost_secs = counters
@@ -2943,10 +2945,10 @@ async fn scan_loop(
 
         let got = tokio::select! {
             _ = cancel_token.cancelled() => return,
-            r = channel.get_with_timeout(CA_GET_TIMEOUT) => r,
+            r = channel.get_with_metadata(DbrClass::Time, CA_GET_TIMEOUT) => r,
         };
         match got {
-            Ok((_dbr_type, epics_val)) => {
+            Ok(snapshot) => {
                 let now = SystemTime::now();
                 let first_after_connect = {
                     let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
@@ -2967,8 +2969,11 @@ async fn scan_loop(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
-                let archiver_val = epics_value_to_archiver(dbr_type, &epics_val);
-                let mut sample = ArchiverSample::new(now, archiver_val);
+                let mut sample = Reading {
+                    timestamp: now,
+                    ..Reading::from_ca(dbr_type, &snapshot)
+                }
+                .into_sample();
                 attach_extras(&extras, &mut sample);
                 if first_after_connect {
                     let lost_secs = counters.last_disconnect_unix_secs.load(Ordering::Relaxed);
@@ -3677,6 +3682,61 @@ fn pv_field_extract_timestamp(field: &PvField) -> SystemTime {
         .checked_add(Duration::from_nanos(u64::from(nanos)))
         .and_then(|d| SystemTime::UNIX_EPOCH.checked_add(d))
         .unwrap_or_else(SystemTime::now)
+}
+
+/// `alarm.severity` and `alarm.status` of an NT structure; 0 and 0 when
+/// it has no alarm, as `DBRAlarm.convertPVAlarm` gives.
+fn pv_field_extract_alarm(field: &PvField) -> (i32, i32) {
+    let PvField::Structure(s) = field else {
+        return (0, 0);
+    };
+    let Some(PvField::Structure(alarm)) = s.get_field("alarm") else {
+        return (0, 0);
+    };
+    let int = |name| match alarm.get_field(name) {
+        Some(PvField::Scalar(ScalarValue::Int(v))) => *v,
+        _ => 0,
+    };
+    (int("severity"), int("status"))
+}
+
+/// What the IOC reported in one update: the value with its own time and
+/// alarm. Every producer builds its sample from one, so no stored sample
+/// loses the IOC's alarm.
+struct Reading {
+    value: ArchiverValue,
+    timestamp: SystemTime,
+    severity: i32,
+    status: i32,
+}
+
+impl Reading {
+    fn from_ca(dbr_type: ArchDbType, snapshot: &Snapshot) -> Self {
+        Self {
+            value: epics_value_to_archiver(dbr_type, &snapshot.value),
+            timestamp: snapshot.timestamp.into(),
+            severity: i32::from(snapshot.alarm.severity),
+            status: i32::from(snapshot.alarm.status),
+        }
+    }
+
+    fn from_pva(value: ArchiverValue, field: &PvField) -> Self {
+        let (severity, status) = pv_field_extract_alarm(field);
+        Self {
+            value,
+            timestamp: pv_field_extract_timestamp(field),
+            severity,
+            status,
+        }
+    }
+
+    fn into_sample(self) -> ArchiverSample {
+        ArchiverSample {
+            severity: self.severity,
+            status: self.status,
+            ..ArchiverSample::new(self.timestamp, self.value)
+        }
+    }
 }
 
 /// Convert epics-base-rs DbFieldType to archiver ArchDbType.

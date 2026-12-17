@@ -1091,3 +1091,57 @@ async fn a_scan_back_from_an_outage_does_not_read_the_missed_periods() {
 
     s.finish().await;
 }
+
+/// Each sample keeps the alarm the IOC reported with it, as Java's
+/// `PBScalarDouble` does, whether the PV is monitored or scanned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_sample_keeps_the_ioc_alarm() {
+    const MONITORED: &str = "SMOKE:CA:ALARM:MONITORED";
+    const SCANNED: &str = "SMOKE:CA:ALARM:SCANNED";
+    const MAJOR: u16 = 2;
+    const MINOR: u16 = 1;
+    const HIHI_ALARM: u16 = 3;
+    const HIGH_ALARM: u16 = 4;
+    let t0 = SystemTime::now();
+    let s = Ioc::start(&[
+        (MONITORED, reading(1.0, t0, MAJOR, HIHI_ALARM)),
+        (SCANNED, reading(1.0, t0, MAJOR, HIHI_ALARM)),
+    ])
+    .await;
+    s.archive(MONITORED, SampleMode::Monitor).await;
+    s.archive(SCANNED, SampleMode::Scan { period_secs: 0.2 })
+        .await;
+    let alarm_of = |got: &[ArchiverSample], value: f64| {
+        got.iter()
+            .find(|e| e.value == ArchiverValue::ScalarDouble(value))
+            .map(|e| (e.severity, e.status))
+            .unwrap()
+    };
+    for pv in [MONITORED, SCANNED] {
+        let got = s.wait_stored(pv, 1.0).await;
+        assert_eq!(
+            alarm_of(&got, 1.0),
+            (MAJOR.into(), HIHI_ALARM.into()),
+            "{pv}"
+        );
+    }
+
+    let t1 = t0 + Duration::from_secs(1);
+    for pv in [MONITORED, SCANNED] {
+        s.post(
+            pv,
+            reading(2.0, t1, MINOR, HIGH_ALARM),
+            EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
+        );
+    }
+    for pv in [MONITORED, SCANNED] {
+        let got = s.wait_stored(pv, 2.0).await;
+        assert_eq!(
+            alarm_of(&got, 2.0),
+            (MINOR.into(), HIGH_ALARM.into()),
+            "{pv}"
+        );
+    }
+
+    s.finish().await;
+}
