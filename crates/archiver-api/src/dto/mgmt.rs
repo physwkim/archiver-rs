@@ -87,12 +87,35 @@ pub struct PvStatusResponse {
 #[derive(Deserialize, Clone)]
 pub struct ArchivePvRequest {
     pub pv: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "samplingperiod",
+        deserialize_with = "number_or_numeric_string"
+    )]
     pub sampling_period: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "samplingmethod")]
     pub sampling_method: Option<String>,
     #[serde(default)]
     pub appliance: Option<String>,
+}
+
+fn number_or_numeric_string<'de, D>(d: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(f64),
+        String(String),
+    }
+    match Option::<NumberOrString>::deserialize(d)? {
+        None => Ok(None),
+        Some(NumberOrString::Number(n)) => Ok(Some(n)),
+        Some(NumberOrString::String(s)) => s.trim().parse().map(Some).map_err(|_| {
+            serde::de::Error::custom(format!("sampling period {s:?} is not a number"))
+        }),
+    }
 }
 
 #[derive(Deserialize)]
@@ -211,13 +234,17 @@ pub struct ExportRecord {
 /// Minimum allowed scan period (100ms).
 const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
 
-pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> SampleMode {
+pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> Result<SampleMode, String> {
     match method {
-        Some("scan") | Some("Scan") | Some("SCAN") => {
+        None => Ok(SampleMode::Monitor),
+        Some(m) if m.eq_ignore_ascii_case("scan") => {
             let period_secs = period.unwrap_or(1.0).max(MIN_SCAN_PERIOD_SECS);
-            SampleMode::Scan { period_secs }
+            Ok(SampleMode::Scan { period_secs })
         }
-        _ => SampleMode::Monitor,
+        Some(m) if m.eq_ignore_ascii_case("monitor") => Ok(SampleMode::Monitor),
+        Some(other) => Err(format!(
+            "unknown sampling method {other:?}; expected SCAN or MONITOR"
+        )),
     }
 }
 

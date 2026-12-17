@@ -30,7 +30,10 @@ pub fn routes() -> Router<AppState> {
             "/mgmt/bpl/getPVStatus",
             get(pv_query::get_pv_status).post(pv_query::get_pv_status_post),
         )
-        .route("/mgmt/bpl/archivePV", post(pv_control::archive_pv))
+        .route(
+            "/mgmt/bpl/archivePV",
+            get(pv_control::archive_pv_get).post(pv_control::archive_pv),
+        )
         .route(
             "/mgmt/bpl/pauseArchivingPV",
             get(pv_control::pause_archiving_pv).post(pv_control::bulk_pause_archiving_pv),

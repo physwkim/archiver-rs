@@ -20,14 +20,20 @@ pub fn import_config(
     for r in records {
         let dbr_type = archiver_core::types::ArchDbType::from_i32(r.dbr_type)
             .unwrap_or(archiver_core::types::ArchDbType::ScalarDouble);
-        let sample_mode = parse_sample_mode(
+        let sample_mode = match parse_sample_mode(
             Some(r.sampling_method.as_str()),
             if r.sampling_period > 0.0 {
                 Some(r.sampling_period)
             } else {
                 None
             },
-        );
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: {e}", r.pv_name));
+                continue;
+            }
+        };
         let status = r
             .status
             .as_deref()

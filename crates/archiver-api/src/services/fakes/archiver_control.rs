@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::SampleMode;
+use archiver_core::registry::{Protocol, SampleMode};
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
 struct FakeState {
     archived: HashSet<String>,
+    requests: HashMap<String, (SampleMode, Protocol)>,
     paused: HashSet<String>,
     stopped: HashSet<String>,
 }
@@ -22,10 +23,16 @@ impl FakeArchiverControl {
         Self {
             state: Mutex::new(FakeState {
                 archived: HashSet::new(),
+                requests: HashMap::new(),
                 paused: HashSet::new(),
                 stopped: HashSet::new(),
             }),
         }
+    }
+
+    /// The sample mode and protocol of the last `archive_pv` call for `pv`.
+    pub fn archive_request(&self, pv: &str) -> Option<(SampleMode, Protocol)> {
+        self.state.lock().unwrap().requests.get(pv).cloned()
     }
 }
 
@@ -121,11 +128,14 @@ impl ArchiverCommand for FakeArchiverControl {
     async fn archive_pv(
         &self,
         pv: &str,
-        _mode: &SampleMode,
-        _protocol: archiver_core::registry::Protocol,
+        mode: &SampleMode,
+        protocol: Protocol,
     ) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.archived.insert(pv.to_string());
+        state
+            .requests
+            .insert(pv.to_string(), (mode.clone(), protocol));
         Ok(())
     }
 

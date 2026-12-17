@@ -122,6 +122,54 @@ async fn body_to_json(body: Body) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn build_test_app_with_fake_engine() -> (
+    axum::Router,
+    Arc<archiver_api::services::fakes::FakeArchiverControl>,
+    Arc<PvRegistry>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let repo = Arc::new(RegistryRepository::new(registry.clone()));
+    let engine = Arc::new(archiver_api::services::fakes::FakeArchiverControl::new());
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: engine.clone(),
+        archiver_cmd: engine.clone(),
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    (
+        build_router(state, &SecurityConfig::default()),
+        engine,
+        registry,
+        dir,
+    )
+}
+
 // --- Tests ---
 
 #[tokio::test]
@@ -2078,4 +2126,104 @@ async fn test_receive_pv_migration_imports_with_proxied_header() {
         r.last_timestamp,
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_010))
     );
+}
+
+/// Java clients name the sampling parameters `samplingmethod` and
+/// `samplingperiod`, send the period as a string, and may use GET.
+#[tokio::test]
+async fn test_archive_pv_honours_java_sampling_parameters() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    let mode = |pv: &str| engine.archive_request(pv).map(|(m, _)| m);
+    let scan = |period_secs| Some(SampleMode::Scan { period_secs });
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "JAVA:One", "samplingmethod": "SCAN", "samplingperiod": "2.5"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(mode("JAVA:One"), scan(2.5));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!([{"pv": "JAVA:Two", "samplingmethod": "SCAN", "samplingperiod": "0.5"}]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(mode("JAVA:Two"), scan(0.5));
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/archivePV?pv=JAVA:Three,JAVA:Four&samplingmethod=SCAN&samplingperiod=3",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert_eq!(body.as_array().unwrap().len(), 2);
+    assert_eq!(mode("JAVA:Three"), scan(3.0));
+    assert_eq!(mode("JAVA:Four"), scan(3.0));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "RS:One", "sampling_method": "scan", "sampling_period": 2.0}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(mode("RS:One"), scan(2.0));
+}
+
+#[tokio::test]
+async fn test_archive_pv_refuses_sampling_parameters_it_cannot_honour() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "BAD:One", "samplingmethod": "SCANN"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.archive_request("BAD:One").is_none());
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "BAD:Two", "samplingmethod": "SCAN", "samplingperiod": "fast"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.archive_request("BAD:Two").is_none());
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/archivePV?pv=BAD:Three&samplingmethod=sacn",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert!(
+        body[0]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to archive"),
+        "{body}"
+    );
+    assert!(engine.archive_request("BAD:Three").is_none());
 }

@@ -68,7 +68,10 @@ pub async fn append_and_alias_pv(
         return resp;
     }
 
-    let mode = parse_sample_mode(q.samplingmethod.as_deref(), q.samplingperiod);
+    let mode = match parse_sample_mode(q.samplingmethod.as_deref(), q.samplingperiod) {
+        Ok(m) => m,
+        Err(e) => return ApiError::BadRequest(e).into_response(),
+    };
     let (protocol, pv_norm) = archiver_core::registry::parse_pv_with_protocol(&q.pv);
     if let Err(e) = state
         .archiver_cmd
@@ -517,10 +520,13 @@ pub async fn receive_pv_migration(
             return ApiError::BadRequest(format!("invalid dbrType: {dbr_type_i}")).into_response();
         }
     };
-    let sample_mode = crate::dto::mgmt::parse_sample_mode(
+    let sample_mode = match crate::dto::mgmt::parse_sample_mode(
         bundle["samplingMethod"].as_str(),
         bundle["samplingPeriod"].as_f64(),
-    );
+    ) {
+        Ok(m) => m,
+        Err(e) => return ApiError::BadRequest(e).into_response(),
+    };
     let element_count = match bundle["elementCount"].as_i64() {
         Some(v) if v > 0 && v <= i32::MAX as i64 => v as i32,
         Some(v) => {

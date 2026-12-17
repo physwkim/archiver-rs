@@ -288,7 +288,8 @@ pub async fn put_pv_type_info(
         } else {
             None
         },
-    );
+    )
+    .map_err(ApiError::BadRequest)?;
 
     let element_count = parsed
         .element_count
