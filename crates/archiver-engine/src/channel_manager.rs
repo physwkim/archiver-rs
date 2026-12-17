@@ -902,15 +902,15 @@ impl ChannelManager {
         &self,
         pv_name: &str,
         requested: &RequestedSampling,
-    ) -> (SampleMode, Option<String>) {
+    ) -> anyhow::Result<(SampleMode, Option<String>)> {
         let policy = self.policy.as_ref().and_then(|p| p.find_policy(pv_name));
         let mode = match (requested, policy) {
             (RequestedSampling::Explicit(mode), _) | (RequestedSampling::Fallback(mode), None) => {
                 mode.clone()
             }
-            (RequestedSampling::Fallback(_), Some(p)) => p.to_sample_mode(),
+            (RequestedSampling::Fallback(_), Some(p)) => p.to_sample_mode()?,
         };
-        (mode, policy.map(|p| p.policy_name().to_string()))
+        Ok((mode, policy.map(|p| p.policy_name().to_string())))
     }
 
     /// Inner implementation of archive_pv, separated for cleanup safety.
@@ -924,7 +924,7 @@ impl ChannelManager {
             anyhow::bail!("PV {pv_name} is already being archived");
         }
 
-        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested);
+        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;
 
         // Connect to discover the native type.
         let channel = self.ca_client.create_channel(pv_name);
@@ -981,7 +981,7 @@ impl ChannelManager {
             anyhow::bail!("PV {pv_name} is already being archived");
         }
 
-        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested);
+        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;
 
         // Connect + introspect: a one-shot pvget tells us the value
         // shape. We rely on it instead of a `cainfo` analogue because

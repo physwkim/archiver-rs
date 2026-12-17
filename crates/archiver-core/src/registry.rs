@@ -226,11 +226,30 @@ pub enum RequestedSampling {
     Fallback(SampleMode),
 }
 
+/// Java's ArchivePVAction.minimumSamplingPeriod default.
+pub const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
+
 impl SampleMode {
-    fn to_db(&self) -> (&str, f64) {
+    /// A scan every `period_secs`, raised to [`MIN_SCAN_PERIOD_SECS`] as
+    /// Java does. A period that is not finite has no timer and is refused.
+    pub fn scan(period_secs: f64) -> anyhow::Result<Self> {
+        if !period_secs.is_finite() {
+            anyhow::bail!("sampling period {period_secs} is not a finite number of seconds");
+        }
+        Ok(Self::Scan {
+            period_secs: period_secs.max(MIN_SCAN_PERIOD_SECS),
+        })
+    }
+
+    fn to_db(&self) -> anyhow::Result<(&str, f64)> {
         match self {
-            Self::Monitor => ("monitor", 0.0),
-            Self::Scan { period_secs } => ("scan", *period_secs),
+            Self::Monitor => Ok(("monitor", 0.0)),
+            Self::Scan { period_secs } if Self::scan(*period_secs)? == *self => {
+                Ok(("scan", *period_secs))
+            }
+            Self::Scan { period_secs } => {
+                anyhow::bail!("sampling period {period_secs} is below {MIN_SCAN_PERIOD_SECS}s")
+            }
         }
     }
 
@@ -455,7 +474,7 @@ impl PvRegistry {
             );
         }
         let now = Utc::now().to_rfc3339();
-        let (mode_str, period) = sample_mode.to_db();
+        let (mode_str, period) = sample_mode.to_db()?;
 
         // UPSERT, not INSERT OR REPLACE: REPLACE deletes the row and
         // re-inserts only the columns named here, which nulled
@@ -684,7 +703,7 @@ impl PvRegistry {
     pub fn update_sample_mode(&self, pv_name: &str, mode: &SampleMode) -> anyhow::Result<bool> {
         let conn = self.lock_conn()?;
         let now = Utc::now().to_rfc3339();
-        let (mode_str, period) = mode.to_db();
+        let (mode_str, period) = mode.to_db()?;
         let rows = conn.execute(
             "UPDATE pv_info SET sample_mode = ?1, sample_period = ?2, updated_at = ?3 WHERE pv_name = ?4",
             params![mode_str, period, now, pv_name],
@@ -740,7 +759,7 @@ impl PvRegistry {
             refuse_shared_storage_key(&conn, pv_name)?;
         }
         let now = Utc::now().to_rfc3339();
-        let (mode_str, period) = sample_mode.to_db();
+        let (mode_str, period) = sample_mode.to_db()?;
         let created = created_at.unwrap_or(&now);
         let archive_fields_json = if archive_fields.is_empty() {
             None
@@ -1103,6 +1122,38 @@ mod tests {
             reg.get_pv("PV:Single").unwrap().unwrap().last_timestamp,
             Some(newer),
             "single-PV update must obey the same monotonic rule as the batch"
+        );
+    }
+
+    #[test]
+    fn a_scan_period_without_a_timer_is_never_stored() {
+        let reg = PvRegistry::in_memory().unwrap();
+        for period_secs in [f64::INFINITY, f64::NAN, 0.0, -1.0, 0.05] {
+            let mode = SampleMode::Scan { period_secs };
+            assert!(
+                reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &mode, 1)
+                    .is_err(),
+                "{period_secs}"
+            );
+        }
+        assert!(reg.get_pv("PV:Scan").unwrap().is_none());
+        assert!(SampleMode::scan(f64::INFINITY).is_err());
+        assert!(SampleMode::scan(f64::NAN).is_err());
+        assert_eq!(
+            SampleMode::scan(-1.0).unwrap(),
+            SampleMode::Scan {
+                period_secs: MIN_SCAN_PERIOD_SECS
+            }
+        );
+        reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        assert!(
+            reg.update_sample_mode("PV:Scan", &SampleMode::Scan { period_secs: 0.0 })
+                .is_err()
+        );
+        assert_eq!(
+            reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode,
+            SampleMode::Monitor
         );
     }
 

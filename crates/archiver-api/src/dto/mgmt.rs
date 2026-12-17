@@ -233,9 +233,6 @@ pub struct ExportRecord {
 
 // --- Conversion functions ---
 
-/// Minimum allowed scan period (100ms).
-const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
-
 pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> Result<SampleMode, String> {
     sample_mode_with(&SampleMode::Monitor, method, period)
 }
@@ -276,11 +273,7 @@ pub fn sample_mode_with(
     if !scan {
         return Ok(SampleMode::Monitor);
     }
-    let period_secs = period
-        .or(current_period)
-        .unwrap_or(1.0)
-        .max(MIN_SCAN_PERIOD_SECS);
-    Ok(SampleMode::Scan { period_secs })
+    SampleMode::scan(period.or(current_period).unwrap_or(1.0)).map_err(|e| e.to_string())
 }
 
 pub fn record_to_report_entry(r: PvRecord) -> ReportEntry {

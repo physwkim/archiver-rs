@@ -2223,6 +2223,17 @@ async fn test_archive_pv_refuses_sampling_parameters_it_cannot_honour() {
         .clone()
         .oneshot(post_json(
             "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "BAD:Inf", "samplingmethod": "SCAN", "samplingperiod": "inf"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.archive_request("BAD:Inf").is_none());
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
             serde_json::json!({"pv": "BAD:Two", "samplingmethod": "SCAN", "samplingperiod": "fast"}),
         ))
         .await
