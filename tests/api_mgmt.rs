@@ -2258,3 +2258,110 @@ async fn test_change_archival_parameters_period_only_keeps_method() {
         SampleMode::Monitor
     );
 }
+
+#[tokio::test]
+async fn test_registry_rewrites_keep_the_pva_protocol() {
+    use archiver_core::registry::Protocol;
+    use archiver_core::types::ArchDbType;
+
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    reg.register_pv_with_protocol(
+        "PVA:Sig",
+        ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+        Protocol::Pva,
+    )
+    .unwrap();
+    reg.set_status("PVA:Sig", PvStatus::Paused).unwrap();
+    let protocol = |pv: &str| reg.get_pv(pv).unwrap().unwrap().protocol;
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=PVA:Sig&override=true",
+            serde_json::json!({"PREC": "2"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["protocol"], "pva");
+    assert_eq!(protocol("PVA:Sig"), Protocol::Pva);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(&format!(
+            "/mgmt/bpl/changeTypeForPV?pv=PVA:Sig&newtype={}",
+            ArchDbType::ScalarInt as i32
+        )))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(protocol("PVA:Sig"), Protocol::Pva);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/renamePV?pv=PVA:Sig&newname=PVA:Renamed",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(protocol("PVA:Renamed"), Protocol::Pva);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/exportConfig"))
+        .await
+        .unwrap();
+    let exported: Vec<serde_json::Value> = body_to_json(resp.into_body())
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["pvName"] == "PVA:Sig")
+        .cloned()
+        .collect();
+    assert_eq!(exported[0]["protocol"], "pva");
+    let (app2, _engine2, reg2, _dir2) = build_test_app_with_fake_engine().await;
+    let resp = app2
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::Value::Array(exported),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reg2.get_pv("PVA:Sig").unwrap().unwrap().protocol,
+        Protocol::Pva
+    );
+}
+
+#[tokio::test]
+async fn test_receive_pv_migration_keeps_the_protocol() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Pva",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "protocol": "pva",
+        "samples": [],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        registry.get_pv("MIGRATED:Pva").unwrap().unwrap().protocol,
+        archiver_core::registry::Protocol::Pva
+    );
+}

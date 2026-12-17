@@ -57,6 +57,15 @@ async fn build_cluster_test_app(
     local_storage: Arc<PlainPbStoragePlugin>,
     peer_url: &str,
 ) -> axum::Router {
+    build_cluster_test_app_with(local_registry, local_storage, peer_url, false).await
+}
+
+async fn build_cluster_test_app_with(
+    local_registry: Arc<PvRegistry>,
+    local_storage: Arc<PlainPbStoragePlugin>,
+    peer_url: &str,
+    reassign_appliance_enabled: bool,
+) -> axum::Router {
     let (channel_mgr, _rx) = common::manager(local_registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
 
@@ -77,7 +86,7 @@ async fn build_cluster_test_app(
             api_key: None,
         }],
         api_key: None,
-        reassign_appliance_enabled: false,
+        reassign_appliance_enabled,
     };
 
     let repo = Arc::new(RegistryRepository::new(local_registry));
@@ -98,7 +107,7 @@ async fn build_cluster_test_app(
         trust_proxy_headers: false,
         failover: None,
         etl_chain: Vec::new(),
-        reassign_appliance_enabled: false,
+        reassign_appliance_enabled,
     };
     build_router(state, &SecurityConfig::default())
 }
@@ -1103,4 +1112,42 @@ async fn test_different_peers_get_different_keys() {
     assert_eq!(resp.status(), StatusCode::OK);
     let record = peer1_reg.get_pv("P1:PV").unwrap().unwrap();
     assert_eq!(record.status, archiver_core::registry::PvStatus::Paused);
+}
+
+#[tokio::test]
+async fn test_reassign_appliance_keeps_the_protocol() {
+    use archiver_core::registry::Protocol;
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage).await;
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv_with_protocol(
+            "MOVE:Pva",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+            Protocol::Pva,
+        )
+        .unwrap();
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer_url, true).await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Pva&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    assert_eq!(
+        peer_reg.get_pv("MOVE:Pva").unwrap().unwrap().protocol,
+        Protocol::Pva
+    );
 }

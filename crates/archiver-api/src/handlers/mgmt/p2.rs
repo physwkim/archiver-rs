@@ -257,6 +257,7 @@ pub async fn change_type_for_pv(
         record.alias_for.as_deref(),
         &record.archive_fields,
         record.policy_name.as_deref(),
+        record.protocol,
     ) {
         return ApiError::internal(e).into_response();
     }
@@ -440,6 +441,7 @@ pub async fn reassign_appliance(
         "prec": record.prec,
         "egu": record.egu,
         "archiveFields": record.archive_fields,
+        "protocol": record.protocol,
         "samples": samples_json,
     });
     let body = axum::body::Bytes::from(bundle.to_string());
@@ -546,6 +548,15 @@ pub async fn receive_pv_migration(
                 .collect()
         })
         .unwrap_or_default();
+    let protocol = match bundle.get("protocol") {
+        None => archiver_core::registry::Protocol::Ca,
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                return ApiError::BadRequest(format!("invalid protocol: {e}")).into_response();
+            }
+        },
+    };
     let samples = match bundle["samples"].as_array() {
         Some(s) => s,
         None => return ApiError::BadRequest("samples missing".to_string()).into_response(),
@@ -568,6 +579,7 @@ pub async fn receive_pv_migration(
         None,
         &archive_fields,
         None,
+        protocol,
     ) {
         return ApiError::internal(e).into_response();
     }

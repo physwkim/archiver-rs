@@ -17,7 +17,8 @@ use crate::types::ArchDbType;
 ///
 /// Selected from a `pva://` / `ca://` prefix on the user-supplied name.
 /// Unprefixed names default to [`Protocol::Ca`] for Java EAA parity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// Channel Access (the original EPICS protocol).
     #[default]
@@ -672,43 +673,10 @@ impl PvRegistry {
         Ok(rows > 0)
     }
 
-    /// Import a PV with default CA protocol — backwards-compatible
-    /// wrapper around [`import_pv_with_protocol`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn import_pv(
-        &self,
-        pv_name: &str,
-        dbr_type: ArchDbType,
-        sample_mode: &SampleMode,
-        element_count: i32,
-        status: PvStatus,
-        created_at: Option<&str>,
-        prec: Option<&str>,
-        egu: Option<&str>,
-        alias_for: Option<&str>,
-        archive_fields: &[String],
-        policy_name: Option<&str>,
-    ) -> anyhow::Result<()> {
-        self.import_pv_with_protocol(
-            pv_name,
-            dbr_type,
-            sample_mode,
-            element_count,
-            status,
-            created_at,
-            prec,
-            egu,
-            alias_for,
-            archive_fields,
-            policy_name,
-            Protocol::Ca,
-        )
-    }
-
     /// Import a PV with all fields in a single SQL operation.
     /// Used during config import to atomically set status, created_at, and metadata.
     #[allow(clippy::too_many_arguments)]
-    pub fn import_pv_with_protocol(
+    pub fn import_pv(
         &self,
         pv_name: &str,
         dbr_type: ArchDbType,
@@ -1431,6 +1399,7 @@ mod tests {
             Some("PV:Real"),
             &fields,
             Some("ring"),
+            Protocol::Ca,
         )
         .unwrap();
 
@@ -1470,6 +1439,7 @@ mod tests {
             None,
             &[],
             None,
+            Protocol::Ca,
         )
         .unwrap();
 
@@ -1716,6 +1686,7 @@ mod tests {
             None,
             &[],
             None,
+            Protocol::Ca,
         )
         .unwrap();
         assert_eq!(

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use archiver_core::registry::{PvRecord, PvStatus, SampleMode};
+use archiver_core::registry::{Protocol, PvRecord, PvStatus, SampleMode};
 
 #[derive(Serialize, Deserialize)]
 pub struct BulkResult {
@@ -227,6 +227,8 @@ pub struct ExportRecord {
         default
     )]
     pub policy_name: Option<String>,
+    #[serde(default)]
+    pub protocol: Protocol,
 }
 
 // --- Conversion functions ---

@@ -52,6 +52,7 @@ pub fn import_config(
             r.alias_for.as_deref(),
             r.archive_fields.as_deref().unwrap_or(&[]),
             r.policy_name.as_deref(),
+            r.protocol,
         ) {
             Ok(()) => imported += 1,
             Err(e) => {

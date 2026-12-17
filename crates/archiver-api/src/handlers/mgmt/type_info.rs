@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
-use archiver_core::registry::{PvStatus, SampleMode};
+use archiver_core::registry::{Protocol, PvStatus, SampleMode};
 
 use crate::AppState;
 use crate::dto::mgmt::{ClusterParam, PvNameParam, record_to_type_info};
@@ -172,6 +172,8 @@ pub struct PutTypeInfoBody {
     pub archive_fields: Option<Vec<String>>,
     #[serde(rename = "policyName", default)]
     pub policy_name: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
 }
 
 pub async fn put_pv_type_info(
@@ -325,6 +327,10 @@ pub async fn put_pv_type_info(
         .policy_name
         .clone()
         .or_else(|| existing.as_ref().and_then(|r| r.policy_name.clone()));
+    let protocol = parsed
+        .protocol
+        .or_else(|| existing.as_ref().map(|r| r.protocol))
+        .unwrap_or_default();
 
     state
         .pv_cmd
@@ -340,6 +346,7 @@ pub async fn put_pv_type_info(
             alias_for.as_deref(),
             &archive_fields,
             policy_name.as_deref(),
+            protocol,
         )
         .map_err(ApiError::internal)?;
 
@@ -527,6 +534,7 @@ pub async fn rename_pv(
         None, // not an alias
         &source.archive_fields,
         source.policy_name.as_deref(),
+        source.protocol,
     ) {
         return ApiError::internal(e).into_response();
     }

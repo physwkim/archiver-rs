@@ -36,6 +36,7 @@ pub async fn export_config(State(state): State<AppState>) -> Result<impl IntoRes
                 alias_for: r.alias_for,
                 archive_fields,
                 policy_name: r.policy_name,
+                protocol: r.protocol,
             }
         })
         .collect();

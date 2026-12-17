@@ -297,6 +297,7 @@ impl PvCommandRepository for InMemoryPvRepository {
         alias_for: Option<&str>,
         archive_fields: &[String],
         policy_name: Option<&str>,
+        protocol: archiver_core::registry::Protocol,
     ) -> anyhow::Result<()> {
         let created = created_at
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -318,7 +319,7 @@ impl PvCommandRepository for InMemoryPvRepository {
             alias_for: alias_for.map(|s| s.to_string()),
             archive_fields: archive_fields.to_vec(),
             policy_name: policy_name.map(|s| s.to_string()),
-            protocol: archiver_core::registry::Protocol::Ca,
+            protocol,
         };
         self.pvs.lock().unwrap().insert(pv.to_string(), record);
         Ok(())
