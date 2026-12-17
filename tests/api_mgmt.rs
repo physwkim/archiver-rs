@@ -2491,3 +2491,37 @@ async fn test_bulk_pause_resume_delete_act_on_the_alias_target() {
     assert_eq!(status("SIM:Sine"), None);
     assert_eq!(status("DEV:Foo"), None);
 }
+
+#[tokio::test]
+async fn test_pause_resume_delete_refuse_a_pv_that_is_not_archived() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+
+    for uri in [
+        "/mgmt/bpl/pauseArchivingPV?pv=NOPE:PV",
+        "/mgmt/bpl/resumeArchivingPV?pv=NOPE:PV",
+        "/mgmt/bpl/deletePV?pv=NOPE:PV",
+    ] {
+        let resp = app.clone().oneshot(get_request(uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    for uri in [
+        "/mgmt/bpl/pauseArchivingPV",
+        "/mgmt/bpl/resumeArchivingPV",
+        "/mgmt/bpl/deletePV",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json(uri, serde_json::json!(["NOPE:PV"])))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = body_to_json(resp.into_body()).await;
+        assert_eq!(
+            body[0]["status"], "PV NOPE:PV is not currently being archived",
+            "{uri}"
+        );
+    }
+
+    assert!(reg.get_pv("NOPE:PV").unwrap().is_none());
+}

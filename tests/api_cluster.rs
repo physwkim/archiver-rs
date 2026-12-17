@@ -457,8 +457,7 @@ async fn test_x_archiver_proxied_prevents_loop() {
     let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
 
     // With X-Archiver-Proxied header, should NOT attempt cluster proxy.
-    // It handles the request locally instead. For a non-existent PV,
-    // pause_pv fails but the handler still returns a result (either OK or error).
+    // It handles the request locally instead and refuses the unknown PV.
     let resp = app
         .oneshot(get_request_with_header(
             "/mgmt/bpl/pauseArchivingPV?pv=NONEXIST:PV",
@@ -467,13 +466,7 @@ async fn test_x_archiver_proxied_prevents_loop() {
         ))
         .await
         .unwrap();
-    // The key assertion: request was handled locally (not proxied).
-    // We just verify it returned *some* response without timing out on proxy.
-    assert!(
-        resp.status() == StatusCode::OK || resp.status() == StatusCode::INTERNAL_SERVER_ERROR,
-        "Expected local handling, got {}",
-        resp.status()
-    );
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

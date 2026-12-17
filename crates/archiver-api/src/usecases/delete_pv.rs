@@ -16,6 +16,8 @@ pub async fn delete_pv(
     pv: &str,
     delete_data: bool,
 ) -> Result<DeletePvResult, ApiError> {
+    super::pause_resume::archived_pv(pv_query, pv)?;
+
     // Java parity (d7e4c5e2): drop every alias pointing at this PV
     // BEFORE removing the PV row itself, otherwise the alias rows are
     // orphaned and resolve to NotFound (or worse, route across peers).

@@ -375,11 +375,12 @@ pub async fn pause_archiving_pv(
     {
         return Ok(resp);
     }
-    state
-        .archiver_cmd
-        .pause_pv(&canonical)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Failed to pause PV {canonical}: {e}")))?;
+    crate::usecases::pause_resume::pause_pv(
+        state.pv_query.as_ref(),
+        state.archiver_cmd.as_ref(),
+        &canonical,
+    )
+    .await?;
     // Java parity (92db337): consolidate STS/MTS into LTS so the paused
     // PV's data isn't stranded mid-tier with no further migrations.
     consolidate_on_pause(&state, &canonical).await;
@@ -464,14 +465,20 @@ async fn pause_pvs_bulk(
         );
     }
     for pv in &local_pvs {
-        let status = match state.archiver_cmd.pause_pv(pv).await {
+        let status = match crate::usecases::pause_resume::pause_pv(
+            state.pv_query.as_ref(),
+            state.archiver_cmd.as_ref(),
+            pv,
+        )
+        .await
+        {
             Ok(()) => {
                 consolidate_on_pause(state, pv).await;
                 "Successfully paused".to_string()
             }
             Err(e) => {
                 tracing::warn!(pv, "Failed to pause: {e}");
-                format!("Failed to pause: {e}")
+                bulk_failure(e)
             }
         };
         results.push(BulkResult {
@@ -497,11 +504,17 @@ async fn resume_pvs_bulk(
         );
     }
     for pv in &local_pvs {
-        let status = match state.archiver_cmd.resume_pv(pv).await {
+        let status = match crate::usecases::pause_resume::resume_pv(
+            state.pv_query.as_ref(),
+            state.archiver_cmd.as_ref(),
+            pv,
+        )
+        .await
+        {
             Ok(()) => "Successfully resumed".to_string(),
             Err(e) => {
                 tracing::warn!(pv, "Failed to resume: {e}");
-                format!("Failed to resume: {e}")
+                bulk_failure(e)
             }
         };
         results.push(BulkResult {
@@ -510,6 +523,13 @@ async fn resume_pvs_bulk(
         });
     }
     axum::Json(results).into_response()
+}
+
+fn bulk_failure(e: ApiError) -> String {
+    match e {
+        ApiError::BadRequest(msg) | ApiError::Internal(msg) => msg,
+        other => other.to_string(),
+    }
 }
 
 /// Drain every ETL tier for `pv` so its current data lands at the bottom
@@ -542,11 +562,12 @@ pub async fn resume_archiving_pv(
     {
         return Ok(resp);
     }
-    state
-        .archiver_cmd
-        .resume_pv(&canonical)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Failed to resume PV {canonical}: {e}")))?;
+    crate::usecases::pause_resume::resume_pv(
+        state.pv_query.as_ref(),
+        state.archiver_cmd.as_ref(),
+        &canonical,
+    )
+    .await?;
     Ok(format!("Successfully resumed PV {canonical}").into_response())
 }
 
@@ -643,7 +664,7 @@ pub async fn bulk_delete_pv(
             Ok(r) => format!("Deleted (files: {})", r.files_deleted),
             Err(e) => {
                 tracing::warn!(pv, "Bulk delete failed: {e}");
-                format!("Failed: {e}")
+                bulk_failure(e)
             }
         };
         results.push(BulkResult {
