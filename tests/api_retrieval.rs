@@ -14,6 +14,7 @@ use archiver_core::registry::{PvRegistry, SampleMode};
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::plainpb::reader::PbFileReader;
+use archiver_core::storage::tiered::TieredStorage;
 use archiver_core::storage::traits::{EventStream, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 
@@ -336,6 +337,105 @@ async fn test_get_data_mean_constant_window_gives_the_prior_value() {
         chrono::DateTime::<chrono::Utc>::from(end + Duration::from_secs(120)).timestamp();
     let bin_before = (from_secs / 60 - 1) * 60;
     assert_eq!(data[0]["secs"].as_i64().unwrap(), bin_before);
+}
+
+/// An app serving `storage`, with `pv` archived as a double.
+async fn app_over(storage: Arc<dyn StoragePlugin>, pv: &str) -> axum::Router {
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    build_router(state, &SecurityConfig::default())
+}
+
+/// STS hourly, MTS daily and LTS yearly under `dir`.
+fn tiers(dir: &std::path::Path) -> Arc<TieredStorage> {
+    let tier = |name: &str, granularity| {
+        Arc::new(PlainPbStoragePlugin::new(name, dir.join(name), granularity))
+    };
+    Arc::new(TieredStorage {
+        sts: tier("STS", PartitionGranularity::Hour),
+        mts: tier("MTS", PartitionGranularity::Day),
+        lts: tier("LTS", PartitionGranularity::Year),
+    })
+}
+
+/// 2024-03-15 at `h:m:s` UTC.
+fn on_day(h: u32, m: u32, s: u32) -> SystemTime {
+    chrono::NaiveDate::from_ymd_opt(2024, 3, 15)
+        .unwrap()
+        .and_hms_opt(h, m, s)
+        .unwrap()
+        .and_utc()
+        .into()
+}
+
+async fn put(storage: &dyn StoragePlugin, pv: &str, at: SystemTime, val: f64) {
+    let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(val));
+    storage
+        .append_event(pv, ArchDbType::ScalarDouble, &sample)
+        .await
+        .unwrap();
+    storage.flush_writes().await.unwrap();
+}
+
+async fn get_json(app: &axum::Router, uri: &str) -> Vec<serde_json::Value> {
+    let resp = app.clone().oneshot(get_request(uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    json[0]["data"].as_array().unwrap().clone()
+}
+
+/// ETL copies a partition before it deletes it, so between the two the
+/// same samples sit in two tiers; a client sees each once, and a count
+/// counts it once.
+#[tokio::test]
+async fn test_get_data_tiers_holding_the_same_samples_send_each_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tiers(dir.path());
+    for i in 0..10 {
+        let at = on_day(10, 0, i);
+        put(storage.mts.as_ref(), "T:Dup", at, i as f64).await;
+        put(storage.sts.as_ref(), "T:Dup", at, i as f64).await;
+    }
+    let app = app_over(storage, "T:Dup").await;
+    let from = to_rfc3339(on_day(10, 0, 0));
+    let to = to_rfc3339(on_day(10, 0, 30));
+
+    let data = get_json(
+        &app,
+        &format!("/retrieval/data/getData.json?pv=T:Dup&from={from}&to={to}"),
+    )
+    .await;
+    let vals: Vec<f64> = data.iter().map(|d| d["val"].as_f64().unwrap()).collect();
+    assert_eq!(vals, (0..10).map(f64::from).collect::<Vec<_>>());
+
+    let counts = get_json(
+        &app,
+        &format!("/retrieval/data/getData.json?pv=count_60(T:Dup)&from={from}&to={to}"),
+    )
+    .await;
+    let total: f64 = counts.iter().map(|d| d["val"].as_f64().unwrap()).sum();
+    assert_eq!(total, 10.0);
 }
 
 // --- Binary search / open_seeked tests ---

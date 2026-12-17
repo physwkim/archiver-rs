@@ -371,14 +371,14 @@ fn resolve_alias(state: &AppState, name: &str) -> String {
 }
 
 /// Build the EventStream for a retrieval request, applying failover merge if
-/// configured. The post-processor (if any) runs on the merged + deduped
-/// stream, so peer samples are summarised together with local ones rather
-/// than each side being summarised independently and then mixed.
+/// configured. The post-processor (if any) runs on the merged stream, so
+/// peer samples are summarised together with local ones rather than each
+/// side being summarised independently and then mixed.
 async fn build_retrieval_stream(
     state: &AppState,
     rp: &RetrievalParams,
 ) -> anyhow::Result<Box<dyn archiver_core::storage::traits::EventStream>> {
-    use archiver_core::retrieval::merge::{DedupTimestampStream, MergedEventStream};
+    use archiver_core::retrieval::merge::MergedEventStream;
     use archiver_core::retrieval::query::query_data;
 
     let post = resolve_post_processor(rp);
@@ -417,12 +417,10 @@ async fn build_retrieval_stream(
     let desc = streams[0].description().clone();
     let merged: Box<dyn archiver_core::storage::traits::EventStream> =
         Box::new(MergedEventStream::new(desc, streams));
-    let dedup: Box<dyn archiver_core::storage::traits::EventStream> =
-        Box::new(DedupTimestampStream::new(merged));
 
     Ok(match post {
-        Some(pp) => pp.process(dedup),
-        None => dedup,
+        Some(pp) => pp.process(merged),
+        None => merged,
     })
 }
 
