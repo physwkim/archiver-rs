@@ -13,7 +13,7 @@ const DEFAULT_MOVE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 use crate::registry::{PvRegistry, PvStatus};
 use crate::storage::partition::{PartitionGranularity, partition_start};
 use crate::storage::plainpb::reader::PbFileReader;
-use crate::storage::plainpb::{PlainPbStoragePlugin, list_pv_pb_files_pub};
+use crate::storage::plainpb::{PlainPbStoragePlugin, list_pv_ckpt_files, list_pv_pb_files_pub};
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin};
 
 /// ETL executor — periodically moves data from source tier to destination tier.
@@ -166,22 +166,9 @@ impl EtlExecutor {
             return Ok(());
         }
 
-        let source_root = self.source.root_folder();
-        if !source_root.exists() {
+        if !self.source.root_folder().exists() {
             return Ok(());
         }
-
-        // Reap terminal orphan checkpoints before moving. A checkpoint whose
-        // owning source has been deleted (a crash in the commit's
-        // delete-source → remove-checkpoint window) is otherwise never cleared
-        // once its dest partition is terminal (no further source aggregates
-        // into it), and the NEXT tier's `move_file` defers on that checkpoint
-        // forever — a permanent migration wedge. This executor is the correct
-        // owner of the sweep: it holds BOTH the tier that carries the
-        // checkpoint (its dest) and the tier that holds the owner (its source),
-        // so it alone can verify owner-gone. The next tier cannot (it does not
-        // know where the finer tier lives).
-        self.reap_orphan_checkpoints(source_root).await?;
 
         let Some(registry) = self.pv_registry.as_ref() else {
             debug!("ETL: no PV registry wired; no PVs to move");
@@ -200,9 +187,22 @@ impl EtlExecutor {
         Ok(())
     }
 
-    /// One PV's ETL as of `now`: select its movable partitions in the
-    /// source tier and move each.
+    /// One PV's ETL as of `now`: reap its orphan checkpoints, then select
+    /// its movable partitions in the source tier and move each.
     async fn run_pv(&self, pv: &str, now: SystemTime) -> anyhow::Result<()> {
+        // Reap terminal orphan checkpoints before moving. A checkpoint whose
+        // owning source has been deleted (a crash in the commit's
+        // delete-source → remove-checkpoint window) is otherwise never cleared
+        // once its dest partition is terminal (no further source aggregates
+        // into it), and the NEXT tier's `move_file` defers on that checkpoint
+        // forever — a permanent migration wedge. This executor is the correct
+        // owner of the sweep: it holds BOTH the tier that carries the
+        // checkpoint (its dest) and the tier that holds the owner (its source),
+        // so it alone can verify owner-gone. The next tier cannot (it does not
+        // know where the finer tier lives).
+        if let Err(e) = self.reap_orphan_checkpoints(pv).await {
+            warn!(pv, "ETL checkpoint reap failed: {e:#}");
+        }
         let files = list_pv_pb_files_pub(self.source.root_folder(), pv)?;
         let movable = select_movable(
             &files,
@@ -230,15 +230,15 @@ impl EtlExecutor {
     /// (owner-gone) or torn checkpoints. A parseable checkpoint whose owner is
     /// still on disk is an in-flight aggregation and is left untouched.
     ///
-    /// `source_root` is passed in (already confirmed to exist by the caller) so
-    /// the owner's path can be reconstructed by mirroring the checkpoint's
+    /// The owner's path is reconstructed by mirroring the checkpoint's
     /// dest-relative sub-directory into the source tier — both tiers lay a PV's
     /// partitions out under the same relative path.
-    async fn reap_orphan_checkpoints(&self, source_root: &Path) -> anyhow::Result<()> {
+    async fn reap_orphan_checkpoints(&self, pv: &str) -> anyhow::Result<()> {
         let _gate = self.move_gate.lock().await;
 
+        let source_root = self.source.root_folder();
         let dest_root = self.dest.root_folder();
-        for ckpt_path in list_ckpt_files(dest_root)? {
+        for ckpt_path in list_pv_ckpt_files(dest_root, pv)? {
             let ck = match read_ckpt(&ckpt_path) {
                 Some(ck) => ck,
                 None => {
@@ -1174,25 +1174,6 @@ fn read_partition_timestamps_in_range(
         }
     }
     Ok(set)
-}
-
-/// Recursively list all `.pb.etl_ckpt` checkpoint sidecars under a directory.
-/// Matches the `etl_ckpt` extension only, so the `.etl_ckpt.tmp` scratch file
-/// of an in-flight atomic overwrite (extension `tmp`) is never returned.
-fn list_ckpt_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(list_ckpt_files(&path)?);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("etl_ckpt") {
-                files.push(path);
-            }
-        }
-    }
-    Ok(files)
 }
 
 #[cfg(test)]
@@ -2665,7 +2646,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
 
         let pv = "SimpleSine";
 
@@ -2730,7 +2712,8 @@ mod tests {
         let sts = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let mts = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
         let lts = plugin(tmp.path().join("lts"), "LTS", PartitionGranularity::Year);
-        let sts_mts = EtlExecutor::new(sts.clone(), mts.clone(), 3600, 0, 100);
+        let sts_mts = EtlExecutor::new(sts.clone(), mts.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
         let mts_lts = EtlExecutor::new(mts.clone(), lts.clone(), 3600, 0, 100);
 
         let pv = "SimpleSine";
@@ -2780,6 +2763,58 @@ mod tests {
         assert_eq!(count_samples(&lts_path), 20, "D's samples reached LTS once");
     }
 
+    /// An unreadable directory in either tier (a `lost+found` at the
+    /// mount root) is no PV's; a registered PV still has its orphan
+    /// checkpoint reaped and its partitions moved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_once_unaffected_by_unreadable_dirs_in_either_tier() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let pv = "ETL:Ok";
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3)
+            .with_pv_registry(registry_with(&[pv]));
+
+        let old = sample_at(BASE_SECS, 1.0);
+        let live = sample_at(BASE_SECS + 3600, 2.0);
+        write_source_partition(&src, pv, std::slice::from_ref(&old)).await;
+        write_source_partition(&src, pv, std::slice::from_ref(&live)).await;
+        let orphan_ckpt = dest
+            .file_path_for(pv, old.timestamp + Duration::from_secs(10 * 86_400))
+            .with_extension("pb.etl_ckpt");
+        dest.create_etl_sidecar(
+            &orphan_ckpt,
+            &ckpt_contents(CkptState::Committed, 0, "Ok:1999_01_01_00.pb", false),
+        )
+        .unwrap();
+        let locked = [
+            tmp.path().join("sts/lost+found"),
+            tmp.path().join("mts/lost+found"),
+        ];
+        for dir in &locked {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let result = exec
+            .run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86_400))
+            .await;
+        for dir in &locked {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        result.unwrap();
+
+        assert_eq!(count_samples(&dest.file_path_for(pv, old.timestamp)), 1);
+        assert!(!src.file_path_for(pv, old.timestamp).exists());
+        assert!(
+            !orphan_ckpt.exists(),
+            "the PV's orphan checkpoint is reaped"
+        );
+    }
+
     #[tokio::test]
     async fn reap_copying_orphan_preserves_tail_never_truncates() {
         // Round-5 Finding 1: with fsync_on_flush=false (the default) and
@@ -2793,7 +2828,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
 
         let pv = "SimpleSine";
         // D holds 20 durably-committed samples.
@@ -2842,7 +2878,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["Sim:Orphan"]));
 
         // A colon in the PV name → pv_key "Sim/Orphan" → the partition lives in
         // a subdir (`<root>/Sim/Orphan:<part>.pb`), so the reap reconstructs the

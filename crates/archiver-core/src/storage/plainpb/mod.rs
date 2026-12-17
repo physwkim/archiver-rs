@@ -2025,6 +2025,11 @@ pub fn list_pv_pb_files_pub(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf
     list_pv_pb_files(root, pv)
 }
 
+/// One PV's ETL checkpoints (`.pb.etl_ckpt`) in a tier.
+pub fn list_pv_ckpt_files(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
+    list_key_files(root, &pv_name_to_key(pv), ".pb.etl_ckpt")
+}
+
 fn list_pv_pb_files(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = list_key_files(root, &pv_name_to_key(pv), ".pb")?;
     files.sort();
