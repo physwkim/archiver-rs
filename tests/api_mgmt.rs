@@ -2227,3 +2227,34 @@ async fn test_archive_pv_refuses_sampling_parameters_it_cannot_honour() {
     );
     assert!(engine.archive_request("BAD:Three").is_none());
 }
+
+#[tokio::test]
+async fn test_change_archival_parameters_period_only_keeps_method() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/changeArchivalParameters?pv=TEST:Counter&samplingperiod=5",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reg.get_pv("TEST:Counter").unwrap().unwrap().sample_mode,
+        SampleMode::Scan { period_secs: 5.0 }
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/changeArchivalParameters?pv=SIM:Sine&samplingperiod=5",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reg.get_pv("SIM:Sine").unwrap().unwrap().sample_mode,
+        SampleMode::Monitor
+    );
+}

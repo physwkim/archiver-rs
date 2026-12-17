@@ -1,5 +1,6 @@
-use archiver_core::registry::{PvStatus, SampleMode};
+use archiver_core::registry::PvStatus;
 
+use crate::dto::mgmt::sample_mode_with;
 use crate::errors::ApiError;
 use crate::services::traits::{ArchiverCommand, PvCommandRepository, PvQueryRepository};
 
@@ -8,9 +9,22 @@ pub async fn change_parameters(
     pv_cmd: &dyn PvCommandRepository,
     archiver_cmd: &dyn ArchiverCommand,
     pv: &str,
-    new_mode: &SampleMode,
+    sampling_method: Option<&str>,
+    sampling_period: Option<f64>,
 ) -> Result<String, ApiError> {
-    match pv_cmd.update_sample_mode(pv, new_mode) {
+    let record = match pv_query.get_pv(pv) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(ApiError::NotFound(format!("PV {pv} not found"))),
+        Err(e) => {
+            return Err(ApiError::Internal(format!(
+                "Failed to read parameters for {pv}: {e}"
+            )));
+        }
+    };
+    let new_mode = sample_mode_with(&record.sample_mode, sampling_method, sampling_period)
+        .map_err(ApiError::BadRequest)?;
+
+    match pv_cmd.update_sample_mode(pv, &new_mode) {
         Ok(false) => return Err(ApiError::NotFound(format!("PV {pv} not found"))),
         Err(e) => {
             return Err(ApiError::Internal(format!(
@@ -19,11 +33,6 @@ pub async fn change_parameters(
         }
         Ok(true) => {}
     }
-
-    let record = match pv_query.get_pv(pv) {
-        Ok(Some(r)) => r,
-        _ => return Ok(format!("Updated parameters for {pv}")),
-    };
 
     if record.status == PvStatus::Active {
         if let Err(e) = archiver_cmd.pause_pv(pv).await {

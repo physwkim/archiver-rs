@@ -640,15 +640,13 @@ pub async fn change_archival_parameters(
     {
         return Ok(resp);
     }
-    let new_mode = parse_sample_mode(params.samplingmethod.as_deref(), params.samplingperiod)
-        .map_err(ApiError::BadRequest)?;
-
     let msg = crate::usecases::change_parameters::change_parameters(
         state.pv_query.as_ref(),
         state.pv_cmd.as_ref(),
         state.archiver_cmd.as_ref(),
         &canonical,
-        &new_mode,
+        params.samplingmethod.as_deref(),
+        params.samplingperiod,
     )
     .await?;
 

@@ -235,17 +235,38 @@ pub struct ExportRecord {
 const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
 
 pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> Result<SampleMode, String> {
-    match method {
-        None => Ok(SampleMode::Monitor),
-        Some(m) if m.eq_ignore_ascii_case("scan") => {
-            let period_secs = period.unwrap_or(1.0).max(MIN_SCAN_PERIOD_SECS);
-            Ok(SampleMode::Scan { period_secs })
+    sample_mode_with(&SampleMode::Monitor, method, period)
+}
+
+/// `current` with the requested method and period applied; a parameter
+/// the request leaves out keeps its current value.
+pub fn sample_mode_with(
+    current: &SampleMode,
+    method: Option<&str>,
+    period: Option<f64>,
+) -> Result<SampleMode, String> {
+    let current_period = match current {
+        SampleMode::Scan { period_secs } => Some(*period_secs),
+        SampleMode::Monitor => None,
+    };
+    let scan = match method {
+        None => current_period.is_some(),
+        Some(m) if m.eq_ignore_ascii_case("scan") => true,
+        Some(m) if m.eq_ignore_ascii_case("monitor") => false,
+        Some(other) => {
+            return Err(format!(
+                "unknown sampling method {other:?}; expected SCAN or MONITOR"
+            ));
         }
-        Some(m) if m.eq_ignore_ascii_case("monitor") => Ok(SampleMode::Monitor),
-        Some(other) => Err(format!(
-            "unknown sampling method {other:?}; expected SCAN or MONITOR"
-        )),
+    };
+    if !scan {
+        return Ok(SampleMode::Monitor);
     }
+    let period_secs = period
+        .or(current_period)
+        .unwrap_or(1.0)
+        .max(MIN_SCAN_PERIOD_SECS);
+    Ok(SampleMode::Scan { period_secs })
 }
 
 pub fn record_to_report_entry(r: PvRecord) -> ReportEntry {
