@@ -181,6 +181,25 @@ impl Live {
         }
     }
 
+    /// Archive the PV by `mode`, with `fields` in its pvRequest.
+    async fn archive(&self, mode: &SampleMode, fields: &[&str]) {
+        if fields.is_empty() {
+            self.mgr
+                .archive_pv(self.name, mode, Protocol::Pva)
+                .await
+                .expect("archive_pv over PVA");
+            return;
+        }
+        self.registry
+            .register_pv_with_protocol(self.name, ArchDbType::ScalarDouble, mode, 1, Protocol::Pva)
+            .unwrap();
+        let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+        self.registry
+            .update_archive_fields(self.name, &fields)
+            .unwrap();
+        assert_eq!(self.mgr.restore_from_registry().await.unwrap(), 1);
+    }
+
     fn counters(&self) -> PvCountersSnapshot {
         self.mgr
             .all_pv_counters()
@@ -286,51 +305,95 @@ async fn pva_monitor_samples_land_in_plainpb_and_registry() {
     live.shutdown().await;
 }
 
+fn field_value(sample: &ArchiverSample, name: &str) -> Option<String> {
+    sample
+        .field_values
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+}
+
 /// Server-side close/reopen against an IOC whose clock runs two hours
-/// behind. The monitor's `MonitorConnEvent::Finished` must flip the PV
-/// to disconnected without waiting for the 60 s watchdog, the fast
-/// path must re-subscribe on its own, and the first sample after the
-/// reconnect — outside the 30-minute drift window like every sample
-/// from this IOC — must be stored through the `first_after_connect`
-/// bypass instead of dropped.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pva_reconnect_first_sample_bypasses_drift_filter() {
-    const PV: &str = "SMOKE:PVA:RECONNECT";
+/// behind, archived by `mode` with `fields`. The PV must show
+/// disconnected as soon as the server closes it, archiving must resume
+/// on its own, and the first sample after the reconnect — outside the
+/// 30-minute drift window like every sample from this IOC — must be
+/// stored through the first-after-connect waiver instead of dropped.
+/// The first sample after each connect carries `cnxlostepsecs` and
+/// `cnxregainedepsecs` (Java `EPICS_V4_PV` → `ArchiveChannel`).
+async fn reconnect_case(name: &'static str, mode: SampleMode, fields: &[&str]) {
     let t0 = SystemTime::now();
     let ioc_t0 = t0 - Duration::from_secs(2 * 3600);
-    let live = Live::start(PV, nt_double(0.0, ioc_t0)).await;
-    live.mgr
-        .archive_pv(PV, &SampleMode::Monitor, Protocol::Pva)
-        .await
-        .expect("archive_pv over PVA");
+    let live = Live::start(name, nt_double(0.0, ioc_t0)).await;
+    live.archive(&mode, fields).await;
 
     let from = t0 - Duration::from_secs(3 * 3600);
     let to = t0 + Duration::from_secs(60);
     live.wait_stored(from, to, &[0.0], Duration::from_secs(20))
         .await;
     live.wait_connected(true, Duration::from_secs(5)).await;
+    let first = live.samples(from, to).await.remove(0);
+    assert_eq!(field_value(&first, "cnxlostepsecs").as_deref(), Some("0"));
+    assert!(
+        field_value(&first, "cnxregainedepsecs").is_some(),
+        "{:?}",
+        first.field_values
+    );
 
     live.pv.close();
     live.wait_connected(false, Duration::from_secs(15)).await;
     let c = live.counters();
     assert_eq!(c.disconnect_count, 1, "{c:?}");
+    let lost = c.last_disconnect_unix_secs.expect("time of the loss");
 
     let ioc_t1 = ioc_t0 + Duration::from_secs(10);
     live.pv.open(nt_desc(), nt_double(100.0, ioc_t1)).unwrap();
     live.wait_connected(true, Duration::from_secs(30)).await;
 
-    let got = live
-        .wait_stored(from, to, &[0.0, 100.0], Duration::from_secs(20))
+    live.wait_stored(from, to, &[0.0, 100.0], Duration::from_secs(20))
         .await;
-    assert!(
-        got.iter().any(|(ts, v)| *v == 100.0 && *ts == secs(ioc_t1)),
-        "reconnect sample stored with its own IOC timestamp: {got:?}"
+    let back = live
+        .samples(from, to)
+        .await
+        .into_iter()
+        .find(|e| e.value == ArchiverValue::ScalarDouble(100.0))
+        .unwrap();
+    assert_eq!(
+        back.timestamp, ioc_t1,
+        "reconnect sample stored with its own IOC timestamp"
     );
+    assert_eq!(
+        field_value(&back, "cnxlostepsecs"),
+        Some(lost.to_string()),
+        "{:?}",
+        back.field_values
+    );
+    assert!(field_value(&back, "cnxregainedepsecs").is_some());
     let c = live.counters();
     assert_eq!(c.timestamp_drops, 0, "{c:?}");
     assert_eq!(c.disconnect_count, 1, "{c:?}");
 
     live.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pva_reconnect_first_sample_bypasses_drift_filter() {
+    reconnect_case("SMOKE:PVA:RECONNECT", SampleMode::Monitor, &[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pva_reconnect_with_archived_fields_is_seen_at_once() {
+    reconnect_case("SMOKE:PVA:RECONNECTFIELDS", SampleMode::Monitor, &["EGU"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pva_scan_reconnect_is_marked_on_its_first_sample() {
+    reconnect_case(
+        "SMOKE:PVA:RECONNECTSCAN",
+        SampleMode::Scan { period_secs: 0.2 },
+        &[],
+    )
+    .await;
 }
 
 /// An IOC that connects with a far-future clock (booted before NTP

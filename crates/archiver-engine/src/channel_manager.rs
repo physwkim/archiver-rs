@@ -190,6 +190,13 @@ struct LinkState {
     first_pending: bool,
 }
 
+/// The first update since the channel (re)connected; `lost_secs` is when
+/// the connection before it was lost, 0 if none was.
+#[derive(Debug, Clone, Copy)]
+struct FirstAfterConnect {
+    lost_secs: i64,
+}
+
 impl Link {
     fn new(counters: Arc<PvCounters>) -> Self {
         Self {
@@ -219,13 +226,18 @@ impl Link {
         info.state = PvConnectionState::Connected;
     }
 
-    /// An update arrived at `now`. Returns `true` for the first one since
-    /// the channel (re)connected.
-    fn sample(&self, now: SystemTime) -> bool {
+    /// An update arrived at `now`. `Some` for the first one since the
+    /// channel (re)connected.
+    fn sample(&self, now: SystemTime) -> Option<FirstAfterConnect> {
         let mut s = self.lock();
         Self::mark_up(&mut s.info, now);
         s.info.last_event_time = Some(now);
-        std::mem::take(&mut s.first_pending)
+        std::mem::take(&mut s.first_pending).then(|| FirstAfterConnect {
+            lost_secs: self
+                .counters
+                .last_disconnect_unix_secs
+                .load(Ordering::Relaxed),
+        })
     }
 
     /// The channel is not connected at `now`: lost, or not found yet.
@@ -284,12 +296,12 @@ mod link_tests {
     #[test]
     fn the_first_sample_after_each_connect_is_first() {
         let l = link();
-        assert!(l.sample(at(1)));
-        assert!(!l.sample(at(2)));
+        assert_eq!(l.sample(at(1)).map(|f| f.lost_secs), Some(0));
+        assert!(l.sample(at(2)).is_none());
         l.down(at(3));
         l.up(at(4));
-        assert!(l.sample(at(5)));
-        assert!(!l.sample(at(6)));
+        assert_eq!(l.sample(at(5)).map(|f| f.lost_secs), Some(unix_secs(at(3))));
+        assert!(l.sample(at(6)).is_none());
     }
 
     #[test]
@@ -592,8 +604,8 @@ pub struct ChannelManager {
     policy: Option<PolicyConfig>,
     /// Per-site IOC drift bound (Java parity 6538631).
     server_ioc_drift_secs: u64,
-    /// Every sample producer (monitor/scan loops, PVA refresh and
-    /// watchdog tasks) is spawned through this tracker so
+    /// Every sample producer (monitor/scan loops, PVA refresh tasks)
+    /// is spawned through this tracker so
     /// [`Self::shutdown`] can wait for all of them to exit.
     tasks: TaskTracker,
     /// `true` once [`Self::shutdown`] ran. A start holds the read side
@@ -1246,10 +1258,9 @@ impl ChannelManager {
             }
         }
 
-        // Auxiliary periodic refreshers: keep PREC/EGU current after
-        // IOC restarts, and approximate disconnect events from a long
-        // sample gap. Both bind to the same cancel_token so a stop /
-        // delete reaps every PVA-side task in one go.
+        // Keep PREC/EGU current after IOC restarts. Bound to the same
+        // cancel_token so a stop / delete reaps every PVA-side task in
+        // one go.
         {
             let pv_name = pv_name.clone();
             let pva_client = self.pva_client.clone();
@@ -1265,15 +1276,6 @@ impl ChannelManager {
                     counters_for_refresh,
                 )
                 .await;
-            });
-        }
-        {
-            let pv_name = pv_name.clone();
-            let link = link.clone();
-            let cancel = cancel_token.clone();
-            let sample_mode = record.sample_mode.clone();
-            self.spawn_pv_task(&pv_tasks, async move {
-                pva_state_watchdog(pv_name, link, cancel, sample_mode).await;
             });
         }
 
@@ -1754,8 +1756,8 @@ fn pva_handle_event(
     drift_secs: u64,
 ) {
     let now = SystemTime::now();
-    let first_after_connect = link.sample(now);
-    if first_after_connect {
+    let first = link.sample(now);
+    if first.is_some() {
         counters
             .first_event_unix_secs
             .compare_exchange(0, unix_secs(now), Ordering::Relaxed, Ordering::Relaxed)
@@ -1770,7 +1772,7 @@ fn pva_handle_event(
     };
 
     let reading = Reading::from_pva(value, field);
-    if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first_after_connect) {
+    if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first.is_some()) {
         counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
         debug!(
             pv = pv_name,
@@ -1789,8 +1791,7 @@ fn pva_handle_event(
             extras.insert(field_name.clone(), scalar_value_to_string(s));
         }
     }
-    let mut sample = reading.into_sample();
-    attach_extras(extras, &mut sample);
+    let sample = reading.into_sample(extras, first, now);
     let pv_sample = PvSample::new(
         pv_name.to_string(),
         dbr_type,
@@ -1915,17 +1916,12 @@ async fn monitor_loop_pva(
             let extras_cb = extras.clone();
             let extras_paths_cb = extras_paths.clone();
             let canonical_cb = canonical.clone();
-            // Connection events are masked and Finished ignored: this
-            // path's disconnects come from `pva_state_watchdog`.
             let mask = MonitorEventMask {
-                mask_connected: true,
-                mask_disconnected: true,
+                mask_connected: false,
+                mask_disconnected: false,
             };
-            let cb = move |event: MonitorEvent| {
-                let MonitorEvent::Data { value, .. } = event else {
-                    return;
-                };
-                pva_handle_event(
+            let cb = move |event: MonitorEvent| match event {
+                MonitorEvent::Data { value, .. } => pva_handle_event(
                     &value,
                     &canonical_cb,
                     &pv_name_cb,
@@ -1937,7 +1933,11 @@ async fn monitor_loop_pva(
                     &extras_cb,
                     &extras_paths_cb,
                     drift_secs,
-                );
+                ),
+                MonitorEvent::Connected { .. } => link_cb.up(SystemTime::now()),
+                MonitorEvent::Disconnected | MonitorEvent::Finished => {
+                    link_cb.down(SystemTime::now())
+                }
             };
             tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -1945,6 +1945,7 @@ async fn monitor_loop_pva(
                     return;
                 }
                 res = pva_client.pvmonitor_events(&pv_name, Some(req), mask, cb) => {
+                    link.down(SystemTime::now());
                     match res {
                         Ok(()) => {
                             debug!(pv = pv_name, "PVA pvmonitor_events returned Ok; resubscribing");
@@ -2135,13 +2136,13 @@ async fn scan_loop_pva(
         };
 
         let now = SystemTime::now();
-        let first_after_connect = link.sample(now);
+        let first = link.sample(now);
         let timestamp = pv_field_extract_timestamp(&field);
         if last_read.replace(timestamp) == Some(timestamp) {
             continue;
         }
         counters.events_received.fetch_add(1, Ordering::Relaxed);
-        if first_after_connect {
+        if first.is_some() {
             counters
                 .first_event_unix_secs
                 .compare_exchange(0, unix_secs(now), Ordering::Relaxed, Ordering::Relaxed)
@@ -2157,7 +2158,7 @@ async fn scan_loop_pva(
             continue;
         };
         let reading = Reading::from_pva(value, &field);
-        if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first_after_connect) {
+        if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first.is_some()) {
             counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
             debug!(
                 pv = pv_name,
@@ -2179,8 +2180,7 @@ async fn scan_loop_pva(
                 extras.insert(field_name.clone(), scalar_value_to_string(s));
             }
         }
-        let mut sample = reading.into_sample();
-        attach_extras(&extras, &mut sample);
+        let sample = reading.into_sample(&extras, first, now);
         let pv_sample = PvSample::new(
             pv_name.clone(),
             dbr_type,
@@ -2269,52 +2269,6 @@ async fn pva_metadata_refresh_loop(
             warn!(pv = pv_name, "Failed to persist PVA PREC/EGU: {e}");
         } else {
             debug!(pv = pv_name, prec = ?prec_arg, egu = ?egu_arg, "Refreshed PVA display");
-        }
-    }
-}
-
-/// State watchdog for PVA-acquired PVs: a dedicated task that flips
-/// the PV's [`Link`] down when no event has arrived
-/// within `STALE_THRESHOLD`. PVA's callback API doesn't surface
-/// explicit channel-state changes — we approximate by treating a
-/// long event gap as a disconnect. Trade-off: a genuinely silent PV
-/// (alarm-only, low-rate scan) appears disconnected. Operators can
-/// raise the threshold by env var if their PV cadence is slower.
-async fn pva_state_watchdog(
-    pv_name: String,
-    link: Arc<Link>,
-    cancel_token: CancellationToken,
-    sample_mode: SampleMode,
-) {
-    const POLL_INTERVAL: Duration = Duration::from_secs(5);
-    // Threshold scales with the expected event cadence so a slow Scan
-    // PV (period=300 s) doesn't flap on every tick. For Monitor mode
-    // the floor is 60 s — most production PVs change at least that
-    // often. Operators who archive truly silent PVs (alarm-only) will
-    // see stale disconnected status; that's a known limitation.
-    let stale_threshold = match sample_mode {
-        SampleMode::Monitor => Duration::from_secs(60),
-        SampleMode::Scan { period_secs } => Duration::from_secs_f64((period_secs * 3.0).max(60.0)),
-    };
-    let mut interval = Ticker::new(POLL_INTERVAL);
-    interval.tick().await;
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-        let ci = link.info();
-        let now = SystemTime::now();
-        let stale = ci.is_connected
-            && ci
-                .last_event_time
-                .is_some_and(|t| now.duration_since(t).is_ok_and(|d| d > stale_threshold));
-        if stale {
-            link.down(now);
-            debug!(
-                pv = pv_name,
-                "PVA watchdog: marking disconnected after stale heartbeat"
-            );
         }
     }
 }
@@ -2442,13 +2396,13 @@ async fn monitor_loop(
                             // drift window (reconnect backfill); the 1991
                             // floor and the future bound apply to every
                             // sample — see `accept_ioc_timestamp`.
-                            let first_after_connect = link.sample(now);
+                            let first = link.sample(now);
                             let reading = Reading::from_ca(dbr_type, &snapshot);
                             if !accept_ioc_timestamp(
                                 reading.timestamp,
                                 now,
                                 server_ioc_drift_secs,
-                                first_after_connect,
+                                first.is_some(),
                             ) {
                                 counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
                                 debug!(
@@ -2468,14 +2422,7 @@ async fn monitor_loop(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                             );
-                            let mut sample = reading.into_sample();
-                            attach_extras(&extras, &mut sample);
-                            if first_after_connect {
-                                let lost_secs = counters
-                                    .last_disconnect_unix_secs
-                                    .load(Ordering::Relaxed);
-                                attach_cnx_lost_headers(&mut sample, lost_secs, now_secs);
-                            }
+                            let sample = reading.into_sample(&extras, first, now);
                             let pv_sample = PvSample::new(
                                 pv_name.clone(),
                                 dbr_type,
@@ -2925,7 +2872,7 @@ async fn scan_loop(
         match got {
             Ok(snapshot) => {
                 let now = SystemTime::now();
-                let first_after_connect = link.sample(now);
+                let first = link.sample(now);
                 let reading = Reading::from_ca(dbr_type, &snapshot);
                 if last_read.replace(reading.timestamp) == Some(reading.timestamp) {
                     continue;
@@ -2934,7 +2881,7 @@ async fn scan_loop(
                     reading.timestamp,
                     now,
                     server_ioc_drift_secs,
-                    first_after_connect,
+                    first.is_some(),
                 ) {
                     counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
                     debug!(
@@ -2952,12 +2899,7 @@ async fn scan_loop(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
-                let mut sample = reading.into_sample();
-                attach_extras(&extras, &mut sample);
-                if first_after_connect {
-                    let lost_secs = counters.last_disconnect_unix_secs.load(Ordering::Relaxed);
-                    attach_cnx_lost_headers(&mut sample, lost_secs, now_secs);
-                }
+                let sample = reading.into_sample(&extras, first, now);
                 let pv_sample = PvSample::new(
                     pv_name.clone(),
                     dbr_type,
@@ -3714,12 +3656,25 @@ impl Reading {
         }
     }
 
-    fn into_sample(self) -> ArchiverSample {
-        ArchiverSample {
+    /// The sample to store, received at `now`: with the PV's archived
+    /// fields, and the connection markers when it is the first since a
+    /// connect.
+    fn into_sample(
+        self,
+        extras: &ExtraFieldsCache,
+        first: Option<FirstAfterConnect>,
+        now: SystemTime,
+    ) -> ArchiverSample {
+        let mut sample = ArchiverSample {
             severity: self.severity,
             status: self.status,
             ..ArchiverSample::new(self.timestamp, self.value)
+        };
+        attach_extras(extras, &mut sample);
+        if let Some(first) = first {
+            attach_cnx_lost_headers(&mut sample, first.lost_secs, unix_secs(now));
         }
+        sample
     }
 }
 
