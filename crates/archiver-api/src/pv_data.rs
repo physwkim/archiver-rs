@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
+use archiver_core::retrieval::postprocessors::statistics::{Stat, Summary};
 use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::EventStream;
@@ -342,7 +343,7 @@ async fn build_retrieval_stream(
     headers: &HeaderMap,
 ) -> anyhow::Result<Box<dyn archiver_core::storage::traits::EventStream>> {
     use archiver_core::retrieval::merge::MergedEventStream;
-    use archiver_core::retrieval::query::query_data;
+    use archiver_core::retrieval::query::{query_data, up_to};
 
     let post = resolve_post_processor(rp);
 
@@ -382,8 +383,7 @@ async fn build_retrieval_stream(
     }
 
     let desc = streams[0].description().clone();
-    let merged: Box<dyn archiver_core::storage::traits::EventStream> =
-        Box::new(MergedEventStream::new(desc, streams));
+    let merged = up_to(Box::new(MergedEventStream::new(desc, streams)), rp.end);
 
     Ok(match post {
         Some(pp) => pp.process(merged),
@@ -483,11 +483,14 @@ fn resolve_post_processor(
                 .unwrap_or_default()
                 .as_secs();
             let interval = range_secs.checked_div(num_bins).unwrap_or(1).max(1);
-            return Some(Box::new(
-                archiver_core::etl::decimation::MeanDecimation::new(interval),
-            ));
+            return Some(Box::new(Summary::new(
+                Stat::Mean,
+                interval,
+                rp.start,
+                rp.end,
+            )));
         }
-        return parse_post_processor(spec);
+        return parse_post_processor(spec, rp.start, rp.end);
     }
     if rp.use_reduced {
         return Some(Box::new(TwoWeekRawProcessor));
@@ -605,13 +608,12 @@ const RETRIEVAL_DEADLINE_SECS: u64 = 300;
 const DRAIN_BATCH_SIZE: usize = 256;
 
 /// Iterate an EventStream, sending batches of samples through the channel:
-/// those [`Leading`] lets out, up to `end`. Runs synchronously
-/// (EventStream::next_event is sync) inside spawn_blocking. Terminates if
-/// the deadline is exceeded to prevent thread-pool starvation.
+/// those [`Leading`] lets out. Runs synchronously (EventStream::next_event
+/// is sync) inside spawn_blocking. Terminates if the deadline is exceeded
+/// to prevent thread-pool starvation.
 fn drain_stream(
     mut stream: Box<dyn EventStream>,
     start: SystemTime,
-    end: SystemTime,
     limit: Option<usize>,
     tx: std::sync::mpsc::Sender<Vec<ArchiverSample>>,
 ) {
@@ -639,9 +641,6 @@ fn drain_stream(
     };
 
     'stream: while let Ok(Some(sample)) = stream.next_event() {
-        if sample.timestamp > end {
-            break;
-        }
         for sample in leading.admit(sample).into_iter().flatten() {
             match push(sample, &mut batch, &mut count) {
                 Ok(true) => {}
@@ -693,7 +692,6 @@ async fn get_data_json(
     };
 
     let start = rp.start;
-    let end = rp.end;
     let limit = rp.limit;
 
     // Stream JSON: [{"meta":...,"data":[sample,sample,...]}]
@@ -734,7 +732,7 @@ async fn get_data_json(
         // Drain the EventStream in batches via a blocking task.
         let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, end, limit, sample_tx);
+            drain_stream(stream, start, limit, sample_tx);
         });
 
         // Serialize batches of samples into a single String chunk to reduce
@@ -800,7 +798,6 @@ async fn get_data_csv(
     };
 
     let start = rp.start;
-    let end = rp.end;
     let limit = rp.limit;
 
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(512);
@@ -808,7 +805,7 @@ async fn get_data_csv(
     tokio::spawn(async move {
         let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, end, limit, sample_tx);
+            drain_stream(stream, start, limit, sample_tx);
         });
 
         let mut buf = String::with_capacity(32 * 1024);
@@ -928,7 +925,6 @@ async fn get_data_raw(
     let desc = stream.description().clone();
 
     let start = rp.start;
-    let end = rp.end;
     let limit = rp.limit;
 
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
@@ -940,7 +936,7 @@ async fn get_data_raw(
     tokio::spawn(async move {
         let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, end, limit, sample_tx);
+            drain_stream(stream, start, limit, sample_tx);
         });
 
         let mut last_header = None;

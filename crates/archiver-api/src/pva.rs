@@ -189,7 +189,9 @@ fn run_get_data_rpc(
 
     let (start, end) = request_window(Some(&from), Some(&to))?;
 
-    let post = processing.as_deref().and_then(parse_post_processor);
+    let post = processing
+        .as_deref()
+        .and_then(|spec| parse_post_processor(spec, start, end));
 
     let samples =
         collect_samples(storage, &canonical, start, end, post).map_err(|e| format!("{e}"))?;
@@ -237,9 +239,6 @@ fn collect_samples(
             let mut out = Vec::new();
             let mut leading = Leading::new(start);
             'stream: while let Some(sample) = stream.next_event()? {
-                if sample.timestamp > end {
-                    break;
-                }
                 for sample in leading.admit(sample).into_iter().flatten() {
                     out.push(sample);
                     if out.len() >= PVA_RPC_LIMIT {

@@ -320,25 +320,6 @@ async fn test_get_data_raw_constant_window_gives_the_prior_value() {
     assert!(reader.next_event().unwrap().is_none());
 }
 
-/// A summarizing post-processor bins the prior sample alone, in the bin
-/// before the window's, as Java's SummaryStatsPostProcessor.wrap does; a
-/// window it holds constant through gives that bin, the prior value.
-#[tokio::test]
-async fn test_get_data_mean_constant_window_gives_the_prior_value() {
-    let (app, _start, end, _dir) = build_retrieval_app().await;
-    let from = to_rfc3339(end + Duration::from_secs(120));
-    let to = to_rfc3339(end + Duration::from_secs(240));
-    let uri = format!("/retrieval/data/getData.json?pv=mean_60(SIM:Sine)&from={from}&to={to}");
-    let json = body_to_json(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
-    let data = json[0]["data"].as_array().unwrap();
-    assert_eq!(data.len(), 1, "{data:?}");
-    assert_eq!(data[0]["val"].as_f64().unwrap(), last_value());
-    let from_secs =
-        chrono::DateTime::<chrono::Utc>::from(end + Duration::from_secs(120)).timestamp();
-    let bin_before = (from_secs / 60 - 1) * 60;
-    assert_eq!(data[0]["secs"].as_i64().unwrap(), bin_before);
-}
-
 /// An app serving `storage`, with `pv` archived as a double.
 async fn app_over(storage: Arc<dyn StoragePlugin>, pv: &str) -> axum::Router {
     let registry = Arc::new(PvRegistry::in_memory().unwrap());
@@ -742,6 +723,113 @@ async fn test_get_data_csv_writes_rows_as_java_does() {
             "{pv}"
         );
     }
+}
+
+/// (epoch seconds, nanoseconds, value, severity) of each sample a getData.json
+/// answer gives.
+fn bins_of(data: &[serde_json::Value]) -> Vec<(i64, i64, f64, i64)> {
+    data.iter()
+        .map(|d| {
+            (
+                d["secs"].as_i64().unwrap(),
+                d["nanos"].as_i64().unwrap(),
+                d["val"].as_f64().unwrap(),
+                d["severity"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn secs(t: SystemTime) -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(t).timestamp()
+}
+
+/// Summary bins as Java's SummaryStatsPostProcessor and
+/// SummaryStatsCollectorEventStream send them (l.97-131, l.160-214): stamped
+/// at the bin's middle, an empty bin repeating the one before (count: 0),
+/// the bin's greatest severity, NaN skipped; the prior sample's bin first.
+#[tokio::test]
+async fn test_get_data_summary_bins_as_java_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    for (at, val, severity) in [
+        (on_day(9, 58, 10), 4.0, 0),
+        (on_day(10, 0, 10), 1.0, 0),
+        (on_day(10, 0, 20), 3.0, 2),
+        (on_day(10, 0, 30), f64::NAN, 0),
+        (on_day(10, 2, 5), 5.0, 1),
+    ] {
+        let mut sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(val));
+        sample.severity = severity;
+        storage
+            .append_event("T:Sum", ArchDbType::ScalarDouble, &sample)
+            .await
+            .unwrap();
+    }
+    storage.flush_writes().await.unwrap();
+    let app = app_over(storage, "T:Sum").await;
+    let get = |pp: &str, from: SystemTime, to: SystemTime| {
+        let uri = format!(
+            "/retrieval/data/getData.json?pv={pp}(T:Sum)&from={}&to={}",
+            to_rfc3339(from),
+            to_rfc3339(to)
+        );
+        let app = app.clone();
+        async move { bins_of(&get_json(&app, &uri).await) }
+    };
+    let mid = |m: u32| secs(on_day(10, m, 30));
+    let prior = secs(on_day(9, 59, 30));
+
+    assert_eq!(
+        get("mean_60", on_day(10, 0, 0), on_day(10, 5, 0)).await,
+        [
+            (prior, 0, 4.0, 0),
+            (mid(0), 0, 2.0, 2),
+            (mid(1), 0, 2.0, 2),
+            (mid(2), 0, 5.0, 1),
+            (mid(3), 0, 5.0, 1),
+            (mid(4), 0, 5.0, 1),
+            (mid(5), 0, 5.0, 1),
+        ]
+    );
+    assert_eq!(
+        get("count_60", on_day(10, 0, 0), on_day(10, 5, 0)).await,
+        [
+            (prior, 0, 1.0, 0),
+            (mid(0), 0, 2.0, 2),
+            (mid(1), 0, 0.0, 0),
+            (mid(2), 0, 1.0, 1),
+            (mid(3), 0, 0.0, 0),
+            (mid(4), 0, 0.0, 0),
+            (mid(5), 0, 0.0, 0),
+        ]
+    );
+    // An odd interval puts the middle half a second past a whole one.
+    let from = on_day(10, 0, 10);
+    let middle = secs(from) / 7 * 7 + 3;
+    assert_eq!(
+        get("mean_7", from, on_day(10, 0, 12)).await,
+        [(middle, 500_000_000, 1.0, 0)]
+    );
+    // A window the PV holds constant through: the prior sample's bin, then
+    // its value in every bin through `to`'s; when the first bin's middle
+    // is not after `from`, that bin opens the answer instead.
+    assert_eq!(
+        get("mean_60", on_day(9, 59, 20), on_day(10, 0, 5)).await,
+        [
+            (secs(on_day(9, 58, 30)), 0, 4.0, 0),
+            (prior, 0, 4.0, 0),
+            (mid(0), 0, 4.0, 0)
+        ]
+    );
+    assert_eq!(
+        get("mean_60", on_day(9, 59, 50), on_day(10, 0, 5)).await,
+        [(prior, 0, 4.0, 0), (mid(0), 0, 4.0, 0)]
+    );
 }
 
 // --- Binary search / open_seeked tests ---
