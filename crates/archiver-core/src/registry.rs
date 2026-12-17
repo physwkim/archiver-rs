@@ -110,12 +110,8 @@ pub fn is_valid_pv_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 256 {
         return false;
     }
-    // `/` is the on-disk form of `:` (`pv_name_to_key` maps `:` → `/`),
-    // so a `/` in a PV name would alias another PV's partition files
-    // (`A/B` and `A:B` → one file, two writer slots) and could not be
-    // inverted by `pv_name_from_path`. Rejecting it keeps the key
-    // encoding injective, which every path-derived lookup (ETL, evict,
-    // truncate) relies on.
+    // `/` is the on-disk form of `:` and `-`, so `A/B` would share
+    // `A:B`'s partition files.
     if name.contains('/') {
         return false;
     }
@@ -135,6 +131,9 @@ pub fn is_valid_pv_name(name: &str) -> bool {
             return false;
         }
     }
+    if name.split([':', '-']).any(|c| c == ".." || c == ".") {
+        return false;
+    }
     !name.chars().any(|c| {
         c == '\0'
             || c == '\\'
@@ -144,6 +143,30 @@ pub fn is_valid_pv_name(name: &str) -> bool {
             // could surprise downstream tools that re-parse the name.
             || matches!(c, '|' | '&' | ';' | '`' | '$' | '"' | '\'' | '*' | '?')
     })
+}
+
+/// Two PVs with one storage key would write the same partition files.
+/// Equal keys imply equal names once the separators are removed, which
+/// is what `idx_pv_key_chars` indexes.
+fn refuse_shared_storage_key(conn: &Connection, pv_name: &str) -> anyhow::Result<()> {
+    let key = crate::storage::plainpb::pv_name_to_key(pv_name);
+    let chars = pv_name.replace([':', '-'], "");
+    let mut stmt = conn.prepare_cached(
+        "SELECT pv_name FROM pv_info
+         WHERE replace(replace(pv_name, ':', ''), '-', '') = ?1
+           AND alias_for IS NULL AND pv_name != ?2",
+    )?;
+    let others = stmt.query_map(params![chars, pv_name], |r| r.get::<_, String>(0))?;
+    for other in others {
+        let other = other?;
+        if crate::storage::plainpb::pv_name_to_key(&other) == key {
+            anyhow::bail!(
+                "'{pv_name}' would share storage with the archived PV '{other}' \
+                 (':' and '-' both map to '/')"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// PV archiving status.
@@ -321,7 +344,9 @@ impl PvRegistry {
         // so an upgraded database has the columns to index.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_pv_alias \
-             ON pv_info(alias_for) WHERE alias_for IS NOT NULL;",
+             ON pv_info(alias_for) WHERE alias_for IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_pv_key_chars \
+             ON pv_info(replace(replace(pv_name, ':', ''), '-', ''));",
         )?;
         // Step 4: rows registered before the element-count rule lived
         // here hold a scalar dbr_type with element_count > 1 (CA
@@ -410,6 +435,7 @@ impl PvRegistry {
         // another native type at the IOC would flip the registry while
         // the current partition keeps its header type, and every append
         // would be refused until that partition rolls.
+        refuse_shared_storage_key(&conn, pv_name)?;
         if let Some((existing_type, None)) = existing
             && existing_type != dbr_type as i32
         {
@@ -701,6 +727,9 @@ impl PvRegistry {
         }
         let dbr_type = dbr_type.with_element_count(element_count);
         let conn = self.lock_conn()?;
+        if alias_for.is_none() {
+            refuse_shared_storage_key(&conn, pv_name)?;
+        }
         let now = Utc::now().to_rfc3339();
         let (mode_str, period) = sample_mode.to_db();
         let created = created_at.unwrap_or(&now);
@@ -1069,12 +1098,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pv_sharing_another_pvs_storage_key_is_refused() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let register =
+            |pv: &str| reg.register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1);
+        let import = |pv: &str, alias_for: Option<&str>| {
+            reg.import_pv(
+                pv,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                PvStatus::Paused,
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        register("A:B-C").unwrap();
+        for clash in ["A-B:C", "A:B:C", "A-B-C", "A--B-C"] {
+            assert!(register(clash).is_err(), "{clash}");
+            assert!(import(clash, None).is_err(), "{clash}");
+            assert!(reg.get_pv(clash).unwrap().is_none(), "{clash}");
+        }
+        register("A:B-C").unwrap();
+        import("A:B-C", None).unwrap();
+        register("AB:C").unwrap();
+        import("A-B-C", Some("A:B-C")).unwrap();
+    }
+
+    #[test]
     fn invalid_pv_names_rejected() {
         // path traversal
         assert!(!is_valid_pv_name("../etc/passwd"));
         assert!(!is_valid_pv_name("foo/../bar"));
         assert!(!is_valid_pv_name("foo:..:bar"));
         assert!(!is_valid_pv_name("foo/./bar"));
+        assert!(!is_valid_pv_name("foo-..-bar"));
+        assert!(!is_valid_pv_name("foo:.-bar"));
         // absolute paths via leading separator (round-10: leading ':'
         // becomes '/' after pv_name_to_key and escapes the storage root)
         assert!(!is_valid_pv_name("/etc/passwd"));
