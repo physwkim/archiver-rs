@@ -11,6 +11,7 @@ use tracing::{debug, error, info, warn};
 const DEFAULT_MOVE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 use crate::registry::{PvRegistry, PvStatus};
+use crate::storage::partition::{PartitionGranularity, partition_start};
 use crate::storage::plainpb::PlainPbStoragePlugin;
 use crate::storage::plainpb::reader::PbFileReader;
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin};
@@ -136,7 +137,7 @@ impl EtlExecutor {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(e) = self.run_once().await {
+                    if let Err(e) = self.run_once(SystemTime::now()).await {
                         error!("ETL error: {e}");
                     }
                 }
@@ -148,9 +149,9 @@ impl EtlExecutor {
         }
     }
 
-    /// Execute one round of ETL: find old partition files in source, move to dest.
-    /// Groups files by PV name for coherent transfers.
-    async fn run_once(&self) -> anyhow::Result<()> {
+    /// Execute one round of ETL as of `now`: find old partition files in
+    /// source, move to dest. Groups files by PV name for coherent transfers.
+    async fn run_once(&self, now: SystemTime) -> anyhow::Result<()> {
         // Operator-controlled bypass (Java's SKIP_<NAME>_FOR_ETL named flag,
         // adc5889a). Set during e.g. an OS migration to pause writes into a
         // particular tier without restarting the appliance.
@@ -212,9 +213,6 @@ impl EtlExecutor {
             None => HashSet::new(),
         };
 
-        let hold = self.hold as usize;
-        let gather = self.gather as usize;
-
         for (pv, mut files) in grouped {
             if paused.contains(&pv) {
                 debug!(pv, "ETL skipping paused PV");
@@ -223,12 +221,19 @@ impl EtlExecutor {
             // Chronological within the PV: `{prefix}:{YYYY_MM_DD_HH}.pb`
             // sorts lexicographically == by time.
             files.sort();
-            let movable = select_movable(&files, hold, gather);
+            let movable = select_movable(
+                &files,
+                first_event_time,
+                now,
+                self.source.partition_granularity(),
+                self.hold,
+                self.gather,
+            );
             if movable.is_empty() {
                 continue;
             }
             debug!(pv, count = movable.len(), "ETL processing PV group");
-            for file in movable {
+            for file in &movable {
                 info!(?file, dest = self.dest.name(), "ETL moving file");
                 if let Err(e) = self.move_file(file).await {
                     warn!(?file, "ETL failed to move file: {e}");
@@ -1092,20 +1097,81 @@ fn read_ckpt(path: &Path) -> Option<Ckpt> {
     })
 }
 
+/// How often an ETL stage runs: every source partition, at most every
+/// 8 h (Java ETLStages.addStage).
+pub fn etl_period_secs(source: PartitionGranularity) -> u64 {
+    source.approx_seconds().min(8 * 3600)
+}
+
 /// Per-PV ETL selection over one PV's chronologically-sorted partition
-/// files. Keeps the newest `hold.max(1)` partitions in the source tier
-/// and returns the oldest movable ones, at most `gather`.
+/// files, as Java PlainStoragePlugin.getETLStreams: hold is met once the
+/// oldest partition's first event is at or before the last second of the
+/// partition `hold` partitions back; then every partition whose first
+/// event is at or before the last second of the partition
+/// `hold - gather + 1` back moves. `hold == gather == 0` moves all. A
+/// partition without samples moves (the move deletes it); one whose
+/// first event cannot be read is skipped.
 ///
-/// The `.max(1)` is the structural live-partition guard: the newest
-/// partition is the one the writer may still be appending to, so it is
-/// NEVER offered for a move regardless of `hold` (including `hold == 0`).
-fn select_movable(sorted: &[PathBuf], hold: usize, gather: usize) -> &[PathBuf] {
-    let keep = hold.max(1);
-    if sorted.len() <= keep {
-        return &[];
+/// The newest partition never moves: the writer may still be appending
+/// to it.
+fn select_movable(
+    sorted: &[PathBuf],
+    first_event: impl Fn(&Path) -> anyhow::Result<Option<SystemTime>>,
+    now: SystemTime,
+    granularity: PartitionGranularity,
+    hold: u32,
+    gather: u32,
+) -> Vec<PathBuf> {
+    let Some((_live, older)) = sorted.split_last() else {
+        return Vec::new();
+    };
+    if hold == 0 && gather == 0 {
+        return older.to_vec();
     }
-    let movable = &sorted[..sorted.len() - keep];
-    &movable[..movable.len().min(gather)]
+    let last_second_before = |partitions_back: i64| {
+        let back_secs = partitions_back * granularity.approx_seconds() as i64;
+        let back = if back_secs >= 0 {
+            now - Duration::from_secs(back_secs as u64)
+        } else {
+            now + Duration::from_secs(back_secs.unsigned_abs())
+        };
+        partition_start(back, granularity) - Duration::from_secs(1)
+    };
+    let hold_time = last_second_before(i64::from(hold));
+    let gather_time = last_second_before(i64::from(hold) - i64::from(gather) + 1);
+
+    let mut hold_ok = false;
+    let mut movable = Vec::new();
+    for path in older {
+        let first = match first_event(path) {
+            Ok(Some(first)) => first,
+            Ok(None) => {
+                movable.push(path.clone());
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    ?path,
+                    "ETL: cannot read first event; skipping partition: {e}"
+                );
+                continue;
+            }
+        };
+        if !hold_ok {
+            if first > hold_time {
+                break;
+            }
+            hold_ok = true;
+        }
+        if first <= gather_time {
+            movable.push(path.clone());
+        }
+    }
+    movable
+}
+
+fn first_event_time(path: &Path) -> anyhow::Result<Option<SystemTime>> {
+    Ok(PbFileReader::open(path)?.next_event()?.map(|s| s.timestamp))
 }
 
 /// Recursively list all .pb files under a directory.
@@ -1182,63 +1248,179 @@ mod tests {
         PathBuf::from(format!("/data/SIM/Sine:{part}.pb"))
     }
 
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> SystemTime {
+        use chrono::TimeZone;
+        chrono::Utc
+            .with_ymd_and_hms(y, mo, d, h, mi, sec)
+            .unwrap()
+            .into()
+    }
+
+    /// Hour partitions of 2024-03-10 keyed by hour, each with the given
+    /// first event; selection as of 12:30 with hold 5, gather 3, so hold
+    /// is met at 06:59:59 and gather reaches 08:59:59.
+    fn select_hours(first_events: &[(u32, SystemTime)]) -> Vec<PathBuf> {
+        let files: Vec<PathBuf> = first_events
+            .iter()
+            .map(|(h, _)| p(&format!("2024_03_10_{h:02}")))
+            .collect();
+        let by_path: HashMap<PathBuf, SystemTime> = files
+            .iter()
+            .cloned()
+            .zip(first_events.iter().map(|(_, t)| *t))
+            .collect();
+        select_movable(
+            &files,
+            |path| Ok(by_path.get(path).copied()),
+            utc(2024, 3, 10, 12, 30, 0),
+            PartitionGranularity::Hour,
+            5,
+            3,
+        )
+    }
+
     #[test]
-    fn select_movable_keeps_newest_hold_and_excludes_live() {
-        // 4 partitions, oldest→newest. hold=2 keeps the newest 2; the
-        // oldest 2 are movable.
-        let files = vec![
-            p("2024_03_01"),
-            p("2024_03_02"),
-            p("2024_03_03"),
-            p("2024_03_04"),
-        ];
-        let movable = select_movable(&files, 2, 10);
-        assert_eq!(movable, &files[..2], "oldest two are movable");
+    fn select_movable_hold_met_at_last_second_of_hold_partition() {
+        let at = |h, m, sec| utc(2024, 3, 10, h, m, sec);
+        let mut events = vec![(6, at(6, 59, 59))];
+        events.extend((7..=12).map(|h| (h, at(h, 0, 0))));
+        assert_eq!(
+            select_hours(&events),
+            vec![p("2024_03_10_06"), p("2024_03_10_07"), p("2024_03_10_08")]
+        );
+
+        let events: Vec<_> = (7..=12).map(|h| (h, at(h, 0, 0))).collect();
         assert!(
-            !movable.contains(&p("2024_03_04")),
-            "newest/live partition must never be movable"
+            select_hours(&events).is_empty(),
+            "oldest first event 07:00:00 is past hold (06:59:59)"
         );
     }
 
     #[test]
-    fn select_movable_clamps_hold_zero_to_keep_live() {
-        // hold=0 would move everything — but the live (newest)
-        // partition must still be kept. keep == max(0,1) == 1.
-        let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
-        let movable = select_movable(&files, 0, 10);
-        assert_eq!(movable, &files[..2], "all but the newest are movable");
-        assert!(!movable.contains(&p("2024_03_03")));
-    }
-
-    #[test]
-    fn select_movable_caps_at_gather() {
-        let files = vec![
-            p("2024_03_01"),
-            p("2024_03_02"),
-            p("2024_03_03"),
-            p("2024_03_04"),
-            p("2024_03_05"),
+    fn select_movable_gathers_up_to_last_second_of_gather_partition() {
+        let at = |h, m, sec| utc(2024, 3, 10, h, m, sec);
+        let events = vec![
+            (5, at(5, 0, 0)),
+            (8, at(8, 59, 59)),
+            (9, at(9, 0, 0)),
+            (12, at(12, 0, 0)),
         ];
-        // hold=1 leaves 4 movable, gather caps to the oldest 2.
-        let movable = select_movable(&files, 1, 2);
-        assert_eq!(movable, &files[..2]);
+        assert_eq!(
+            select_hours(&events),
+            vec![p("2024_03_10_05"), p("2024_03_10_08")]
+        );
     }
 
     #[test]
-    fn select_movable_empty_when_at_or_below_hold() {
+    fn select_movable_never_moves_newest_partition() {
         let files = vec![p("2024_03_01"), p("2024_03_02")];
-        assert!(
-            select_movable(&files, 2, 10).is_empty(),
-            "<= hold partitions: nothing moves"
+        let movable = select_movable(
+            &files,
+            |path| {
+                Ok(Some(if path == p("2024_03_01") {
+                    utc(2024, 3, 1, 0, 0, 0)
+                } else {
+                    utc(2024, 3, 2, 0, 0, 0)
+                }))
+            },
+            utc(2024, 6, 1, 0, 0, 0),
+            PartitionGranularity::Day,
+            5,
+            3,
         );
-        assert!(
-            select_movable(&files, 5, 10).is_empty(),
-            "fewer than hold: nothing moves"
+        assert_eq!(movable, vec![p("2024_03_01")]);
+    }
+
+    #[test]
+    fn select_movable_hold_and_gather_zero_moves_all_but_newest() {
+        let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
+        let movable = select_movable(
+            &files,
+            |_| Ok(None),
+            utc(2024, 3, 3, 0, 0, 0),
+            PartitionGranularity::Day,
+            0,
+            0,
         );
+        assert_eq!(movable, files[..2].to_vec());
         assert!(
-            select_movable(&[], 1, 10).is_empty(),
-            "no partitions: nothing moves"
+            select_movable(
+                &[],
+                |_| Ok(None),
+                SystemTime::now(),
+                PartitionGranularity::Day,
+                0,
+                0
+            )
+            .is_empty()
         );
+    }
+
+    /// A partition with no sample has no first event to hold it back;
+    /// a partition whose first event cannot be read stays put.
+    #[test]
+    fn select_movable_moves_empty_and_skips_unreadable_partitions() {
+        let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
+        let movable = select_movable(
+            &files,
+            |path| {
+                if path == p("2024_03_01") {
+                    Ok(None)
+                } else {
+                    anyhow::bail!("unreadable")
+                }
+            },
+            utc(2024, 3, 3, 0, 0, 0),
+            PartitionGranularity::Day,
+            5,
+            3,
+        );
+        assert_eq!(movable, vec![p("2024_03_01")]);
+    }
+
+    #[test]
+    fn etl_period_is_source_partition_capped_at_eight_hours() {
+        assert_eq!(etl_period_secs(PartitionGranularity::Hour), 3600);
+        assert_eq!(etl_period_secs(PartitionGranularity::Day), 8 * 3600);
+    }
+
+    /// STS hour / hold 5 / gather 3 (the README tiers), ETL on its period
+    /// while one partition fills per hour: the tier stays bounded instead
+    /// of gaining partitions every cycle.
+    #[tokio::test]
+    async fn run_once_drains_source_as_fast_as_it_fills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let period = etl_period_secs(PartitionGranularity::Hour);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), period, 5, 3);
+        let pv = "DRAIN:PV";
+        let t0 = partition_start(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS),
+            PartitionGranularity::Hour,
+        );
+        let mut most = 0;
+        for h in 0..48u64 {
+            let hour = t0 + Duration::from_secs(h * 3600);
+            let sample = ArchiverSample::new(
+                hour + Duration::from_secs(60),
+                ArchiverValue::ScalarDouble(h as f64),
+            );
+            src.append_event(pv, sample.value.db_type(), &sample)
+                .await
+                .unwrap();
+            src.flush_writes().await.unwrap();
+            if (h * 3600) % period == 0 {
+                exec.run_once(hour + Duration::from_secs(1800))
+                    .await
+                    .unwrap();
+            }
+            let held = crate::storage::plainpb::list_pv_pb_files_pub(src.root_folder(), pv)
+                .unwrap()
+                .len();
+            most = most.max(held);
+        }
+        assert!(most <= 7, "STS held up to {most} partitions of one PV");
     }
 
     // ---- crash-safety tests for the idempotent copy (finding #9) ----
@@ -2502,7 +2684,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.run_once().await.unwrap();
+        exec.run_once(SystemTime::now()).await.unwrap();
 
         assert!(!orphan_ckpt.exists(), "terminal orphan checkpoint reaped");
         assert_eq!(
@@ -2565,7 +2747,7 @@ mod tests {
         assert!(!lts_path.exists(), "wedged: nothing reached LTS");
 
         // STS→MTS's reap removes the orphan (its owner STS source is gone).
-        sts_mts.run_once().await.unwrap();
+        sts_mts.run_once(SystemTime::now()).await.unwrap();
         assert!(!ckpt.exists(), "orphan reaped by the forward tier");
 
         // Now MTS→LTS proceeds: D migrates to LTS.
@@ -2611,7 +2793,7 @@ mod tests {
         // Source root must exist for the reap to run.
         write_source_partition(&src, pv, &[sample_at(BASE_SECS + 5 * 86_400, 0.0)]).await;
 
-        exec.run_once().await.unwrap();
+        exec.run_once(SystemTime::now()).await.unwrap();
 
         assert!(
             !ckpt.exists(),
@@ -2665,7 +2847,7 @@ mod tests {
         std::fs::create_dir_all(src.root_folder()).unwrap();
         std::fs::write(src.root_folder().join("Sim"), b"not a dir").unwrap();
 
-        exec.run_once().await.unwrap();
+        exec.run_once(SystemTime::now()).await.unwrap();
 
         assert!(
             ckpt.exists(),

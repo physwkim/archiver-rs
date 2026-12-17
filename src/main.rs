@@ -240,11 +240,12 @@ async fn main() -> anyhow::Result<()> {
         .await;
     });
 
-    // Compute ETL periods from tier config.
-    let sts_period_secs =
-        config.storage.sts.hold as u64 * config.storage.sts.partition_granularity.approx_seconds();
+    // Compute ETL periods from tier config. A later stage never runs more
+    // often than an earlier one (Java ETLStages.addStage).
+    use archiver_core::etl::executor::etl_period_secs;
+    let sts_period_secs = etl_period_secs(config.storage.sts.partition_granularity);
     let mts_period_secs =
-        config.storage.mts.hold as u64 * config.storage.mts.partition_granularity.approx_seconds();
+        etl_period_secs(config.storage.mts.partition_granularity).max(sts_period_secs);
 
     // One move gate shared across the whole ETL chain. MTS is the dest of
     // `etl_sts_mts` and the source of `etl_mts_lts` (shared `tiered.mts`),
