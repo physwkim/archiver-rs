@@ -436,6 +436,42 @@ async fn test_get_data_tiers_holding_the_same_samples_send_each_once() {
     .await;
     let total: f64 = counts.iter().map(|d| d["val"].as_f64().unwrap()).sum();
     assert_eq!(total, 10.0);
+
+    let uri = format!("/retrieval/data/getData.raw?pv=T:Dup&from={from}&to={to}");
+    let body = body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let (samples, _) = java_reads_raw(&body);
+    let stamps: Vec<_> = samples.iter().map(|s| s.timestamp).collect();
+    assert_eq!(
+        stamps,
+        (0..10).map(|i| on_day(10, 0, i)).collect::<Vec<_>>()
+    );
+}
+
+/// MTS's daily file ends at 06:59:59 and STS's last sample is 07:20:00, in
+/// an hour before the window's; the window opens with the later, in raw as
+/// in JSON.
+#[tokio::test]
+async fn test_get_data_raw_opens_with_the_latest_sample_of_any_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tiers(dir.path());
+    put(storage.mts.as_ref(), "T:Lead", on_day(6, 59, 59), 1.0).await;
+    put(storage.sts.as_ref(), "T:Lead", on_day(7, 20, 0), 2.0).await;
+    let app = app_over(storage, "T:Lead").await;
+    let uri = format!(
+        "/retrieval/data/getData.raw?pv=T:Lead&from={}&to={}",
+        to_rfc3339(on_day(8, 30, 0)),
+        to_rfc3339(on_day(8, 40, 0)),
+    );
+    let body = body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+    let (samples, _) = java_reads_raw(&body);
+    let got: Vec<_> = samples
+        .into_iter()
+        .map(|s| (s.timestamp, s.value))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(on_day(7, 20, 0), ArchiverValue::ScalarDouble(2.0))]
+    );
 }
 
 /// What a Java client reads from a raw answer, and how many headers

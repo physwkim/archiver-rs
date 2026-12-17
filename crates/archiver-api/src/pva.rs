@@ -283,11 +283,7 @@ fn collect_samples(
                 if sample.timestamp > end {
                     break;
                 }
-                for sample in leading
-                    .admit(sample.timestamp, sample)
-                    .into_iter()
-                    .flatten()
-                {
+                for sample in leading.admit(sample).into_iter().flatten() {
                     out.push(sample);
                     if out.len() >= PVA_RPC_LIMIT {
                         break 'stream;

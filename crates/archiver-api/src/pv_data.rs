@@ -620,11 +620,7 @@ fn drain_stream(
         if sample.timestamp > end {
             break;
         }
-        for sample in leading
-            .admit(sample.timestamp, sample)
-            .into_iter()
-            .flatten()
-        {
+        for sample in leading.admit(sample).into_iter().flatten() {
             match push(sample, &mut batch, &mut count) {
                 Ok(true) => {}
                 Ok(false) => break 'stream,
@@ -816,19 +812,21 @@ async fn get_data_csv(
         .into_response()
 }
 
-/// One chunk of a raw answer: its PayloadInfo line, and the type its
-/// samples are encoded as.
-struct RawChunk {
-    header: Vec<u8>,
-    db_type: archiver_core::types::ArchDbType,
-}
-
-fn raw_chunk(desc: &EventStreamDesc, pv_name: &str) -> RawChunk {
+/// The header line a raw answer gives `sample`: its type and year are the
+/// sample's own, as [`encode_sample`] encodes it.
+///
+/// [`encode_sample`]: archiver_core::storage::plainpb::writer::encode_sample
+fn raw_header(
+    desc: &EventStreamDesc,
+    pv_name: &str,
+    sample: &ArchiverSample,
+) -> anyhow::Result<Vec<u8>> {
     use prost::Message;
+    let (year, _, _) = sample.decompose_timestamp()?;
     let header = archiver_proto::epics_event::PayloadInfo {
-        r#type: desc.db_type as i32,
+        r#type: sample.value.db_type() as i32,
         pvname: pv_name.to_owned(),
-        year: desc.year,
+        year,
         element_count: desc.element_count,
         unused00: None,
         unused01: None,
@@ -851,41 +849,33 @@ fn raw_chunk(desc: &EventStreamDesc, pv_name: &str) -> RawChunk {
     };
     let mut line = archiver_core::storage::plainpb::codec::escape(&header.encode_to_vec());
     line.push(archiver_core::storage::plainpb::codec::NEWLINE);
-    RawChunk {
-        header: line,
-        db_type: desc.db_type,
-    }
+    Ok(line)
 }
 
-/// Sends `sample` of chunk `of`, after that chunk's header unless the last
-/// header sent says the same; a header after the first follows an empty
-/// line, the only way a reader knows a header from a sample. `Ok(false)`:
-/// a sample that would not encode; `Err`: the client is gone.
-fn put_raw(
-    tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
-    chunks: &[RawChunk],
-    of: usize,
+/// The raw lines for `sample`, `None` if it would not encode: its header
+/// first unless the last one sent says the same; a header after the first
+/// follows an empty line, the only way a reader knows a header from a
+/// sample.
+fn raw_lines(
+    desc: &EventStreamDesc,
+    pv_name: &str,
     sample: &ArchiverSample,
-    written: &mut Option<usize>,
-) -> Result<bool, ()> {
-    let chunk = &chunks[of];
-    let Ok(bytes) = archiver_core::storage::plainpb::writer::encode_sample(chunk.db_type, sample)
-    else {
-        return Ok(false);
-    };
-    if written.is_none_or(|w| chunks[w].header != chunk.header) {
-        let mut header = Vec::with_capacity(chunk.header.len() + 1);
-        if written.is_some() {
-            header.push(archiver_core::storage::plainpb::codec::NEWLINE);
+    last_header: &mut Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    use archiver_core::storage::plainpb::{codec, writer};
+    let header = raw_header(desc, pv_name, sample).ok()?;
+    let bytes = writer::encode_sample(sample.value.db_type(), sample).ok()?;
+    let mut out = Vec::with_capacity(header.len() + bytes.len() + 2);
+    if last_header.as_ref() != Some(&header) {
+        if last_header.is_some() {
+            out.push(codec::NEWLINE);
         }
-        header.extend_from_slice(&chunk.header);
-        tx.blocking_send(Ok(header)).map_err(|_| ())?;
-        *written = Some(of);
+        out.extend_from_slice(&header);
+        *last_header = Some(header);
     }
-    let mut line = archiver_core::storage::plainpb::codec::escape(&bytes);
-    line.push(archiver_core::storage::plainpb::codec::NEWLINE);
-    tx.blocking_send(Ok(line)).map_err(|_| ())?;
-    Ok(true)
+    out.extend(codec::escape(&bytes));
+    out.push(codec::NEWLINE);
+    Some(out)
 }
 
 async fn get_data_raw(
@@ -894,6 +884,8 @@ async fn get_data_raw(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
+    use archiver_core::retrieval::query::query_data;
+
     let mut rp = parse_retrieval_params(&params);
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
 
@@ -906,90 +898,37 @@ async fn get_data_raw(
     let start = rp.start;
     let end = rp.end;
 
-    let streams = match state.storage.get_data(&rp.pv_name, start, end).await {
+    let stream = match query_data(state.storage.as_ref(), &rp.pv_name, start, end, None).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();
         }
     };
+    let desc = stream.description().clone();
 
-    // The last sample before `start`, as `query_data` gives the other
-    // formats: what `Leading` sends ahead of the window, in a chunk of its
-    // own year as Java's PBRAWResponse writes it (consumeEvent, l.75-92).
-    let prior = state
-        .storage
-        .get_last_event_before(&rp.pv_name, start)
-        .await
-        .unwrap_or(None);
-
-    // Raw PB: stream header + samples from each partition file.
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
 
     // Echo the user-supplied name in every PayloadInfo header (Java
-    // parity, F-12 d54fbdc6 / 6ac139d0). The file's stored desc carries
-    // the canonical name; clients querying via an alias would otherwise
-    // see the resolved name in the response and fail to match
-    // request → response.
-    let response_pv_name = rp.requested_name.clone();
-    tokio::task::spawn_blocking(move || {
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS);
-        let mut count = 0usize;
-        // Each chunk's header line and type: the prior's, then each
-        // partition's; and the chunk whose header went out last.
-        let mut chunks: Vec<RawChunk> = Vec::new();
-        let mut written: Option<usize> = None;
-        let mut leading = Leading::new(start);
-        if let Some(prior) = prior {
-            let mut desc = match streams.first() {
-                Some(s) => s.description().clone(),
-                None => EventStreamDesc {
-                    pv_name: response_pv_name.clone(),
-                    db_type: prior.value.db_type(),
-                    year: 0,
-                    element_count: None,
-                    headers: Vec::new(),
-                },
-            };
-            desc.db_type = prior.value.db_type();
-            let Ok((year, _, _)) = prior.decompose_timestamp() else {
-                return;
-            };
-            desc.year = year;
-            chunks.push(raw_chunk(&desc, &response_pv_name));
-            let _ = leading.admit(prior.timestamp, (0, prior));
-        }
-        for mut stream in streams {
-            let at = chunks.len();
-            chunks.push(raw_chunk(stream.description(), &response_pv_name));
-            while let Ok(Some(sample)) = stream.next_event() {
-                if sample.timestamp > end {
-                    break;
-                }
-                for (of, sample) in leading
-                    .admit(sample.timestamp, (at, sample))
-                    .into_iter()
-                    .flatten()
-                {
-                    match put_raw(&chunk_tx, &chunks, of, &sample, &mut written) {
-                        Ok(true) => count += 1,
-                        Ok(false) => {}
-                        Err(()) => return,
-                    }
-                }
-                // Bound total wall-clock time so a slow/stalled client cannot
-                // tie up a blocking worker indefinitely.
-                if count.is_multiple_of(10_000) && std::time::Instant::now() > deadline {
-                    tracing::warn!(
-                        count,
-                        "Raw retrieval deadline exceeded, truncating response"
-                    );
-                    return;
+    // parity, F-12 d54fbdc6 / 6ac139d0): a client that asked by an alias
+    // matches request → response by it.
+    let pv_name = rp.requested_name;
+    tokio::spawn(async move {
+        let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
+        tokio::task::spawn_blocking(move || {
+            drain_stream(stream, start, end, None, sample_tx);
+        });
+
+        let mut last_header = None;
+        while let Ok(batch) = sample_rx.recv() {
+            let mut buf = Vec::with_capacity(32 * 1024);
+            for sample in &batch {
+                if let Some(lines) = raw_lines(&desc, &pv_name, sample, &mut last_header) {
+                    buf.extend(lines);
                 }
             }
-        }
-        if let Some((of, sample)) = leading.finish() {
-            let _ = put_raw(&chunk_tx, &chunks, of, &sample, &mut written);
+            if !buf.is_empty() && chunk_tx.send(Ok(buf)).await.is_err() {
+                break;
+            }
         }
     });
 

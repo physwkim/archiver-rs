@@ -100,16 +100,16 @@ fn epoch_secs(t: SystemTime) -> u64 {
 
 /// What goes out of a getData answer, as Java's `MergeDedupConsumer` sends
 /// it (`consumeEventStreamAndOutputToMimeResponse`, l.117-150;
-/// `pushRemainingEvents`, l.75-86): of the items at or before `start` only
+/// `pushRemainingEvents`, l.75-86): of the samples at or before `start` only
 /// the latest, ahead of the first one after `start`, or at the end when
-/// none comes after; then every item.
-pub struct Leading<T> {
+/// none comes after; then every sample.
+pub struct Leading {
     start: SystemTime,
-    held: Option<T>,
+    held: Option<ArchiverSample>,
     past_start: bool,
 }
 
-impl<T> Leading<T> {
+impl Leading {
     pub fn new(start: SystemTime) -> Self {
         Self {
             start,
@@ -118,18 +118,24 @@ impl<T> Leading<T> {
         }
     }
 
-    /// What goes out for `item`, stamped `at`, in order.
-    pub fn admit(&mut self, at: SystemTime, item: T) -> [Option<T>; 2] {
-        if !self.past_start && at <= self.start {
-            self.held = Some(item);
+    /// What goes out for `sample`, in order.
+    pub fn admit(&mut self, sample: ArchiverSample) -> [Option<ArchiverSample>; 2] {
+        if !self.past_start && sample.timestamp <= self.start {
+            if self
+                .held
+                .as_ref()
+                .is_none_or(|held| held.timestamp <= sample.timestamp)
+            {
+                self.held = Some(sample);
+            }
             return [None, None];
         }
         self.past_start = true;
-        [self.held.take(), Some(item)]
+        [self.held.take(), Some(sample)]
     }
 
-    /// The item held when none came after `start`.
-    pub fn finish(&mut self) -> Option<T> {
+    /// The sample held when none came after `start`.
+    pub fn finish(&mut self) -> Option<ArchiverSample> {
         self.held.take()
     }
 }
@@ -274,5 +280,38 @@ impl EventStream for EmptyStream {
 
     fn next_event(&mut self) -> anyhow::Result<Option<crate::types::ArchiverSample>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ArchiverValue;
+
+    fn at(secs: u64) -> ArchiverSample {
+        ArchiverSample::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            ArchiverValue::ScalarDouble(secs as f64),
+        )
+    }
+
+    fn sent(leading: &mut Leading, samples: &[u64]) -> Vec<f64> {
+        let mut out: Vec<ArchiverSample> = Vec::new();
+        for &s in samples {
+            out.extend(leading.admit(at(s)).into_iter().flatten());
+        }
+        out.extend(leading.finish());
+        out.iter().filter_map(|s| s.value.as_f64()).collect()
+    }
+
+    #[test]
+    fn leading_opens_with_the_latest_sample_at_or_before_start() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        assert_eq!(
+            sent(&mut Leading::new(start), &[7, 9, 4, 12, 13]),
+            [9.0, 12.0, 13.0]
+        );
+        assert_eq!(sent(&mut Leading::new(start), &[7, 10, 12]), [10.0, 12.0]);
+        assert_eq!(sent(&mut Leading::new(start), &[7, 9, 4]), [9.0]);
     }
 }
