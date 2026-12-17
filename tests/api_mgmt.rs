@@ -441,7 +441,6 @@ async fn test_get_pv_details() {
 #[tokio::test]
 async fn test_abort_archiving_pv() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
-    // Pause first, then abort.
     reg.set_status("TEST:Counter", archiver_core::registry::PvStatus::Paused)
         .unwrap();
 
@@ -450,28 +449,30 @@ async fn test_abort_archiving_pv() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    // PV should remain in registry with Inactive status after abort.
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "no");
+    assert_eq!(
+        json["desc"],
+        "Aborted request for archiving PV TEST:Counter"
+    );
     let record = reg
         .get_pv("TEST:Counter")
         .unwrap()
         .expect("PV should still exist");
-    assert_eq!(record.status, archiver_core::registry::PvStatus::Inactive);
+    assert_eq!(record.status, archiver_core::registry::PvStatus::Paused);
 }
 
-/// Java parity (0687be1): abort proceeds regardless of registry status —
-/// the previous "reject active PVs" guard recreated the typeinfo-stuck
-/// bug by forcing operators to pause or delete PVs whose CA channel
-/// never connected.
 #[tokio::test]
-async fn test_abort_archiving_active_succeeds() {
+async fn test_abort_archiving_leaves_an_archived_pv_running() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
     let resp = app
         .oneshot(get_request("/mgmt/bpl/abortArchivingPV?pv=SIM:Sine"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["status"], "no");
     let record = reg.get_pv("SIM:Sine").unwrap().unwrap();
-    assert_eq!(record.status, archiver_core::registry::PvStatus::Inactive);
+    assert_eq!(record.status, archiver_core::registry::PvStatus::Active);
 }
 
 #[tokio::test]

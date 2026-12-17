@@ -1,4 +1,3 @@
-pub mod abort_archiving;
 pub mod archive_pv;
 pub mod change_parameters;
 pub mod delete_pv;

@@ -727,18 +727,22 @@ pub async fn abort_archiving_pv(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<PvNameParam>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Response {
     let canonical = super::resolve_canonical(&state, &params.pv);
     let qs = format!("pv={}", urlencoding::encode(&canonical));
     if let Some(resp) =
         try_mgmt_dispatch(&state, &canonical, "abortArchivingPV", &qs, &headers).await
     {
-        return Ok(resp);
+        return resp;
     }
 
-    let msg =
-        crate::usecases::abort_archiving::abort_archiving(state.archiver_cmd.as_ref(), &canonical)
-            .await?;
-
-    Ok(msg.into_response())
+    // Java aborts only a pending archive request and never touches an
+    // archived PV (AbortArchiveRequestForAppliance.java:44). Here a request
+    // is pending only inside archive_pv, which the engine cannot cancel, so
+    // there is never one to abort.
+    axum::Json(serde_json::json!({
+        "status": "no",
+        "desc": format!("Aborted request for archiving PV {canonical}"),
+    }))
+    .into_response()
 }
