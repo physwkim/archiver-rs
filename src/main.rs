@@ -151,6 +151,24 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize storage.
     let tiered = Arc::new(TieredStorage::from_config(&config.storage));
+    let migration = tiered
+        .migrate_legacy_keys(&registry.all_pv_names()?)
+        .context("Failed to move partitions to the Java PV name keys")?;
+    if !migration.colliding.is_empty() {
+        anyhow::bail!(
+            "PVs {:?} share a storage key with another archived PV (':' and '-' both \
+             map to '/'); their data stays under the old key. Rename or delete one PV \
+             of each pair with the previous release, then start again.",
+            migration.colliding
+        );
+    }
+    if migration.moved > 0 || !migration.refused.is_empty() {
+        info!(
+            moved = migration.moved,
+            refused = migration.refused.len(),
+            "Moved partitions to the Java PV name keys"
+        );
+    }
     let storage: Arc<dyn StoragePlugin> = tiered.clone();
 
     // Shutdown signal.

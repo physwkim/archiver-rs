@@ -830,6 +830,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "prost",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
