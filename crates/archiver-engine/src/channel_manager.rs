@@ -175,6 +175,138 @@ pub struct ConnectionInfo {
     pub state: PvConnectionState,
 }
 
+/// The connection of one PV as its producer observes it: the only writer
+/// of the PV's [`ConnectionInfo`] and of its disconnect counters. Every
+/// path that sees the channel go away calls [`Link::down`], so a loss is
+/// counted once and the next sample is again the first after a connect
+/// (Java `ArchiveChannel.handleDisconnected`).
+struct Link {
+    state: Mutex<LinkState>,
+    counters: Arc<PvCounters>,
+}
+
+struct LinkState {
+    info: ConnectionInfo,
+    first_pending: bool,
+}
+
+impl Link {
+    fn new(counters: Arc<PvCounters>) -> Self {
+        Self {
+            state: Mutex::new(LinkState {
+                info: ConnectionInfo::default(),
+                first_pending: true,
+            }),
+            counters,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn info(&self) -> ConnectionInfo {
+        self.lock().info.clone()
+    }
+
+    fn up(&self, now: SystemTime) {
+        Self::mark_up(&mut self.lock().info, now);
+    }
+
+    fn mark_up(info: &mut ConnectionInfo, now: SystemTime) {
+        info.connected_since.get_or_insert(now);
+        info.is_connected = true;
+        info.state = PvConnectionState::Connected;
+    }
+
+    /// An update arrived at `now`. Returns `true` for the first one since
+    /// the channel (re)connected.
+    fn sample(&self, now: SystemTime) -> bool {
+        let mut s = self.lock();
+        Self::mark_up(&mut s.info, now);
+        s.info.last_event_time = Some(now);
+        std::mem::take(&mut s.first_pending)
+    }
+
+    /// The channel is not connected at `now`: lost, or not found yet.
+    fn down(&self, now: SystemTime) {
+        let mut s = self.lock();
+        s.first_pending = true;
+        if s.info.is_connected {
+            s.info.is_connected = false;
+            s.info.state = PvConnectionState::Disconnected;
+            self.counters
+                .disconnect_count
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .last_disconnect_unix_secs
+                .store(unix_secs(now), Ordering::Relaxed);
+        } else if s.info.state == PvConnectionState::Idle {
+            s.info.state = PvConnectionState::Connecting;
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
+    }
+
+    fn link() -> Link {
+        Link::new(Arc::new(PvCounters::default()))
+    }
+
+    #[test]
+    fn a_loss_is_counted_once_at_its_time() {
+        let l = link();
+        l.up(at(0));
+        l.down(at(5));
+        l.down(at(9));
+        let c = PvCountersSnapshot::from(&*l.counters);
+        assert_eq!(c.disconnect_count, 1);
+        assert_eq!(c.last_disconnect_unix_secs, Some(unix_secs(at(5))));
+        let ci = l.info();
+        assert!(!ci.is_connected);
+        assert_eq!(ci.state, PvConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn a_channel_never_connected_is_connecting_not_lost() {
+        let l = link();
+        l.down(at(5));
+        assert_eq!(l.info().state, PvConnectionState::Connecting);
+        assert_eq!(l.counters.disconnect_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_first_sample_after_each_connect_is_first() {
+        let l = link();
+        assert!(l.sample(at(1)));
+        assert!(!l.sample(at(2)));
+        l.down(at(3));
+        l.up(at(4));
+        assert!(l.sample(at(5)));
+        assert!(!l.sample(at(6)));
+    }
+
+    #[test]
+    fn a_loss_keeps_the_time_of_the_last_event_and_first_connect() {
+        let l = link();
+        l.sample(at(1));
+        l.sample(at(2));
+        l.down(at(3));
+        l.sample(at(4));
+        let ci = l.info();
+        assert_eq!(ci.connected_since, Some(at(1)));
+        assert_eq!(ci.last_event_time, Some(at(4)));
+        l.down(at(5));
+        assert_eq!(l.info().last_event_time, Some(at(4)));
+    }
+}
+
 /// Per-PV diagnostic counters for the BPL drop / rate / connection
 /// reports. All counts are monotonic across the PV's lifetime; the
 /// rate handlers compute deltas against `first_event_unix_secs`.
@@ -389,7 +521,7 @@ struct PvHandle {
     cancel_token: CancellationToken,
     #[allow(dead_code)]
     dbr_type: ArchDbType,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     /// Latest values of metadata fields (.HIHI, .LOLO, .EGU, ...) attached to
     /// every sample emitted for this PV. Populated by per-field monitor tasks
     /// owned by `cancel_token` (and per-field child tokens in `field_tokens`),
@@ -921,11 +1053,11 @@ impl ChannelManager {
         let element_count = record.element_count;
         let channel = self.ca_client.create_channel(&pv_name);
         let cancel_token = CancellationToken::new();
-        let conn_info = Arc::new(Mutex::new(ConnectionInfo::default()));
         let extras: Arc<ExtraFieldsCache> = Arc::new(DashMap::new());
         let field_tokens: Arc<DashMap<String, CancellationToken>> = Arc::new(DashMap::new());
         let update_lock = Arc::new(tokio::sync::Mutex::new(()));
         let counters = self.task_counters(record);
+        let link = Arc::new(Link::new(counters.clone()));
         let pv_tasks = TaskTracker::new();
 
         // Hold update_lock around the whole insert+spawn block so a
@@ -941,7 +1073,7 @@ impl ChannelManager {
                 channel: Some(channel.clone()),
                 cancel_token: cancel_token.clone(),
                 dbr_type,
-                conn_info: conn_info.clone(),
+                link: link.clone(),
                 extras: extras.clone(),
                 field_tokens: field_tokens.clone(),
                 update_lock: update_lock.clone(),
@@ -969,7 +1101,7 @@ impl ChannelManager {
 
         let tx = self.sample_tx.clone();
         let token = cancel_token.clone();
-        let ci = conn_info.clone();
+        let link_for_loop = link.clone();
         let extras_for_loop = extras.clone();
         let counters_for_loop = counters.clone();
         let registry_for_loop = self.registry.clone();
@@ -985,7 +1117,7 @@ impl ChannelManager {
                         channel,
                         tx,
                         token,
-                        ci,
+                        link_for_loop,
                         registry_for_loop,
                         extras_for_loop,
                         counters_for_loop,
@@ -1005,7 +1137,7 @@ impl ChannelManager {
                         tx,
                         token,
                         period,
-                        ci,
+                        link_for_loop,
                         registry_for_loop,
                         extras_for_loop,
                         counters_for_loop,
@@ -1032,11 +1164,11 @@ impl ChannelManager {
         let dbr_type = record.dbr_type;
         let element_count = record.element_count;
         let cancel_token = CancellationToken::new();
-        let conn_info = Arc::new(Mutex::new(ConnectionInfo::default()));
         let extras: Arc<ExtraFieldsCache> = Arc::new(DashMap::new());
         let field_tokens: Arc<DashMap<String, CancellationToken>> = Arc::new(DashMap::new());
         let update_lock = Arc::new(tokio::sync::Mutex::new(()));
         let counters = self.task_counters(record);
+        let link = Arc::new(Link::new(counters.clone()));
         let pv_tasks = TaskTracker::new();
 
         self.channels.insert(
@@ -1045,7 +1177,7 @@ impl ChannelManager {
                 channel: None,
                 cancel_token: cancel_token.clone(),
                 dbr_type,
-                conn_info: conn_info.clone(),
+                link: link.clone(),
                 extras: extras.clone(),
                 field_tokens: field_tokens.clone(),
                 update_lock,
@@ -1057,7 +1189,7 @@ impl ChannelManager {
         let tx = self.sample_tx.clone();
         let pva_client = self.pva_client.clone();
         let token = cancel_token.clone();
-        let ci = conn_info.clone();
+        let link_for_loop = link.clone();
         let counters_for_loop = counters.clone();
         let drift = self.server_ioc_drift_secs;
 
@@ -1080,7 +1212,7 @@ impl ChannelManager {
                         tx,
                         slot,
                         token,
-                        ci,
+                        link_for_loop,
                         counters_for_loop,
                         drift,
                         archive_fields_loop,
@@ -1102,7 +1234,7 @@ impl ChannelManager {
                         tx,
                         token,
                         period,
-                        ci,
+                        link_for_loop,
                         counters_for_loop,
                         drift,
                         archive_fields_loop,
@@ -1136,13 +1268,11 @@ impl ChannelManager {
         }
         {
             let pv_name = pv_name.clone();
-            let conn_info = conn_info.clone();
-            let counters_for_watch = counters.clone();
+            let link = link.clone();
             let cancel = cancel_token.clone();
             let sample_mode = record.sample_mode.clone();
             self.spawn_pv_task(&pv_tasks, async move {
-                pva_state_watchdog(pv_name, conn_info, counters_for_watch, cancel, sample_mode)
-                    .await;
+                pva_state_watchdog(pv_name, link, cancel, sample_mode).await;
             });
         }
 
@@ -1387,26 +1517,14 @@ impl ChannelManager {
 
     /// Get connection info for a PV.
     pub fn get_connection_info(&self, pv: &str) -> Option<ConnectionInfo> {
-        self.channels.get(pv).map(|h| {
-            h.conn_info
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        })
+        self.channels.get(pv).map(|h| h.link.info())
     }
 
     /// Get PV names that have never received any event (connected_since == None).
     pub fn get_never_connected_pvs(&self) -> Vec<String> {
         self.channels
             .iter()
-            .filter(|entry| {
-                let ci = entry
-                    .value()
-                    .conn_info
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                ci.connected_since.is_none()
-            })
+            .filter(|entry| entry.value().link.info().connected_since.is_none())
             .map(|entry| entry.key().clone())
             .collect()
     }
@@ -1494,14 +1612,7 @@ impl ChannelManager {
     pub fn get_currently_disconnected_pvs(&self) -> Vec<String> {
         self.channels
             .iter()
-            .filter(|entry| {
-                let ci = entry
-                    .value()
-                    .conn_info
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                !ci.is_connected
-            })
+            .filter(|entry| !entry.value().link.info().is_connected)
             .map(|entry| entry.key().clone())
             .collect()
     }
@@ -1635,24 +1746,14 @@ fn pva_handle_event(
     dbr_type: ArchDbType,
     tx: &mpsc::Sender<PvSample>,
     slot: &OverflowSlot,
-    conn_info: &Mutex<ConnectionInfo>,
+    link: &Link,
     counters: &Arc<PvCounters>,
     extras: &ExtraFieldsCache,
     extras_paths: &[(String, &'static str)],
     drift_secs: u64,
 ) {
     let now = SystemTime::now();
-    let first_after_connect = {
-        let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-        let first = ci.last_event_time.is_none();
-        if ci.connected_since.is_none() {
-            ci.connected_since = Some(now);
-        }
-        ci.is_connected = true;
-        ci.last_event_time = Some(now);
-        ci.state = PvConnectionState::Connected;
-        first
-    };
+    let first_after_connect = link.sample(now);
     if first_after_connect {
         counters
             .first_event_unix_secs
@@ -1736,7 +1837,7 @@ async fn monitor_loop_pva(
     tx: mpsc::Sender<PvSample>,
     slot: Arc<OverflowSlot>,
     cancel_token: CancellationToken,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     counters: Arc<PvCounters>,
     server_ioc_drift_secs: u64,
     archive_fields: Vec<String>,
@@ -1808,7 +1909,7 @@ async fn monitor_loop_pva(
             let pv_name_cb = pv_name.clone();
             let tx_cb = tx.clone();
             let slot_cb = slot.clone();
-            let conn_info_cb = conn_info.clone();
+            let link_cb = link.clone();
             let counters_cb = counters.clone();
             let extras_cb = extras.clone();
             let extras_paths_cb = extras_paths.clone();
@@ -1830,7 +1931,7 @@ async fn monitor_loop_pva(
                     dbr_type,
                     &tx_cb,
                     &slot_cb,
-                    &conn_info_cb,
+                    &link_cb,
                     &counters_cb,
                     &extras_cb,
                     &extras_paths_cb,
@@ -1871,7 +1972,7 @@ async fn monitor_loop_pva(
             let pv_name_cb = pv_name.clone();
             let tx_cb = tx.clone();
             let slot_cb = slot.clone();
-            let conn_info_cb = conn_info.clone();
+            let link_cb = link.clone();
             let counters_cb = counters.clone();
             let extras_cb = extras.clone();
             let extras_paths_cb = extras_paths.clone();
@@ -1883,58 +1984,28 @@ async fn monitor_loop_pva(
                     dbr_type,
                     &tx_cb,
                     &slot_cb,
-                    &conn_info_cb,
+                    &link_cb,
                     &counters_cb,
                     &extras_cb,
                     &extras_paths_cb,
                     drift_secs,
                 );
             };
-            // Connection transitions come from the handle's
-            // `MonitorConnEvent` — the reactor's sanctioned signal,
-            // replacing the watchdog's event-gap approximation on this
-            // path. Mirrors the CA monitor-end block: resetting
-            // `last_event_time` re-arms `first_after_connect` so a
-            // reconnect backfill sample bypasses the drift filter
-            // instead of being dropped. The `was_connected` guard keeps
-            // the counter single-owner against the watchdog, which may
-            // have marked the PV disconnected already.
             // One `Notify` per subscription generation, so a permit
             // left by a generation that failed to subscribe cannot
             // fire into the next one.
             let ended = Arc::new(tokio::sync::Notify::new());
             let end_guard = SubscriptionEnd(ended.clone());
-            let conn_info_ev = conn_info.clone();
-            let counters_ev = counters.clone();
+            let link_ev = link.clone();
             let pv_name_ev = pv_name.clone();
             let on_conn = move |ev: MonitorConnEvent| {
                 // Captured so the guard lives in the reactor task and
                 // drops when the task ends.
                 let _ = &end_guard;
                 match ev {
-                    MonitorConnEvent::Connected { .. } => {
-                        let mut ci = conn_info_ev.lock().unwrap_or_else(|e| e.into_inner());
-                        if ci.connected_since.is_none() {
-                            ci.connected_since = Some(SystemTime::now());
-                        }
-                        ci.is_connected = true;
-                        ci.state = PvConnectionState::Connected;
-                    }
+                    MonitorConnEvent::Connected { .. } => link_ev.up(SystemTime::now()),
                     MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
-                        let was_connected = {
-                            let mut ci = conn_info_ev.lock().unwrap_or_else(|e| e.into_inner());
-                            let prev = ci.is_connected;
-                            ci.is_connected = false;
-                            ci.last_event_time = None;
-                            ci.state = PvConnectionState::Disconnected;
-                            prev
-                        };
-                        if was_connected {
-                            counters_ev.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                            counters_ev
-                                .last_disconnect_unix_secs
-                                .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                        }
+                        link_ev.down(SystemTime::now());
                         debug!(pv = pv_name_ev, "PVA monitor connection lost");
                     }
                     _ => {}
@@ -2011,7 +2082,7 @@ async fn scan_loop_pva(
     tx: mpsc::Sender<PvSample>,
     cancel_token: CancellationToken,
     period_secs: f64,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     counters: Arc<PvCounters>,
     server_ioc_drift_secs: u64,
     archive_fields: Vec<String>,
@@ -2045,24 +2116,7 @@ async fn scan_loop_pva(
         let (field, canonical) = match res {
             Ok(Ok(r)) => (r.value, r.introspection),
             Ok(Err(e)) => {
-                let was_connected = {
-                    let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                    let prev = ci.is_connected;
-                    ci.is_connected = false;
-                    ci.last_event_time = None;
-                    ci.state = match ci.state {
-                        PvConnectionState::Connected => PvConnectionState::Disconnected,
-                        PvConnectionState::Disconnected => PvConnectionState::Disconnected,
-                        _ => PvConnectionState::Connecting,
-                    };
-                    prev
-                };
-                if was_connected {
-                    counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                    counters
-                        .last_disconnect_unix_secs
-                        .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                }
+                link.down(SystemTime::now());
                 counters
                     .transient_error_count
                     .fetch_add(1, Ordering::Relaxed);
@@ -2079,17 +2133,7 @@ async fn scan_loop_pva(
         };
 
         let now = SystemTime::now();
-        let first_after_connect = {
-            let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-            let first = ci.last_event_time.is_none();
-            if ci.connected_since.is_none() {
-                ci.connected_since = Some(now);
-            }
-            ci.is_connected = true;
-            ci.last_event_time = Some(now);
-            ci.state = PvConnectionState::Connected;
-            first
-        };
+        let first_after_connect = link.sample(now);
         counters.events_received.fetch_add(1, Ordering::Relaxed);
         if first_after_connect {
             counters
@@ -2222,7 +2266,7 @@ async fn pva_metadata_refresh_loop(
 }
 
 /// State watchdog for PVA-acquired PVs: a dedicated task that flips
-/// `conn_info.state` to `Disconnected` when no event has arrived
+/// the PV's [`Link`] down when no event has arrived
 /// within `STALE_THRESHOLD`. PVA's callback API doesn't surface
 /// explicit channel-state changes — we approximate by treating a
 /// long event gap as a disconnect. Trade-off: a genuinely silent PV
@@ -2230,8 +2274,7 @@ async fn pva_metadata_refresh_loop(
 /// raise the threshold by env var if their PV cadence is slower.
 async fn pva_state_watchdog(
     pv_name: String,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
-    counters: Arc<PvCounters>,
+    link: Arc<Link>,
     cancel_token: CancellationToken,
     sample_mode: SampleMode,
 ) {
@@ -2252,37 +2295,18 @@ async fn pva_state_watchdog(
             _ = cancel_token.cancelled() => return,
             _ = interval.tick() => {}
         }
-        let stale_now = {
-            let ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-            if !ci.is_connected {
-                continue;
-            }
-            match ci.last_event_time {
-                Some(t) => SystemTime::now()
-                    .duration_since(t)
-                    .map(|d| d > stale_threshold)
-                    .unwrap_or(false),
-                None => false,
-            }
-        };
-        if stale_now {
-            let was_connected = {
-                let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                let prev = ci.is_connected;
-                ci.is_connected = false;
-                ci.state = PvConnectionState::Disconnected;
-                prev
-            };
-            if was_connected {
-                counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .last_disconnect_unix_secs
-                    .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                debug!(
-                    pv = pv_name,
-                    "PVA watchdog: marking disconnected after stale heartbeat"
-                );
-            }
+        let ci = link.info();
+        let now = SystemTime::now();
+        let stale = ci.is_connected
+            && ci
+                .last_event_time
+                .is_some_and(|t| now.duration_since(t).is_ok_and(|d| d > stale_threshold));
+        if stale {
+            link.down(now);
+            debug!(
+                pv = pv_name,
+                "PVA watchdog: marking disconnected after stale heartbeat"
+            );
         }
     }
 }
@@ -2296,7 +2320,7 @@ async fn monitor_loop(
     channel: CaChannel,
     tx: mpsc::Sender<PvSample>,
     cancel_token: CancellationToken,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     registry: Arc<PvRegistry>,
     extras: Arc<ExtraFieldsCache>,
     counters: Arc<PvCounters>,
@@ -2308,32 +2332,7 @@ async fn monitor_loop(
             _ = cancel_token.cancelled() => return,
             result = channel.wait_connected(CA_RECONNECT_TIMEOUT) => {
                 if result.is_err() {
-                    let was_connected = {
-                        let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                        let prev_connected = ci.is_connected;
-                        ci.is_connected = false;
-                        ci.last_event_time = None;
-                        // Connecting if we've never seen a connect, otherwise
-                        // demote from Connected to Disconnected on a real loss.
-                        ci.state = match ci.state {
-                            PvConnectionState::Connected => PvConnectionState::Disconnected,
-                            PvConnectionState::Disconnected => PvConnectionState::Disconnected,
-                            _ => PvConnectionState::Connecting,
-                        };
-                        prev_connected
-                    };
-                    // A search-failure timeout that demotes us out of
-                    // Connected counts as a fresh disconnect — without
-                    // this, only the post-monitor `break` path bumps the
-                    // counters and a flapping PV silently under-reports
-                    // its drops while subsequent `attach_cnx_lost_headers`
-                    // calls carry a stale `cnxlostepsecs`.
-                    if was_connected {
-                        counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                        counters
-                            .last_disconnect_unix_secs
-                            .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                    }
+                    link.down(SystemTime::now());
                     // Subscribe BEFORE re-checking the current state. If we
                     // subscribed after a state check, a Connected event
                     // firing in between would be lost forever, leaving this
@@ -2379,6 +2378,8 @@ async fn monitor_loop(
                 }
             }
         }
+
+        link.up(SystemTime::now());
 
         // Refresh DBR_CTRL metadata once per (re)connect so the registry's
         // PREC/EGU stay in sync with the IOC. Fire-and-forget so a slow
@@ -2433,17 +2434,7 @@ async fn monitor_loop(
                             // drift window (reconnect backfill); the 1991
                             // floor and the future bound apply to every
                             // sample — see `accept_ioc_timestamp`.
-                            let first_after_connect = {
-                                let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                                let first = ci.last_event_time.is_none();
-                                if ci.connected_since.is_none() {
-                                    ci.connected_since = Some(now);
-                                }
-                                ci.is_connected = true;
-                                ci.last_event_time = Some(now);
-                                ci.state = PvConnectionState::Connected;
-                                first
-                            };
+                            let first_after_connect = link.sample(now);
                             let reading = Reading::from_ca(dbr_type, &snapshot);
                             if !accept_ioc_timestamp(
                                 reading.timestamp,
@@ -2488,32 +2479,22 @@ async fn monitor_loop(
                                 return; // Write loop shut down
                             }
                         }
+                        Some(Err(CaError::Disconnected)) | None => break,
                         Some(Err(e)) => {
                             counters.transient_error_count.fetch_add(1, Ordering::Relaxed);
                             warn!(pv = pv_name, "Monitor error: {e}");
                         }
-                        None => break, // Monitor ended, reconnect
                     }
                 }
             }
         }
 
-        // Monitor ended (disconnect) — loop back to reconnect. Reset
-        // `last_event_time` so the first sample after reconnect is
-        // treated as `first_after_connect` and bypasses the drift
-        // filter; without this, an IOC that comes back with a
-        // legitimate backfill timestamp older than the 30 min window
-        // would be silently dropped.
-        {
-            let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-            ci.is_connected = false;
-            ci.last_event_time = None;
-            ci.state = PvConnectionState::Disconnected;
-        }
-        counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-        counters
-            .last_disconnect_unix_secs
-            .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
+        // The circuit is gone. epics-ca-rs would restore this
+        // subscription by itself; it is dropped instead so the next
+        // connection is waited for, refreshes the metadata and subscribes
+        // again like the first one.
+        drop(monitor);
+        link.down(SystemTime::now());
         debug!(pv = pv_name, "Monitor ended, waiting for reconnection");
     }
 }
@@ -2737,18 +2718,19 @@ mod overflow_slot_tests {
         tx: mpsc::Sender<PvSample>,
         slot: Arc<OverflowSlot>,
         counters: Arc<PvCounters>,
-        conn: Mutex<ConnectionInfo>,
+        link: Link,
         extras: ExtraFieldsCache,
         now: i64,
     }
 
     impl Producer {
         fn new(tx: mpsc::Sender<PvSample>) -> Self {
+            let counters = Arc::new(PvCounters::default());
             Self {
                 tx,
                 slot: OverflowSlot::new(),
-                counters: Arc::new(PvCounters::default()),
-                conn: Mutex::new(ConnectionInfo::default()),
+                link: Link::new(counters.clone()),
+                counters,
                 extras: ExtraFieldsCache::new(),
                 now: unix_secs(SystemTime::now()),
             }
@@ -2764,7 +2746,7 @@ mod overflow_slot_tests {
                 ArchDbType::ScalarDouble,
                 &self.tx,
                 &self.slot,
-                &self.conn,
+                &self.link,
                 &self.counters,
                 &self.extras,
                 &[],
@@ -2878,7 +2860,7 @@ async fn scan_loop(
     tx: mpsc::Sender<PvSample>,
     cancel_token: CancellationToken,
     period_secs: f64,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     registry: Arc<PvRegistry>,
     extras: Arc<ExtraFieldsCache>,
     counters: Arc<PvCounters>,
@@ -2900,24 +2882,7 @@ async fn scan_loop(
             r = channel.wait_connected(CA_RETRY_DELAY) => r,
         };
         if connected.is_err() {
-            let was_connected = {
-                let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                let prev = ci.is_connected;
-                ci.is_connected = false;
-                ci.last_event_time = None;
-                ci.state = match ci.state {
-                    PvConnectionState::Connected => PvConnectionState::Disconnected,
-                    PvConnectionState::Disconnected => PvConnectionState::Disconnected,
-                    _ => PvConnectionState::Connecting,
-                };
-                prev
-            };
-            if was_connected {
-                counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .last_disconnect_unix_secs
-                    .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-            }
+            link.down(SystemTime::now());
             metadata_done = false;
             continue;
         }
@@ -2950,17 +2915,7 @@ async fn scan_loop(
         match got {
             Ok(snapshot) => {
                 let now = SystemTime::now();
-                let first_after_connect = {
-                    let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                    let first = ci.last_event_time.is_none();
-                    if ci.connected_since.is_none() {
-                        ci.connected_since = Some(now);
-                    }
-                    ci.is_connected = true;
-                    ci.last_event_time = Some(now);
-                    ci.state = PvConnectionState::Connected;
-                    first
-                };
+                let first_after_connect = link.sample(now);
                 counters.events_received.fetch_add(1, Ordering::Relaxed);
                 let now_secs = unix_secs(now);
                 let _ = counters.first_event_unix_secs.compare_exchange(
@@ -2989,6 +2944,10 @@ async fn scan_loop(
                 if send_with_backpressure(&tx, pv_sample).await.is_err() {
                     return;
                 }
+            }
+            Err(CaError::Disconnected) => {
+                link.down(SystemTime::now());
+                metadata_done = false;
             }
             Err(e) => {
                 counters
@@ -3196,6 +3155,7 @@ async fn extra_field_monitor_body(
                                     epics_value_to_field_string(&snapshot.value),
                                 );
                             }
+                            Some(Err(CaError::Disconnected)) => {}
                             Some(Err(e)) => {
                                 counters.transient_error_count.fetch_add(1, Ordering::Relaxed);
                                 debug!(

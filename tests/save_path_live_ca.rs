@@ -946,6 +946,23 @@ impl Ioc {
         }
     }
 
+    /// Poll the manager until `pv` reports `is_connected == want`.
+    async fn wait_connected(&self, pv: &str, want: bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ci = self.mgr.get_connection_info(pv).expect("PV is archived");
+            if ci.is_connected == want {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{pv} never reported is_connected == {want}: {ci:?}; counters {:?}",
+                counters(&self.mgr, pv)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn finish(self) {
         self.pool_shutdown.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(10), self.pool)
@@ -1142,6 +1159,94 @@ async fn each_sample_keeps_the_ioc_alarm() {
             "{pv}"
         );
     }
+
+    s.finish().await;
+}
+
+fn field_value(sample: &ArchiverSample, name: &str) -> Option<String> {
+    sample
+        .field_values
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+}
+
+/// A circuit the IOC drops is a disconnect, not a monitor error: the PV
+/// reports disconnected and counts the loss once, and the IOC's first
+/// update after it returns is stored even when older than the drift
+/// window, tagged with when the connection was lost and regained (Java
+/// `ArchiveChannel.pvDisconnected` and `handleDisconnected`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_circuit_is_a_disconnect() {
+    const PV: &str = "SMOKE:CA:CIRCUIT";
+    let ioc_t0 = SystemTime::now() - Duration::from_secs(2 * 3600);
+    let s = Ioc::start(&[(PV, reading(1.0, ioc_t0, 0, 0))]).await;
+    s.archive(PV, SampleMode::Monitor).await;
+    s.wait_stored(PV, 1.0).await;
+    s.wait_connected(PV, true).await;
+
+    s.unserve(PV).await;
+    s.wait_connected(PV, false).await;
+    let c = counters(&s.mgr, PV);
+    assert_eq!(c.disconnect_count, 1, "{c:?}");
+    let lost = c.last_disconnect_unix_secs.expect("time of the loss");
+
+    let ioc_t1 = ioc_t0 + Duration::from_secs(10);
+    s.serve(PV, reading(2.0, ioc_t1, 0, 0));
+    let got = s.wait_stored(PV, 2.0).await;
+    let back = got
+        .iter()
+        .find(|e| e.value == ArchiverValue::ScalarDouble(2.0))
+        .unwrap();
+    assert_eq!(back.timestamp, ioc_t1);
+    assert_eq!(field_value(back, "cnxlostepsecs"), Some(lost.to_string()));
+    assert!(
+        field_value(back, "cnxregainedepsecs").is_some(),
+        "{:?}",
+        back.field_values
+    );
+    s.wait_connected(PV, true).await;
+    let c = counters(&s.mgr, PV);
+    assert_eq!(c.disconnect_count, 1, "{c:?}");
+    assert_eq!(c.timestamp_drops, 0, "{c:?}");
+    assert_eq!(c.transient_error_count, 0, "{c:?}");
+
+    s.finish().await;
+}
+
+/// An archived field whose circuit drops is not a monitor error either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_field_losing_its_circuit_is_not_an_error() {
+    const PV: &str = "SMOKE:CA:FIELDCIRCUIT";
+    const HIHI: &str = "SMOKE:CA:FIELDCIRCUIT.HIHI";
+    let t0 = SystemTime::now();
+    let s = Ioc::start(&[(PV, reading(1.0, t0, 0, 0)), (HIHI, reading(5.0, t0, 0, 0))]).await;
+    s.archive(PV, SampleMode::Monitor).await;
+    s.mgr
+        .update_archive_fields(PV, &["HIHI".to_string()])
+        .await
+        .unwrap();
+    let wait_hihi = |want: &'static str| {
+        let mgr = s.mgr.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while mgr.extras_snapshot(PV).get("HIHI").map(String::as_str) != Some(want) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "HIHI never became {want}: {:?}",
+                    mgr.extras_snapshot(PV)
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    wait_hihi("5").await;
+
+    s.unserve(HIHI).await;
+    s.serve(HIHI, reading(6.0, t0 + Duration::from_secs(1), 0, 0));
+    wait_hihi("6").await;
+    let c = counters(&s.mgr, PV);
+    assert_eq!(c.transient_error_count, 0, "{c:?}");
 
     s.finish().await;
 }
