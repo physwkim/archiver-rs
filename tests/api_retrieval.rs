@@ -600,6 +600,37 @@ async fn test_get_data_raw_applies_the_post_processor_reduction_and_limit() {
     assert_eq!(raw(format!("pv=T:Pp&{range}&usereduced=true")).await, [0.0]);
 }
 
+/// A sample exactly at `at` is the one at or before it
+/// (PBPlainFileHandler.foundEvent, l.155-159), here behind a newer one.
+#[tokio::test]
+async fn test_get_data_at_time_takes_the_sample_at_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    for (i, s) in [0, 10, 20].into_iter().enumerate() {
+        put(storage.as_ref(), "T:At", on_day(10, 0, s), i as f64).await;
+    }
+    let app = app_over(storage, "T:At").await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/retrieval/data/getDataAtTime?at={}",
+            to_rfc3339(on_day(10, 0, 10))
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["T:At"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    let secs = chrono::DateTime::<chrono::Utc>::from(on_day(10, 0, 10)).timestamp();
+    assert_eq!(json["T:At"]["secs"].as_i64(), Some(secs));
+    assert_eq!(json["T:At"]["val"].as_f64(), Some(1.0));
+}
+
 // --- Binary search / open_seeked tests ---
 
 /// Half past an hour, so 100 samples from here share one hourly partition

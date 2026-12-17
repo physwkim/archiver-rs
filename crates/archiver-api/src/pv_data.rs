@@ -119,11 +119,9 @@ pub fn routes() -> Router<AppState> {
 
 /// `POST /retrieval/data/getDataAtTime?at=<iso8601>`
 /// Body: JSON list of PV names. Returns the most-recent sample at-or-
-/// before `at` for each PV, keyed by canonical name. Pulls from
-/// `storage.get_last_known_event` and falls back to a bounded scan
-/// when the latest is newer than `at`. Mirrors the Java archiver's
-/// `/retrieval/data/getDataAtTime` REST entry that Phoebus uses to
-/// seed gauge values.
+/// before `at` for each PV, keyed by the requested name. Mirrors the Java
+/// archiver's `/retrieval/data/getDataAtTime` REST entry that Phoebus uses
+/// to seed gauge values.
 #[derive(Deserialize)]
 struct GetDataAtTimeParams {
     at: Option<String>,
@@ -213,34 +211,17 @@ async fn get_data_at_time(
             .canonical_name(&pv)
             .unwrap_or_else(|_| pv.clone());
 
-        // Stage 1: cheapest path — last known event across tiers.
-        let latest = match state.storage.get_last_known_event(&canonical).await {
+        let pick = match archiver_core::retrieval::query::sample_at(
+            state.storage.as_ref(),
+            &canonical,
+            target,
+        )
+        .await
+        {
             Ok(opt) => opt,
             Err(e) => {
-                tracing::warn!(pv, "get_last_known_event failed: {e}");
+                tracing::warn!(pv, "getDataAtTime lookup failed: {e}");
                 None
-            }
-        };
-        let pick = match latest {
-            Some(l) if l.timestamp <= target => Some(l),
-            _ => {
-                // Stage 2: target is in the past relative to the newest
-                // sample. The original 30-day scan window failed for
-                // slow PVs whose previous sample-before-target was older
-                // than 30 days (Java fix 7b26bec5 widened to +31d, but
-                // we have a tier-aware backward walk that's unbounded
-                // and cheap enough — STS→MTS→LTS, newest-first).
-                match state
-                    .storage
-                    .get_last_event_before(&canonical, target)
-                    .await
-                {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        tracing::warn!(pv, "get_last_event_before failed: {e}");
-                        None
-                    }
-                }
             }
         };
 

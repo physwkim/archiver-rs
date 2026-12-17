@@ -74,6 +74,15 @@ async fn pva_rpc_get_data_end_to_end() {
     let (values, secs) = get_data(&client, at(30), at(60)).await;
     assert_eq!((values, secs), (vec![2.5], 1));
 
+    // A sample exactly at `at` is the one at or before it.
+    let reply = rpc(
+        &client,
+        "archappl/getDataAtTime",
+        &[("pv", "PV:Pva".into()), ("at", iso(at(10)))],
+    )
+    .await;
+    assert_eq!(reply, (vec![1.5], 1));
+
     // Tear down so the test exits promptly.
     server.stop();
 }
@@ -85,34 +94,41 @@ async fn get_data(
     from: SystemTime,
     to: SystemTime,
 ) -> (Vec<f64>, usize) {
+    rpc(
+        client,
+        "archappl/getData",
+        &[
+            ("pv", "PV:Pva".into()),
+            ("from", iso(from)),
+            ("to", iso(to)),
+        ],
+    )
+    .await
+}
+
+fn iso(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()
+}
+
+/// RPC `path` with the string arguments `args`: the reply's value column
+/// and how many seconds it has.
+async fn rpc(
+    client: &epics_rs::pva::client_native::context::PvaClient,
+    path: &str,
+    args: &[(&str, String)],
+) -> (Vec<f64>, usize) {
     // ── Build the NTURI request ──
-    let nturi = NTURI::new()
-        .arg_scalar("pv", ScalarType::String)
-        .arg_scalar("from", ScalarType::String)
-        .arg_scalar("to", ScalarType::String);
+    let nturi = args.iter().fold(NTURI::new(), |nturi, (name, _)| {
+        nturi.arg_scalar(*name, ScalarType::String)
+    });
     let req_desc = nturi.build();
-    // Construct the value with our specific arguments.
     let mut query = PvStructure::new("");
-    query.fields.push((
-        "pv".into(),
-        PvField::Scalar(ScalarValue::String("PV:Pva".into())),
-    ));
-    query.fields.push((
-        "from".into(),
-        PvField::Scalar(ScalarValue::String(
-            chrono::DateTime::<chrono::Utc>::from(from)
-                .to_rfc3339()
-                .into(),
-        )),
-    ));
-    query.fields.push((
-        "to".into(),
-        PvField::Scalar(ScalarValue::String(
-            chrono::DateTime::<chrono::Utc>::from(to)
-                .to_rfc3339()
-                .into(),
-        )),
-    ));
+    for (name, value) in args {
+        query.fields.push((
+            name.to_string(),
+            PvField::Scalar(ScalarValue::String(value.as_str().into())),
+        ));
+    }
     let mut root = PvStructure::new("epics:nt/NTURI:1.0");
     root.fields.push((
         "scheme".into(),
@@ -124,7 +140,7 @@ async fn get_data(
     ));
     root.fields.push((
         "path".into(),
-        PvField::Scalar(ScalarValue::String("archappl/getData".into())),
+        PvField::Scalar(ScalarValue::String(path.into())),
     ));
     root.fields
         .push(("query".into(), PvField::Structure(query)));
@@ -132,11 +148,11 @@ async fn get_data(
 
     // ── Call the RPC ──
     let (_resp_desc, resp_value) = client
-        .pvrpc("archappl/getData", &req_desc, &req_value)
+        .pvrpc(path, &req_desc, &req_value)
         .await
         .expect("rpc call ok")
         .into_value()
-        .expect("getData reply carries an NTTable, never RpcReply::Empty");
+        .expect("the reply carries an NTTable, never RpcReply::Empty");
 
     // ── Inspect the NTTable: value.value column should contain 1.5, 2.5 ──
     let PvField::Structure(resp) = resp_value else {

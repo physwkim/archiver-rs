@@ -34,7 +34,7 @@ use epics_rs::pva::server_native::{
     PvaServer, PvaServerConfig, SharedPV, SharedSource, run_pva_server,
 };
 
-use archiver_core::retrieval::query::{Leading, parse_post_processor, query_data};
+use archiver_core::retrieval::query::{Leading, parse_post_processor, query_data, sample_at};
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, ArchiverValue};
 
@@ -213,13 +213,6 @@ fn run_get_data_rpc(
 
 /// `archappl/getDataAtTime` handler. Returns one row containing the last
 /// sample whose timestamp is <= `at`, or an empty table if none exists.
-///
-/// Two-stage strategy keeps the call O(1) on the common path:
-/// 1. Query `storage.get_last_known_event(pv)`. If it predates `at`, that
-///    is the answer.
-/// 2. Otherwise scan backwards in widening windows starting from `at`,
-///    capped at the current LTS partition granularity × a few partitions.
-///    This avoids the 720-iteration worst case the previous impl had.
 fn run_get_data_at_time_rpc(
     storage: &Arc<dyn StoragePlugin>,
     pv_query: &dyn PvQueryRepository,
@@ -238,24 +231,8 @@ fn run_get_data_at_time_rpc(
             .ok_or_else(|| format!("invalid 'at' timestamp: {}", truncate_for_error(&at)))?
     };
 
-    let storage = storage.clone();
     let sample_opt = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async move {
-            // Stage 1: cheap path — last known event for the PV across all
-            // tiers. If its timestamp is at-or-before target, return it.
-            if let Some(latest) = storage.get_last_known_event(&canonical).await?
-                && latest.timestamp <= target
-            {
-                return anyhow::Ok(Some(latest));
-            }
-
-            // Stage 2: target is in the past and the last sample is newer.
-            // The original doubling-window loop capped at 30 days, which
-            // returned None for any PV whose previous sample-before-target
-            // was older than that. Use the tier-aware backward walk
-            // instead — STS→MTS→LTS, newest-first, no arbitrary window.
-            anyhow::Ok(storage.get_last_event_before(&canonical, target).await?)
-        })
+        tokio::runtime::Handle::current().block_on(sample_at(storage.as_ref(), &canonical, target))
     })
     .map_err(|e| format!("{e}"))?;
 

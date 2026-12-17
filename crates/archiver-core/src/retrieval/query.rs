@@ -92,6 +92,29 @@ pub async fn query_data(
     }
 }
 
+/// The latest sample at or before `at`: what a getData from `at` opens
+/// with. The newest sample answers when it is not after `at`.
+pub async fn sample_at(
+    storage: &dyn StoragePlugin,
+    pv: &str,
+    at: SystemTime,
+) -> anyhow::Result<Option<ArchiverSample>> {
+    match storage.get_last_known_event(pv).await {
+        Ok(Some(latest)) if latest.timestamp <= at => return Ok(Some(latest)),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(pv, "get_last_known_event failed: {e}"),
+    }
+    let mut stream = query_data(storage, pv, at, at, None).await?;
+    let mut last = None;
+    while let Some(sample) = stream.next_event()? {
+        if sample.timestamp > at {
+            break;
+        }
+        last = Some(sample);
+    }
+    Ok(last)
+}
+
 fn epoch_secs(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
