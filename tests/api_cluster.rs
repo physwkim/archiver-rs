@@ -62,7 +62,7 @@ async fn build_cluster_test_app(
 
 async fn build_cluster_test_app_with(
     local_registry: Arc<PvRegistry>,
-    local_storage: Arc<PlainPbStoragePlugin>,
+    local_storage: Arc<dyn archiver_core::storage::traits::StoragePlugin>,
     peer_url: &str,
     reassign_appliance_enabled: bool,
 ) -> axum::Router {
@@ -1140,6 +1140,84 @@ async fn test_different_peers_get_different_keys() {
     assert_eq!(resp.status(), StatusCode::OK);
     let record = peer1_reg.get_pv("P1:PV").unwrap().unwrap();
     assert_eq!(record.status, archiver_core::registry::PvStatus::Paused);
+}
+
+#[tokio::test]
+async fn test_reassign_appliance_sends_samples_two_tiers_share_once() {
+    use archiver_core::storage::partition::PartitionGranularity;
+    use archiver_core::storage::tiered::TieredStorage;
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage.clone()).await;
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let tier = |name: &str, granularity| {
+        Arc::new(PlainPbStoragePlugin::new(
+            name,
+            local_dir.path().join(name),
+            granularity,
+        ))
+    };
+    let local = Arc::new(TieredStorage {
+        sts: tier("STS", PartitionGranularity::Hour),
+        mts: tier("MTS", PartitionGranularity::Day),
+        lts: tier("LTS", PartitionGranularity::Year),
+    });
+    let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    let stamps: Vec<_> = (0..5)
+        .map(|i| t0 + std::time::Duration::from_secs(i))
+        .collect();
+    for at in &stamps {
+        let sample = ArchiverSample::new(*at, ArchiverValue::ScalarDouble(1.0));
+        for t in [local.mts.as_ref(), local.sts.as_ref()] {
+            t.append_event("MOVE:Dup", ArchDbType::ScalarDouble, &sample)
+                .await
+                .unwrap();
+        }
+    }
+    local.flush_writes().await.unwrap();
+    let local_reg = Arc::new(PvRegistry::in_memory().unwrap());
+    local_reg
+        .register_pv(
+            "MOVE:Dup",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app = build_cluster_test_app_with(local_reg, local, &peer_url, true).await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Dup&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    peer_storage.flush_writes().await.unwrap();
+    let mut got = Vec::new();
+    for mut s in peer_storage
+        .get_data(
+            "MOVE:Dup",
+            std::time::UNIX_EPOCH,
+            std::time::SystemTime::now(),
+        )
+        .await
+        .unwrap()
+    {
+        while let Some(sample) = s.next_event().unwrap() {
+            got.push(sample.timestamp);
+        }
+    }
+    assert_eq!(got, stamps);
 }
 
 #[tokio::test]

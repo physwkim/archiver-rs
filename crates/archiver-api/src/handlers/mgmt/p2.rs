@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use archiver_core::registry::PvStatus;
+use archiver_core::storage::traits::EventStream;
 
 use crate::AppState;
 use crate::dto::mgmt::{MatchingPvsParams, PvNameParam, requested_sampling};
@@ -280,6 +281,16 @@ pub struct ReassignQuery {
     pub appliance: String,
 }
 
+/// ETL copies before it deletes, so two tiers can hold the same samples.
+fn merged(
+    streams: Vec<Box<dyn EventStream>>,
+) -> Option<archiver_core::retrieval::merge::MergedEventStream> {
+    let desc = streams.first()?.description().clone();
+    Some(archiver_core::retrieval::merge::MergedEventStream::new(
+        desc, streams,
+    ))
+}
+
 pub async fn reassign_appliance(
     State(state): State<AppState>,
     Query(q): Query<ReassignQuery>,
@@ -355,7 +366,7 @@ pub async fn reassign_appliance(
     // Wall-clock cap: a stuck/slow LTS shouldn't pin the request indefinitely.
     let preflight_deadline = std::time::Instant::now() + PREFLIGHT_MAX_DURATION;
     let mut preflight_count = 0usize;
-    for mut s in preflight_streams {
+    if let Some(mut s) = merged(preflight_streams) {
         while let Ok(Some(_)) = s.next_event() {
             preflight_count += 1;
             if preflight_count > MAX_MIGRATION_SAMPLES {
@@ -391,7 +402,7 @@ pub async fn reassign_appliance(
     };
 
     let mut samples_json: Vec<serde_json::Value> = Vec::new();
-    for mut s in streams {
+    if let Some(mut s) = merged(streams) {
         loop {
             match s.next_event() {
                 Ok(Some(sample)) => {
