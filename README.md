@@ -165,6 +165,8 @@ Navigate to `http://localhost:17665/mgmt/ui/` in your browser.
 
 ## Configuration Reference
 
+The archiver refuses to start when the config file holds a key it does not know (a typo, or a top-level key such as `api_keys` written below a `[table]` header), and names the key.
+
 ### Top-Level
 
 | Field | Type | Default | Description |
@@ -647,6 +649,10 @@ cargo test --workspace
 listen_addr = "0.0.0.0"
 listen_port = 17665
 
+# Optional: API key authentication. A top-level key: it must come
+# before the first [table] header, or TOML puts it inside that table.
+api_keys = ["change-me-to-a-real-secret"]
+
 [storage.sts]
 root_folder = "/data/archiver/sts"
 partition_granularity = "hour"
@@ -668,9 +674,6 @@ gather = 5
 [engine]
 write_period_secs = 10
 policy_file = "/etc/archiver/policies.toml"
-
-# Optional: API key authentication
-api_keys = ["change-me-to-a-real-secret"]
 
 # Optional: TLS
 [tls]
