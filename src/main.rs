@@ -139,13 +139,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Open SQLite PV registry.
-    let db_path = config
-        .storage
-        .sts
-        .root_folder
-        .parent()
-        .unwrap_or(config.storage.sts.root_folder.as_ref())
-        .join("archiver.db");
+    let db_path = config.storage.registry_path();
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

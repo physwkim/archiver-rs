@@ -74,6 +74,20 @@ pub struct StorageConfig {
     /// crash but not an OS crash / power loss).
     #[serde(default)]
     pub fsync_on_flush: bool,
+    /// The PV registry (SQLite). It holds every archived PV and its
+    /// settings, so it must live on persistent storage; unset, it is
+    /// `archiver.db` beside the STS root folder.
+    #[serde(default)]
+    pub registry_path: Option<PathBuf>,
+}
+
+impl StorageConfig {
+    pub fn registry_path(&self) -> PathBuf {
+        self.registry_path.clone().unwrap_or_else(|| {
+            let sts = &self.sts.root_folder;
+            sts.parent().unwrap_or(sts).join("archiver.db")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,6 +481,23 @@ partition_granularity = "year"
             }
         }
         ArchiverConfig::from_toml(include_str!("../../../archiver.toml")).unwrap();
+    }
+
+    #[test]
+    fn registry_path_is_explicit_or_beside_sts() {
+        let config = ArchiverConfig::from_toml(MIN_STORAGE).unwrap();
+        assert_eq!(
+            config.storage.registry_path(),
+            PathBuf::from("/tmp/archiver.db")
+        );
+
+        let toml =
+            format!("[storage]\nregistry_path = \"/var/lib/archiver/pvs.db\"\n{MIN_STORAGE}");
+        let config = ArchiverConfig::from_toml(&toml).unwrap();
+        assert_eq!(
+            config.storage.registry_path(),
+            PathBuf::from("/var/lib/archiver/pvs.db")
+        );
     }
 
     #[test]

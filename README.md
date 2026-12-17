@@ -186,6 +186,7 @@ The archiver refuses to start when the config file holds a key it does not know 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_open_writers_total` | usize | *unset* | Process-wide cap on simultaneously-open `BufWriter` handles, shared across STS/MTS/LTS. When set, all three tiers draw from a single fd permit pool — total open writers across the whole process stays ≤ this number, regardless of which tier is busy. Leave unset to give each tier its own per-tier cap. Set this when you've raised `ulimit -n` for a heavily-loaded site. |
+| `registry_path` | path | `archiver.db` beside the STS `root_folder` | The PV registry (SQLite): every archived PV with its status and settings. Put it on persistent storage — with STS on tmpfs, set it, or a reboot loses the PV list. Moving the STS root without setting it opens a new, empty registry. |
 
 ### `[storage.sts]` / `[storage.mts]` / `[storage.lts]`
 
