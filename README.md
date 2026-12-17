@@ -623,11 +623,11 @@ Writes ──> [STS] ──ETL──> [MTS] ──ETL──> [LTS]
 - ETL automatically migrates aged partitions to the next tier
 - Each tier's `hold` parameter controls how many partitions to keep before migration
 - File format is PlainPB (protobuf), compatible with the Java archiver
-- File path convention: `{root}/{PV/Name}:{partition}.pb` (colons in PV names become directory separators)
+- File path convention: `{root}/{PV/Name}:{partition}.pb` (`:` and `-` in PV names become directory separators, as in the Java archiver; files written under the older `:`-only rule are moved at startup)
 
 **ETL timing:**
-- STS to MTS runs every `sts.hold * sts.partition_granularity` (e.g., 5 hours with `hold=5, granularity="hour"`)
-- MTS to LTS runs every `mts.hold * mts.partition_granularity` (e.g., 150 days with `hold=5, granularity="month"`)
+- Each stage runs once per source partition, at most every 8 hours (as Java's ETLStages): STS to MTS hourly with `granularity="hour"`, MTS to LTS every 8 hours with `granularity="day"` or longer
+- Once the oldest partition is `hold` partitions old, the oldest `gather` partitions move together (Java's hold and gather)
 
 ## Memory Management
 
