@@ -198,11 +198,11 @@ pub trait StoragePlugin: Send + Sync {
     /// total file count. `pv_file_count` is left None.
     fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>>;
 
-    /// Rename `from` → `to` in this storage backend. Implementations may copy
-    /// or rename underlying files; the contract is that after a successful
-    /// return, reads for `to` see all data previously stored under `from` and
-    /// reads for `from` see none. Defaults to error so missing implementations
-    /// surface explicitly.
+    /// Copy `from`'s data to `to` (Java renamePV is a copy): after a
+    /// successful return, reads for `to` see all data stored under `from`,
+    /// and `from` keeps its data until the caller deletes it. Returns the
+    /// number of partitions copied. Defaults to error so missing
+    /// implementations surface explicitly.
     async fn rename_pv(&self, _from: &str, _to: &str) -> anyhow::Result<u64> {
         anyhow::bail!("rename_pv not implemented for this storage plugin")
     }

@@ -2182,6 +2182,64 @@ fn convert_partition_file(
     Ok(true)
 }
 
+/// Copy each `(src, dst)` partition with its header renamed to `pv`
+/// (Java renamePV appends the old PV's events under the new name, so
+/// the copies' headers name the new PV). Every copy is staged in a
+/// `.pb.rename_tmp` sibling before any is published, and a failure
+/// removes what this call wrote, so a retry never meets a half copy.
+fn copy_partitions_as(
+    planned: &[(PathBuf, PathBuf)],
+    pv: &str,
+    fsync: bool,
+) -> anyhow::Result<u64> {
+    let staged: Vec<PathBuf> = planned
+        .iter()
+        .map(|(_, dst)| dst.with_extension("pb.rename_tmp"))
+        .collect();
+    for (i, ((src, _), tmp)) in planned.iter().zip(&staged).enumerate() {
+        if let Err(e) = copy_partition_as(src, tmp, pv, fsync) {
+            for t in &staged[..=i] {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(e.context(format!("copying {src:?} for {pv}")));
+        }
+    }
+    for (i, ((_, dst), tmp)) in planned.iter().zip(&staged).enumerate() {
+        if let Err(e) = std::fs::rename(tmp, dst) {
+            for (_, published) in &planned[..i] {
+                let _ = std::fs::remove_file(published);
+            }
+            for t in &staged[i..] {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(anyhow::Error::from(e).context(format!("publishing {dst:?}")));
+        }
+    }
+    Ok(planned.len() as u64)
+}
+
+fn copy_partition_as(src: &Path, tmp: &Path, pv: &str, fsync: bool) -> anyhow::Result<()> {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(src)?);
+    let mut header_line = Vec::new();
+    reader.read_until(codec::NEWLINE, &mut header_line)?;
+    if header_line.last() == Some(&codec::NEWLINE) {
+        header_line.pop();
+    }
+    let mut info =
+        archiver_proto::epics_event::PayloadInfo::decode(codec::unescape(&header_line).as_slice())?;
+    info.pvname = pv.to_string();
+    let mut out = BufWriter::with_capacity(64 * 1024, std::fs::File::create(tmp)?);
+    let mut frame = codec::escape(&info.encode_to_vec());
+    frame.push(codec::NEWLINE);
+    out.write_all(&frame)?;
+    std::io::copy(&mut reader, &mut out)?;
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    if fsync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl StoragePlugin for PlainPbStoragePlugin {
     fn name(&self) -> &str {
@@ -2526,16 +2584,9 @@ impl StoragePlugin for PlainPbStoragePlugin {
     }
 
     async fn rename_pv(&self, from: &str, to: &str) -> anyhow::Result<u64> {
-        // Phase 1: tombstone the SOURCE slot in cache (don't
-        // remove it yet — see delete_pv_data for the same race
-        // rationale). Concurrent appends to `from` during the
-        // file-rename window will find this same dead slot and
-        // bail at the dead-check.
-        //
-        // Phase 3 (RAII): the cleanup guard removes the source
-        // slot from the cache on every return path so a
-        // partway-failed rename can't leave `from` permanently
-        // tombstoned.
+        // Tombstone `from` while its partitions are copied (see
+        // delete_pv_data for the race); the guard un-tombstones it on
+        // every return path, and `from` keeps its data afterwards.
         let _cleanup = TombstoneCleanupGuard {
             plugin: self,
             pv: from.to_string(),
@@ -2545,24 +2596,15 @@ impl StoragePlugin for PlainPbStoragePlugin {
             let mut slot = from_slot.lock().unwrap_or_else(|e| e.into_inner());
             slot.dead = true;
             if let Some(cached) = slot.writer.take() {
-                // Try to flush so the post-rename dest file
-                // inherits the source's last buffered samples.
-                // On flush failure, record loss for `from`; the
-                // global owner will drop its pending entry. The
-                // source name's registry row is being removed by
-                // the rename anyway, so the commit-side effect is
-                // a no-op — but principle 1 (every dirty drop
-                // classified) holds.
+                // Flush so the copies carry the source's buffered
+                // samples; a failed flush records loss for `from`.
                 let _ = self.drop_dirty_writer(from, cached);
             }
         }
         // Defensive: clear any stale destination writer before
-        // the rename moves source files into the dest's path
-        // namespace. Dest is NOT tombstoned — `to` is the live
-        // PV after this returns, and future appends to it are
-        // legal. (If the operator was actively appending to `to`
-        // at the moment of rename, they made a mistake; we don't
-        // optimise for that case.)
+        // the copies land in the dest's path namespace. Dest is NOT
+        // tombstoned — `to` is a live PV after this returns, and
+        // future appends to it are legal.
         //
         // **Outer lock briefly, then release**: take the slot
         // Arc out under the outer lock, drop the outer guard,
@@ -2595,9 +2637,6 @@ impl StoragePlugin for PlainPbStoragePlugin {
         let to_key = pv_name_to_key(to);
         let to_leaf = to_key.rsplit('/').next().unwrap_or(&to_key).to_string();
 
-        // Ensure destination parent directory exists so std::fs::rename can
-        // place files across PV-name prefixes (e.g. SIM:Sine -> RING:Current
-        // changes the parent dir from SIM/ to RING/).
         let (to_dir_part, _) = pv_file_parts(to);
         let to_dir = self.root_folder.join(&to_dir_part);
         if !to_dir.as_os_str().is_empty() {
@@ -2613,14 +2652,12 @@ impl StoragePlugin for PlainPbStoragePlugin {
             }
         }
 
-        // Plan every move first and refuse if any destination already
-        // exists: std::fs::rename silently replaces an existing file,
-        // so a partition already under `to` (a stale earlier rename, a
-        // manual copy, a registry/disk skew the API's registry-only
-        // guard cannot see) would be destroyed. Checking up front
-        // keeps a refusal from leaving `from` half-renamed.
-        let mut planned: Vec<(&PathBuf, PathBuf)> = Vec::with_capacity(from_files.len());
-        for src in &from_files {
+        // Plan every copy first and refuse if any destination already
+        // exists (a stale earlier rename, a manual copy, a registry/disk
+        // skew the API's registry-only guard cannot see), so a refusal
+        // writes nothing under `to`.
+        let mut planned: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(from_files.len());
+        for src in from_files {
             let file_name = src
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2632,8 +2669,7 @@ impl StoragePlugin for PlainPbStoragePlugin {
                 .ok_or_else(|| {
                     anyhow::anyhow!("filename {file_name} did not match expected PV leaf")
                 })?;
-            let new_name = format!("{to_leaf}:{suffix}");
-            let dst = to_dir.join(new_name);
+            let dst = to_dir.join(format!("{to_leaf}:{suffix}"));
             if dst.try_exists()? {
                 anyhow::bail!(
                     "rename {from} -> {to}: destination partition {dst:?} already \
@@ -2642,13 +2678,13 @@ impl StoragePlugin for PlainPbStoragePlugin {
             }
             planned.push((src, dst));
         }
-        let mut moved = 0u64;
-        for (src, dst) in planned {
-            std::fs::rename(src, &dst)?;
-            moved += 1;
-        }
+        let to_name = to.to_string();
+        let fsync = self.fsync_on_flush;
+        let copied =
+            tokio::task::spawn_blocking(move || copy_partitions_as(&planned, &to_name, fsync))
+                .await??;
 
-        // Durability (destination): the renames added new directory
+        // Durability (destination): the copies added new directory
         // entries in to_dir. Persist them before returning success — the
         // caller commits `to`'s registry row on success, so a non-durable
         // dest entry under a committed `to` would over-commit across a
@@ -2656,46 +2692,7 @@ impl StoragePlugin for PlainPbStoragePlugin {
         if self.fsync_on_flush && !to_dir.as_os_str().is_empty() {
             Self::sync_dir(&to_dir)?;
         }
-
-        // Clean up empty source directory + invalidate
-        // known_dirs cache for it (same rationale as
-        // delete_pv_data — a stale entry would make the next
-        // append to a re-archived `from` skip create_dir_all and
-        // hit ENOENT).
-        let (from_dir_part, _) = pv_file_parts(from);
-        let from_dir = self.root_folder.join(&from_dir_part);
-        // Durability (source): persist the entry removals the renames made
-        // in from_dir. Best-effort — a stale source entry is orphan data,
-        // not an over-commit (`from`'s registry row is removed by the
-        // rename). Skip when from_dir == to_dir (already synced above).
-        if self.fsync_on_flush
-            && !from_dir_part.as_os_str().is_empty()
-            && from_dir != to_dir
-            && from_dir.exists()
-        {
-            let _ = Self::sync_dir(&from_dir);
-        }
-        if !from_dir_part.as_os_str().is_empty()
-            && from_dir.exists()
-            && std::fs::read_dir(&from_dir)?.next().is_none()
-        {
-            let _ = std::fs::remove_dir(&from_dir);
-            // Persist the directory removal via its parent (best-effort).
-            if self.fsync_on_flush
-                && let Some(parent) = from_dir.parent()
-            {
-                let _ = Self::sync_dir(parent);
-            }
-            let mut dirs = self.known_dirs.lock().unwrap_or_else(|e| e.into_inner());
-            dirs.remove(&from_dir);
-        }
-
-        // Phase 3 cleanup of the tombstoned source slot is done
-        // by `_cleanup`'s Drop on function exit. Single source of
-        // truth for the cleanup keeps it consistent across every
-        // return path.
-
-        Ok(moved)
+        Ok(copied)
     }
 }
 
