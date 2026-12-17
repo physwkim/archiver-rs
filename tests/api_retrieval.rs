@@ -560,6 +560,46 @@ async fn test_get_data_raw_over_partitions_reads_as_java_reads_it() {
     assert_eq!(headers, 2);
 }
 
+/// getData.raw applies what the other formats do: the post-processor,
+/// `usereduced` and `limit`.
+#[tokio::test]
+async fn test_get_data_raw_applies_the_post_processor_reduction_and_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    for i in 0..20 {
+        put(storage.as_ref(), "T:Pp", on_day(10, 0, i), i as f64).await;
+    }
+    let app = app_over(storage, "T:Pp").await;
+    let range = format!(
+        "from={}&to={}",
+        to_rfc3339(on_day(10, 0, 0)),
+        to_rfc3339(on_day(10, 0, 30)),
+    );
+    let raw = |query: String| {
+        let app = app.clone();
+        async move {
+            let uri = format!("/retrieval/data/getData.raw?{query}");
+            let body =
+                body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+            let (samples, _) = java_reads_raw(&body);
+            samples
+                .iter()
+                .map(|s| s.value.as_f64().unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(raw(format!("pv=mean_600(T:Pp)&{range}")).await, [9.5]);
+    assert_eq!(
+        raw(format!("pv=T:Pp&{range}&limit=5")).await,
+        [0.0, 1.0, 2.0, 3.0, 4.0]
+    );
+    assert_eq!(raw(format!("pv=T:Pp&{range}&usereduced=true")).await, [0.0]);
+}
+
 // --- Binary search / open_seeked tests ---
 
 /// Half past an hour, so 100 samples from here share one hourly partition

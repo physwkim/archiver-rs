@@ -377,15 +377,20 @@ fn resolve_alias(state: &AppState, name: &str) -> String {
 async fn build_retrieval_stream(
     state: &AppState,
     rp: &RetrievalParams,
+    headers: &HeaderMap,
 ) -> anyhow::Result<Box<dyn archiver_core::storage::traits::EventStream>> {
     use archiver_core::retrieval::merge::MergedEventStream;
     use archiver_core::retrieval::query::query_data;
 
     let post = resolve_post_processor(rp);
 
-    // Fast path: no failover peers configured. Keep behaviour identical to
-    // pre-Phase-7 by handing post-processing to query_data.
-    let Some(ref failover) = state.failover else {
+    // A peer's own failover fetch is answered from local storage alone;
+    // two archivers naming each other as peers would fetch without end.
+    let failover = state
+        .failover
+        .as_ref()
+        .filter(|_| !headers.contains_key("X-Archiver-Failover"));
+    let Some(failover) = failover else {
         return query_data(state.storage.as_ref(), &rp.pv_name, rp.start, rp.end, post).await;
     };
 
@@ -660,7 +665,7 @@ async fn get_data_json(
         return resp;
     }
 
-    let stream = match build_retrieval_stream(&state, &rp).await {
+    let stream = match build_retrieval_stream(&state, &rp, &headers).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();
@@ -764,7 +769,7 @@ async fn get_data_csv(
         return resp;
     }
 
-    let stream = match build_retrieval_stream(&state, &rp).await {
+    let stream = match build_retrieval_stream(&state, &rp, &headers).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();
@@ -884,8 +889,6 @@ async fn get_data_raw(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    use archiver_core::retrieval::query::query_data;
-
     let mut rp = parse_retrieval_params(&params);
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
 
@@ -895,16 +898,17 @@ async fn get_data_raw(
         return resp;
     }
 
-    let start = rp.start;
-    let end = rp.end;
-
-    let stream = match query_data(state.storage.as_ref(), &rp.pv_name, start, end, None).await {
+    let stream = match build_retrieval_stream(&state, &rp, &headers).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();
         }
     };
     let desc = stream.description().clone();
+
+    let start = rp.start;
+    let end = rp.end;
+    let limit = rp.limit;
 
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
 
@@ -915,7 +919,7 @@ async fn get_data_raw(
     tokio::spawn(async move {
         let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, end, None, sample_tx);
+            drain_stream(stream, start, end, limit, sample_tx);
         });
 
         let mut last_header = None;
