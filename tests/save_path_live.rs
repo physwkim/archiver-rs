@@ -11,7 +11,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use archiver_core::registry::{Protocol, PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{Protocol, PvRegistry, PvStatus, RequestedSampling, SampleMode};
 use archiver_core::retrieval::query::query_data;
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
@@ -185,7 +185,11 @@ impl Live {
     async fn archive(&self, mode: &SampleMode, fields: &[&str]) {
         if fields.is_empty() {
             self.mgr
-                .archive_pv(self.name, mode, Protocol::Pva)
+                .archive_pv(
+                    self.name,
+                    &RequestedSampling::Explicit(mode.clone()),
+                    Protocol::Pva,
+                )
                 .await
                 .expect("archive_pv over PVA");
             return;
@@ -243,7 +247,11 @@ async fn pva_monitor_samples_land_in_plainpb_and_registry() {
     let live = Live::start(PV, nt_double(0.0, t0)).await;
 
     live.mgr
-        .archive_pv(PV, &SampleMode::Monitor, Protocol::Pva)
+        .archive_pv(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Pva,
+        )
         .await
         .expect("archive_pv over PVA");
 
@@ -409,7 +417,11 @@ async fn future_first_sample_must_not_block_corrected_clock() {
     let future = t0 + Duration::from_secs(2 * 3600);
     let live = Live::start(PV, nt_double(0.0, future)).await;
     live.mgr
-        .archive_pv(PV, &SampleMode::Monitor, Protocol::Pva)
+        .archive_pv(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Pva,
+        )
         .await
         .expect("archive_pv over PVA");
     live.wait_connected(true, Duration::from_secs(5)).await;
@@ -504,7 +516,7 @@ async fn each_pva_sample_keeps_the_alarm(name: &'static str, mode: SampleMode) {
     let t0 = SystemTime::now();
     let live = Live::start(name, with_alarm(nt_double(1.0, t0), MAJOR, HIHI_ALARM)).await;
     live.mgr
-        .archive_pv(name, &mode, Protocol::Pva)
+        .archive_pv(name, &RequestedSampling::Explicit(mode), Protocol::Pva)
         .await
         .expect("archive_pv over PVA");
     let from = t0 - Duration::from_secs(60);
@@ -561,9 +573,9 @@ async fn a_pva_scan_stores_each_update_once_at_its_time() {
     live.mgr
         .archive_pv(
             PV,
-            &SampleMode::Scan {
+            &RequestedSampling::Explicit(SampleMode::Scan {
                 period_secs: PERIOD.as_secs_f64(),
-            },
+            }),
             Protocol::Pva,
         )
         .await

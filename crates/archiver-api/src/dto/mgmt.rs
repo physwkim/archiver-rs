@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use archiver_core::registry::{Protocol, PvRecord, PvStatus, SampleMode};
+use archiver_core::registry::{Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode};
 
 #[derive(Serialize, Deserialize)]
 pub struct BulkResult {
@@ -238,6 +238,18 @@ const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
 
 pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> Result<SampleMode, String> {
     sample_mode_with(&SampleMode::Monitor, method, period)
+}
+
+pub fn requested_sampling(
+    method: Option<&str>,
+    period: Option<f64>,
+) -> Result<RequestedSampling, String> {
+    let mode = parse_sample_mode(method, period)?;
+    Ok(if period.is_some() {
+        RequestedSampling::Explicit(mode)
+    } else {
+        RequestedSampling::Fallback(mode)
+    })
 }
 
 /// `current` with the requested method and period applied; a parameter

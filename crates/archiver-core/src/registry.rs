@@ -217,6 +217,15 @@ pub enum SampleMode {
     Scan { period_secs: f64 },
 }
 
+/// The sampling an archive request carries. A matching policy replaces
+/// a `Fallback` but not an `Explicit` one; Java treats a request that
+/// names a samplingperiod as explicit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestedSampling {
+    Explicit(SampleMode),
+    Fallback(SampleMode),
+}
+
 impl SampleMode {
     fn to_db(&self) -> (&str, f64) {
         match self {

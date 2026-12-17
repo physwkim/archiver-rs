@@ -34,7 +34,7 @@ use serde::Deserialize;
 use archiver_core::registry::PvStatus;
 
 use crate::AppState;
-use crate::dto::mgmt::{MatchingPvsParams, PvNameParam, parse_sample_mode};
+use crate::dto::mgmt::{MatchingPvsParams, PvNameParam, requested_sampling};
 use crate::errors::ApiError;
 
 // ─── AppendAndAliasPV ─────────────────────────────────────────────────
@@ -68,14 +68,14 @@ pub async fn append_and_alias_pv(
         return resp;
     }
 
-    let mode = match parse_sample_mode(q.samplingmethod.as_deref(), q.samplingperiod) {
-        Ok(m) => m,
+    let requested = match requested_sampling(q.samplingmethod.as_deref(), q.samplingperiod) {
+        Ok(r) => r,
         Err(e) => return ApiError::BadRequest(e).into_response(),
     };
     let (protocol, pv_norm) = archiver_core::registry::parse_pv_with_protocol(&q.pv);
     if let Err(e) = state
         .archiver_cmd
-        .archive_pv(pv_norm, &mode, protocol)
+        .archive_pv(pv_norm, &requested, protocol)
         .await
     {
         return ApiError::internal(e).into_response();

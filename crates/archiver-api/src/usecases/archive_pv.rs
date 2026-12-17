@@ -1,4 +1,4 @@
-use archiver_core::registry::{Protocol, SampleMode};
+use archiver_core::registry::{Protocol, RequestedSampling};
 
 use crate::errors::ApiError;
 use crate::services::traits::ArchiverCommand;
@@ -6,11 +6,11 @@ use crate::services::traits::ArchiverCommand;
 pub async fn archive_pv(
     archiver_cmd: &dyn ArchiverCommand,
     pv: &str,
-    sample_mode: &SampleMode,
+    requested: &RequestedSampling,
     protocol: Protocol,
 ) -> Result<String, ApiError> {
     archiver_cmd
-        .archive_pv(pv, sample_mode, protocol)
+        .archive_pv(pv, requested, protocol)
         .await
         .map_err(|e| {
             tracing::error!(pv, "Failed to archive PV: {e}");

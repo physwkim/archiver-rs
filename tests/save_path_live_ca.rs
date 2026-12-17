@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use archiver_core::registry::{Protocol, PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{Protocol, PvRegistry, PvStatus, RequestedSampling, SampleMode};
 use archiver_core::retrieval::query::query_data;
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
@@ -163,7 +163,11 @@ impl Stack {
     /// initial snapshot would be the connect-time event instead.
     async fn archive(&self) {
         self.mgr
-            .archive_pv(self.pv, &SampleMode::Monitor, Protocol::Ca)
+            .archive_pv(
+                self.pv,
+                &RequestedSampling::Explicit(SampleMode::Monitor),
+                Protocol::Ca,
+            )
             .await
             .expect("archive_pv over CA");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -465,7 +469,11 @@ async fn shutdown_stops_producers_and_refuses_new_starts() {
 
     let err = s
         .mgr
-        .archive_pv(OTHER_PV, &SampleMode::Monitor, Protocol::Ca)
+        .archive_pv(
+            OTHER_PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca,
+        )
         .await
         .expect_err("start after shutdown must be refused");
     assert!(err.to_string().contains("shut down"), "{err}");
@@ -901,7 +909,7 @@ impl Ioc {
 
     async fn archive(&self, pv: &str, mode: SampleMode) {
         self.mgr
-            .archive_pv(pv, &mode, Protocol::Ca)
+            .archive_pv(pv, &RequestedSampling::Explicit(mode), Protocol::Ca)
             .await
             .expect("archive_pv over CA");
     }
@@ -1290,4 +1298,81 @@ async fn a_scan_stores_each_ioc_update_once_at_its_time() {
     assert_eq!(c.timestamp_drops, 0, "{c:?}");
 
     s.finish().await;
+}
+
+/// A matching policy decides the sampling of a request that names no
+/// period; a request that names one keeps its own (Java's
+/// UserSpecifiedSamplingParams override).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_yields_to_an_explicit_sampling() {
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    for pv in ["POL:Fallback", "POL:Explicit", "FREE:Fallback"] {
+        server
+            .database()
+            .add_simple_pv(ProcessVariable::new(pv, EpicsValue::Double(1.0)))
+            .expect("serve PV");
+    }
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let policy = archiver_engine::policy::PolicyConfig {
+        policies: vec![archiver_engine::policy::PvPolicy {
+            pv: "POL:*".to_string(),
+            name: Some("slow".to_string()),
+            sample_mode: archiver_engine::policy::PolicySampleMode::Scan,
+            dbr_type: None,
+            sampling_period: Some(5.0),
+        }],
+    };
+    let pva = epics_rs::pva::client_native::PvaClient::builder()
+        .auto_addr_list(false)
+        .addr_list(Vec::new())
+        .name_servers(Vec::new())
+        .build();
+    let (mgr, _rx) = ChannelManager::new_with_clients(
+        registry.clone(),
+        Some(policy),
+        30 * 60,
+        common::ca_client(loopback(port)).await,
+        pva,
+    );
+
+    let monitor = || RequestedSampling::Fallback(SampleMode::Monitor);
+    let explicit = RequestedSampling::Explicit(SampleMode::Scan { period_secs: 2.0 });
+    for (pv, requested) in [
+        ("POL:Fallback", monitor()),
+        ("POL:Explicit", explicit),
+        ("FREE:Fallback", monitor()),
+    ] {
+        mgr.archive_pv(pv, &requested, Protocol::Ca)
+            .await
+            .expect("archive_pv");
+    }
+    let stored = |pv: &str| {
+        let r = registry.get_pv(pv).unwrap().expect("registry row");
+        (r.sample_mode, r.policy_name)
+    };
+    assert_eq!(
+        stored("POL:Fallback"),
+        (
+            SampleMode::Scan { period_secs: 5.0 },
+            Some("slow".to_string())
+        )
+    );
+    assert_eq!(
+        stored("POL:Explicit"),
+        (
+            SampleMode::Scan { period_secs: 2.0 },
+            Some("slow".to_string())
+        )
+    );
+    assert_eq!(stored("FREE:Fallback"), (SampleMode::Monitor, None));
+    server_task.abort();
 }

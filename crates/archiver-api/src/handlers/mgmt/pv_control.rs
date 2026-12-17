@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use archiver_core::registry::SampleMode;
+use archiver_core::registry::RequestedSampling;
 
 use crate::AppState;
 use crate::dto::mgmt::*;
@@ -12,6 +12,16 @@ use crate::pv_input::{PvListInput, parse_pv_list};
 use crate::services::traits::RemoteStatusOutcomeDto;
 
 use super::{forward_all_peer_batches, route_pvs, try_mgmt_dispatch};
+
+/// The sampling parameters go as the client sent them: the peer tells
+/// an explicit request from a fallback by whether a period is present.
+fn peer_archive_request(pv: &str, req: &ArchivePvRequest) -> serde_json::Value {
+    serde_json::json!({
+        "pv": pv,
+        "samplingmethod": req.sampling_method,
+        "samplingperiod": req.sampling_period,
+    })
+}
 
 const PEER_SILENT: &str =
     "a cluster peer did not answer whether it archives this PV; not archived here";
@@ -42,21 +52,13 @@ pub async fn archive_pv(
             let Some(pv) = req.pv.as_deref() else {
                 return ApiError::BadRequest("pv is required".to_string()).into_response();
             };
-            let sample_mode =
-                match parse_sample_mode(req.sampling_method.as_deref(), req.sampling_period) {
-                    Ok(m) => m,
+            let requested =
+                match requested_sampling(req.sampling_method.as_deref(), req.sampling_period) {
+                    Ok(r) => r,
                     Err(e) => return ApiError::BadRequest(e).into_response(),
                 };
             let (protocol, pv) = archiver_core::registry::parse_pv_with_protocol(pv);
-            return archive_single_pv(
-                &state,
-                pv,
-                &sample_mode,
-                protocol,
-                req.appliance.as_deref(),
-                &headers,
-            )
-            .await;
+            return archive_single_pv(&state, pv, &req, &requested, protocol, &headers).await;
         }
         Ok(serde_json::Value::Array(items)) if items.iter().any(|v| v.is_object()) => {
             let reqs: Vec<ArchivePvRequest> =
@@ -131,16 +133,16 @@ async fn bulk_archive_requests(
 
     // Group requests by target: None = local, Some(name) = peer appliance.
     let mut local_reqs = Vec::new();
-    let mut peer_batches: std::collections::HashMap<String, Vec<(&ArchivePvRequest, SampleMode)>> =
+    let mut peer_batches: std::collections::HashMap<String, Vec<&ArchivePvRequest>> =
         std::collections::HashMap::new();
 
     for req in reqs {
         let Some(pv) = req.pv.as_deref() else {
             continue;
         };
-        let sample_mode =
-            match parse_sample_mode(req.sampling_method.as_deref(), req.sampling_period) {
-                Ok(m) => m,
+        let requested =
+            match requested_sampling(req.sampling_method.as_deref(), req.sampling_period) {
+                Ok(r) => r,
                 Err(e) => {
                     results.push(BulkResult {
                         pv_name: pv.to_string(),
@@ -182,23 +184,16 @@ async fn bulk_archive_requests(
 
         match target {
             Some(peer_name) => {
-                peer_batches
-                    .entry(peer_name)
-                    .or_default()
-                    .push((req, sample_mode));
+                peer_batches.entry(peer_name).or_default().push(req);
             }
-            None => local_reqs.push((pv, sample_mode)),
+            None => local_reqs.push((pv, requested)),
         }
     }
 
     // Archive local PVs.
-    for (pv_raw, sample_mode) in &local_reqs {
+    for (pv_raw, requested) in &local_reqs {
         let (protocol, pv) = archiver_core::registry::parse_pv_with_protocol(pv_raw);
-        let status = match state
-            .archiver_cmd
-            .archive_pv(pv, sample_mode, protocol)
-            .await
-        {
+        let status = match state.archiver_cmd.archive_pv(pv, requested, protocol).await {
             Ok(()) => "Archive request submitted".to_string(),
             Err(e) => {
                 tracing::warn!(pv, "Failed to archive: {e}");
@@ -217,7 +212,7 @@ async fn bulk_archive_requests(
             let peer = match cluster.find_peer_by_name(peer_name) {
                 Some(p) => p,
                 None => {
-                    for (req, _) in batch {
+                    for req in batch {
                         results.push(BulkResult {
                             pv_name: req.pv.clone().unwrap_or_default(),
                             status: format!("Appliance '{peer_name}' not found in cluster"),
@@ -229,21 +224,14 @@ async fn bulk_archive_requests(
 
             let peer_body: Vec<serde_json::Value> = batch
                 .iter()
-                .map(|(req, sm)| {
-                    let mut obj = serde_json::json!({ "pv": req.pv });
-                    if let SampleMode::Scan { period_secs } = sm {
-                        obj["sampling_method"] = serde_json::json!("scan");
-                        obj["sampling_period"] = serde_json::json!(period_secs);
-                    }
-                    obj
-                })
+                .map(|req| peer_archive_request(req.pv.as_deref().unwrap_or_default(), req))
                 .collect();
 
             let json = match serde_json::to_string(&peer_body) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!("Failed to serialize peer batch: {e}");
-                    for (req, _) in batch {
+                    for req in batch {
                         results.push(BulkResult {
                             pv_name: req.pv.clone().unwrap_or_default(),
                             status: "Failed to serialize request".to_string(),
@@ -268,7 +256,7 @@ async fn bulk_archive_requests(
                     } else {
                         let raw = String::from_utf8_lossy(&body_bytes);
                         let msg = super::truncate_for_display(&raw, 200);
-                        for (req, _) in batch {
+                        for req in batch {
                             results.push(BulkResult {
                                 pv_name: req.pv.clone().unwrap_or_default(),
                                 status: format!("Peer {peer_name} error ({status_code}): {msg}"),
@@ -278,7 +266,7 @@ async fn bulk_archive_requests(
                 }
                 Err(e) => {
                     tracing::warn!(peer_name, "Failed to forward archive batch: {e}");
-                    for (req, _) in batch {
+                    for req in batch {
                         results.push(BulkResult {
                             pv_name: req.pv.clone().unwrap_or_default(),
                             status: format!("Failed to forward to {peer_name}"),
@@ -295,11 +283,12 @@ async fn bulk_archive_requests(
 async fn archive_single_pv(
     state: &AppState,
     pv: &str,
-    sample_mode: &SampleMode,
+    req: &ArchivePvRequest,
+    requested: &RequestedSampling,
     protocol: archiver_core::registry::Protocol,
-    appliance: Option<&str>,
     headers: &HeaderMap,
 ) -> Response {
+    let appliance = req.appliance.as_deref();
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
 
     // Refuse to archive PVs whose name already exists as an alias — the user
@@ -322,12 +311,7 @@ async fn archive_single_pv(
             && target != cluster.identity_name()
         {
             if let Some(peer) = cluster.find_peer_by_name(target) {
-                let mut body = serde_json::json!({ "pv": pv });
-                if let SampleMode::Scan { period_secs } = sample_mode {
-                    body["sampling_method"] = serde_json::json!("scan");
-                    body["sampling_period"] = serde_json::json!(period_secs);
-                }
-                let bytes = axum::body::Bytes::from(body.to_string());
+                let bytes = axum::body::Bytes::from(peer_archive_request(pv, req).to_string());
                 return match cluster
                     .proxy_mgmt_post(&peer.mgmt_url, "archivePV", bytes)
                     .await
@@ -359,7 +343,7 @@ async fn archive_single_pv(
     match crate::usecases::archive_pv::archive_pv(
         state.archiver_cmd.as_ref(),
         pv,
-        sample_mode,
+        requested,
         protocol,
     )
     .await

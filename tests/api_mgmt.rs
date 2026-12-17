@@ -10,7 +10,7 @@ use tower::ServiceExt;
 use archiver_api::services::impls::{ChannelArchiverControl, RegistryRepository};
 use archiver_api::{AppState, build_router};
 use archiver_core::config::SecurityConfig;
-use archiver_core::registry::{PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{PvRegistry, PvStatus, RequestedSampling, SampleMode};
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::traits::StoragePlugin as _;
@@ -2134,8 +2134,12 @@ async fn test_receive_pv_migration_imports_with_proxied_header() {
 #[tokio::test]
 async fn test_archive_pv_honours_java_sampling_parameters() {
     let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
-    let mode = |pv: &str| engine.archive_request(pv).map(|(m, _)| m);
-    let scan = |period_secs| Some(SampleMode::Scan { period_secs });
+    let mode = |pv: &str| engine.archive_request(pv).map(|(r, _)| r);
+    let scan = |period_secs| {
+        Some(RequestedSampling::Explicit(SampleMode::Scan {
+            period_secs,
+        }))
+    };
 
     let resp = app
         .clone()
@@ -2182,6 +2186,22 @@ async fn test_archive_pv_honours_java_sampling_parameters() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(mode("RS:One"), scan(2.0));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "JAVA:NoPeriod", "samplingmethod": "SCAN"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        mode("JAVA:NoPeriod"),
+        Some(RequestedSampling::Fallback(SampleMode::Scan {
+            period_secs: 1.0
+        }))
+    );
 }
 
 #[tokio::test]

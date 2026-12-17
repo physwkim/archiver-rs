@@ -19,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
-use archiver_core::registry::{Protocol, PvRecord, PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{
+    Protocol, PvRecord, PvRegistry, PvStatus, RequestedSampling, SampleMode,
+};
 use archiver_core::storage::traits::{AppendMeta, IngestFlushResult, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 
@@ -864,7 +866,7 @@ impl ChannelManager {
     pub async fn archive_pv(
         &self,
         pv_name: &str,
-        sample_mode: &SampleMode,
+        requested: &RequestedSampling,
         protocol: Protocol,
     ) -> anyhow::Result<()> {
         // Serialise with pause/resume/stop/destroy on the same PV.
@@ -889,32 +891,40 @@ impl ChannelManager {
         };
 
         match protocol {
-            Protocol::Ca => self.archive_pv_inner(pv_name, sample_mode).await,
-            Protocol::Pva => self.archive_pv_inner_pva(pv_name, sample_mode).await,
+            Protocol::Ca => self.archive_pv_inner(pv_name, requested).await,
+            Protocol::Pva => self.archive_pv_inner_pva(pv_name, requested).await,
         }
+    }
+
+    /// The mode to archive `pv_name` with, and the name of the policy
+    /// that matched it.
+    fn sampling_for(
+        &self,
+        pv_name: &str,
+        requested: &RequestedSampling,
+    ) -> (SampleMode, Option<String>) {
+        let policy = self.policy.as_ref().and_then(|p| p.find_policy(pv_name));
+        let mode = match (requested, policy) {
+            (RequestedSampling::Explicit(mode), _) | (RequestedSampling::Fallback(mode), None) => {
+                mode.clone()
+            }
+            (RequestedSampling::Fallback(_), Some(p)) => p.to_sample_mode(),
+        };
+        (mode, policy.map(|p| p.policy_name().to_string()))
     }
 
     /// Inner implementation of archive_pv, separated for cleanup safety.
     async fn archive_pv_inner(
         &self,
         pv_name: &str,
-        sample_mode: &SampleMode,
+        requested: &RequestedSampling,
     ) -> anyhow::Result<()> {
         // Re-check after acquiring the pending slot (another task may have completed).
         if self.channels.contains_key(pv_name) {
             anyhow::bail!("PV {pv_name} is already being archived");
         }
 
-        // Check policy override.
-        let (effective_mode, matched_policy_name) = if let Some(ref policy) = self.policy {
-            if let Some(p) = policy.find_policy(pv_name) {
-                (p.to_sample_mode(), Some(p.policy_name().to_string()))
-            } else {
-                (sample_mode.clone(), None)
-            }
-        } else {
-            (sample_mode.clone(), None)
-        };
+        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested);
 
         // Connect to discover the native type.
         let channel = self.ca_client.create_channel(pv_name);
@@ -965,22 +975,13 @@ impl ChannelManager {
     async fn archive_pv_inner_pva(
         &self,
         pv_name: &str,
-        sample_mode: &SampleMode,
+        requested: &RequestedSampling,
     ) -> anyhow::Result<()> {
         if self.channels.contains_key(pv_name) {
             anyhow::bail!("PV {pv_name} is already being archived");
         }
 
-        // Apply policy override (same surface as CA path).
-        let (effective_mode, matched_policy_name) = if let Some(ref policy) = self.policy {
-            if let Some(p) = policy.find_policy(pv_name) {
-                (p.to_sample_mode(), Some(p.policy_name().to_string()))
-            } else {
-                (sample_mode.clone(), None)
-            }
-        } else {
-            (sample_mode.clone(), None)
-        };
+        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested);
 
         // Connect + introspect: a one-shot pvget tells us the value
         // shape. We rely on it instead of a `cainfo` analogue because
