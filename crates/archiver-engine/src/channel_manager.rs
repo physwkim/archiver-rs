@@ -1141,6 +1141,7 @@ impl ChannelManager {
                         registry_for_loop,
                         extras_for_loop,
                         counters_for_loop,
+                        drift,
                     )
                     .await;
                 });
@@ -2098,6 +2099,7 @@ async fn scan_loop_pva(
     // Hard timeout per pvget — at most one tick of slack so a stuck
     // PVA server can't accumulate pending requests.
     let pvget_timeout = period.max(Duration::from_secs(5));
+    let mut last_read: Option<SystemTime> = None;
 
     loop {
         tokio::select! {
@@ -2134,6 +2136,10 @@ async fn scan_loop_pva(
 
         let now = SystemTime::now();
         let first_after_connect = link.sample(now);
+        let timestamp = pv_field_extract_timestamp(&field);
+        if last_read.replace(timestamp) == Some(timestamp) {
+            continue;
+        }
         counters.events_received.fetch_add(1, Ordering::Relaxed);
         if first_after_connect {
             counters
@@ -2150,10 +2156,16 @@ async fn scan_loop_pva(
             );
             continue;
         };
-        // Scan mode: timestamp the sample at receive time (no IOC
-        // timestamp available reliably for periodic pvget, mirroring
-        // CA scan_loop's `now` policy).
-        let _ = drift_secs; // referenced for symmetry; not used here
+        let reading = Reading::from_pva(value, &field);
+        if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first_after_connect) {
+            counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                pv = pv_name,
+                ts = ?reading.timestamp,
+                "Dropping scanned PVA sample with out-of-window timestamp"
+            );
+            continue;
+        }
         let elem_count = match pv_field_element_count(&field) {
             0 => 1,
             n => n,
@@ -2167,11 +2179,7 @@ async fn scan_loop_pva(
                 extras.insert(field_name.clone(), scalar_value_to_string(s));
             }
         }
-        let mut sample = Reading {
-            timestamp: now,
-            ..Reading::from_pva(value, &field)
-        }
-        .into_sample();
+        let mut sample = reading.into_sample();
         attach_extras(&extras, &mut sample);
         let pv_sample = PvSample::new(
             pv_name.clone(),
@@ -2864,12 +2872,14 @@ async fn scan_loop(
     registry: Arc<PvRegistry>,
     extras: Arc<ExtraFieldsCache>,
     counters: Arc<PvCounters>,
+    server_ioc_drift_secs: u64,
 ) {
     let period = Duration::from_secs_f64(period_secs);
     let mut interval = Ticker::new(period);
     // Reset on every detected disconnect so we re-fetch metadata after
     // each reconnect (mirrors monitor_loop's once-per-(re)connect cadence).
     let mut metadata_done = false;
+    let mut last_read: Option<SystemTime> = None;
 
     loop {
         tokio::select! {
@@ -2916,6 +2926,24 @@ async fn scan_loop(
             Ok(snapshot) => {
                 let now = SystemTime::now();
                 let first_after_connect = link.sample(now);
+                let reading = Reading::from_ca(dbr_type, &snapshot);
+                if last_read.replace(reading.timestamp) == Some(reading.timestamp) {
+                    continue;
+                }
+                if !accept_ioc_timestamp(
+                    reading.timestamp,
+                    now,
+                    server_ioc_drift_secs,
+                    first_after_connect,
+                ) {
+                    counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+                    debug!(
+                        pv = pv_name,
+                        ts = ?reading.timestamp,
+                        "Dropping scanned sample with out-of-window IOC timestamp"
+                    );
+                    continue;
+                }
                 counters.events_received.fetch_add(1, Ordering::Relaxed);
                 let now_secs = unix_secs(now);
                 let _ = counters.first_event_unix_secs.compare_exchange(
@@ -2924,11 +2952,7 @@ async fn scan_loop(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
-                let mut sample = Reading {
-                    timestamp: now,
-                    ..Reading::from_ca(dbr_type, &snapshot)
-                }
-                .into_sample();
+                let mut sample = reading.into_sample();
                 attach_extras(&extras, &mut sample);
                 if first_after_connect {
                     let lost_secs = counters.last_disconnect_unix_secs.load(Ordering::Relaxed);

@@ -485,3 +485,53 @@ async fn a_scanned_pva_sample_keeps_the_alarm() {
     )
     .await;
 }
+
+/// A PVA scan stores what the server last sent, with its own time, once:
+/// periods that bring no new update store nothing (Java
+/// `ScannedArchiveChannel.isMatchingTimeStamp`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pva_scan_stores_each_update_once_at_its_time() {
+    const PV: &str = "SMOKE:PVA:SCANTIME";
+    const PERIOD: Duration = Duration::from_millis(200);
+    let t0 = SystemTime::now() - Duration::from_secs(60);
+    let live = Live::start(PV, nt_double(1.0, t0)).await;
+    live.mgr
+        .archive_pv(
+            PV,
+            &SampleMode::Scan {
+                period_secs: PERIOD.as_secs_f64(),
+            },
+            Protocol::Pva,
+        )
+        .await
+        .expect("archive_pv over PVA");
+    let from = t0 - Duration::from_secs(60);
+    let to = SystemTime::now() + Duration::from_secs(60);
+    live.wait_stored(from, to, &[1.0], Duration::from_secs(20))
+        .await;
+    tokio::time::sleep(PERIOD * 6).await;
+
+    let t1 = t0 + Duration::from_secs(1);
+    live.pv.try_post(nt_double(2.0, t1));
+    live.wait_stored(from, to, &[2.0], Duration::from_secs(20))
+        .await;
+    tokio::time::sleep(PERIOD * 6).await;
+
+    let got: Vec<(SystemTime, ArchiverValue)> = live
+        .samples(from, to)
+        .await
+        .into_iter()
+        .map(|e| (e.timestamp, e.value))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (t0, ArchiverValue::ScalarDouble(1.0)),
+            (t1, ArchiverValue::ScalarDouble(2.0))
+        ]
+    );
+    let c = live.counters();
+    assert_eq!(c.timestamp_drops, 0, "{c:?}");
+
+    live.shutdown().await;
+}

@@ -1250,3 +1250,44 @@ async fn an_archived_field_losing_its_circuit_is_not_an_error() {
 
     s.finish().await;
 }
+
+/// A scan stores what the IOC last reported, with the IOC's own time,
+/// once: periods that bring no new update store nothing (Java
+/// `ScannedArchiveChannel.isMatchingTimeStamp`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_stores_each_ioc_update_once_at_its_time() {
+    const PV: &str = "SMOKE:CA:SCANTIME";
+    const PERIOD: Duration = Duration::from_millis(200);
+    let t0 = SystemTime::now() - Duration::from_secs(60);
+    let s = Ioc::start(&[(PV, reading(1.0, t0, 0, 0))]).await;
+    s.archive(
+        PV,
+        SampleMode::Scan {
+            period_secs: PERIOD.as_secs_f64(),
+        },
+    )
+    .await;
+    s.wait_stored(PV, 1.0).await;
+    tokio::time::sleep(PERIOD * 6).await;
+
+    let t1 = t0 + Duration::from_secs(1);
+    s.post(
+        PV,
+        reading(2.0, t1, 0, 0),
+        EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
+    );
+    s.wait_stored(PV, 2.0).await;
+    tokio::time::sleep(PERIOD * 6).await;
+
+    let got: Vec<(SystemTime, f64)> = s
+        .stored(PV)
+        .await
+        .iter()
+        .map(|e| (e.timestamp, values(std::slice::from_ref(e))[0]))
+        .collect();
+    assert_eq!(got, [(t0, 1.0), (t1, 2.0)]);
+    let c = counters(&s.mgr, PV);
+    assert_eq!(c.timestamp_drops, 0, "{c:?}");
+
+    s.finish().await;
+}
