@@ -298,13 +298,9 @@ pub async fn put_pv_type_info(
         .or_else(|| existing.as_ref().map(|r| r.element_count))
         .unwrap_or(1);
 
-    // Java parity (cce2b1c): every PUT — both create and update — is
-    // forced to Paused regardless of what the body claims. Java's
-    // `readInNewTypeInfo` calls `setPaused(true)` unconditionally so
-    // a script that PUTs a typeinfo blob to override a running PV
-    // can't accidentally resume archiving without an explicit
-    // `resumeArchivingPV` follow-up.
-    let status = PvStatus::Paused;
+    // A new type info starts paused (PutPVTypeInfo.java:81-84, 186); an
+    // override keeps the status, which only pause/resume may change.
+    let status = existing.as_ref().map_or(PvStatus::Paused, |r| r.status);
 
     let prec = parsed
         .prec
@@ -349,23 +345,6 @@ pub async fn put_pv_type_info(
             protocol,
         )
         .map_err(ApiError::internal)?;
-
-    // Java parity (cce2b1c): the registry write above sets the record to
-    // Paused. If a CA channel was already running for this PV, the engine
-    // task is still live — flipping the registry alone leaves the engine
-    // and registry diverged until process restart. Stop the channel so
-    // both sides agree (idempotent on PVs that aren't currently active).
-    //
-    // Skip alias rows: aliases are routing entries, not archive subjects,
-    // and have no live channel. Calling pause_pv on an alias name lookups
-    // a non-existent handle, harmless but noisy in the debug log.
-    if alias_for.is_none()
-        && let Err(e) = state.archiver_cmd.pause_pv(&q.pv).await
-    {
-        // Best-effort: a missing engine handle is fine, anything else is
-        // logged but non-fatal — the registry write already succeeded.
-        tracing::debug!(pv = q.pv, "pause_pv after putPVTypeInfo: {e}");
-    }
 
     let record = state
         .pv_query

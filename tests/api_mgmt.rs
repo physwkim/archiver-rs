@@ -2401,3 +2401,37 @@ async fn test_rename_pv_refuses_an_invalid_new_name_before_touching_data() {
     let src = reg.get_pv("SIM:Cosine").unwrap().unwrap();
     assert_eq!(src.status, PvStatus::Paused);
 }
+
+#[tokio::test]
+async fn test_put_pv_type_info_pauses_only_a_new_type_info() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=SIM:Sine&override=true",
+            serde_json::json!({"PREC": "4"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_to_json(resp.into_body()).await["status"],
+        "Being archived"
+    );
+    assert_eq!(
+        reg.get_pv("SIM:Sine").unwrap().unwrap().status,
+        PvStatus::Active
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=NEW:Typeinfo&createnew=true",
+            serde_json::json!({"DBRType": 6}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["status"], "Paused");
+}
