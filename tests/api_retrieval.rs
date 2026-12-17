@@ -188,9 +188,9 @@ async fn test_get_data_csv_basic() {
     let body = body_to_bytes(resp.into_body()).await;
     let text = String::from_utf8(body).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    // Header + 20 data rows.
-    assert_eq!(lines[0], "seconds,nanos,val,severity,status");
-    assert_eq!(lines.len(), 21); // header + 20 samples
+    // 20 rows, then the empty line Java's close() prints.
+    assert_eq!(lines.len(), 21);
+    assert_eq!(lines[20], "");
 }
 
 #[tokio::test]
@@ -294,9 +294,9 @@ async fn test_get_data_csv_constant_window_gives_the_prior_value() {
     let uri = format!("/retrieval/data/getData.csv?pv=SIM:Sine&from={from}&to={to}");
     let body = body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
     let text = String::from_utf8(body).unwrap();
-    let rows: Vec<&str> = text.lines().skip(1).collect();
+    let rows: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(rows.len(), 1);
-    let val: f64 = rows[0].split(',').nth(2).unwrap().parse().unwrap();
+    let val: f64 = rows[0].split(',').nth(1).unwrap().parse().unwrap();
     assert_eq!(val, last_value());
 }
 
@@ -662,6 +662,86 @@ async fn test_get_data_refuses_a_window_it_cannot_read() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// CSV rows as Java's SinglePVCSVResponse writes them (l.32-38, 46-49):
+/// `secs,value,severity,status,nanos`, the value as Java's toString writes
+/// it, no header, an empty line at the end.
+#[tokio::test]
+async fn test_get_data_csv_writes_rows_as_java_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let values = [
+        ArchiverValue::ScalarDouble(1.0),
+        ArchiverValue::ScalarDouble(0.001),
+        ArchiverValue::ScalarDouble(1.0e7),
+        ArchiverValue::ScalarDouble(1.5e-4),
+        ArchiverValue::ScalarDouble(-123.456),
+        ArchiverValue::ScalarDouble(f64::NAN),
+    ];
+    for (i, value) in values.into_iter().enumerate() {
+        let mut sample = ArchiverSample::new(on_day(10, 0, i as u32), value);
+        if i == 4 {
+            sample.severity = 2;
+            sample.status = 3;
+        }
+        storage
+            .append_event("T:Csv", ArchDbType::ScalarDouble, &sample)
+            .await
+            .unwrap();
+    }
+    let others = [
+        ("T:Wave", ArchiverValue::VectorDouble(vec![1.0, 2.5])),
+        ("T:Bytes", ArchiverValue::VectorChar(vec![1, 200])),
+        ("T:Float", ArchiverValue::ScalarFloat(0.1)),
+        ("T:Text", ArchiverValue::ScalarString("a,b".into())),
+    ];
+    for (pv, value) in &others {
+        let sample = ArchiverSample::new(on_day(10, 0, 0), value.clone());
+        storage
+            .append_event(pv, value.db_type(), &sample)
+            .await
+            .unwrap();
+    }
+    storage.flush_writes().await.unwrap();
+    let app = app_over(storage, "T:Csv").await;
+    let csv = |pv: &str, to: SystemTime| {
+        let uri = format!(
+            "/retrieval/data/getData.csv?pv={pv}&from={}&to={}",
+            to_rfc3339(on_day(10, 0, 0)),
+            to_rfc3339(to),
+        );
+        let app = app.clone();
+        async move {
+            let body =
+                body_to_bytes(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await;
+            String::from_utf8(body).unwrap()
+        }
+    };
+    let s = chrono::DateTime::<chrono::Utc>::from(on_day(10, 0, 0)).timestamp();
+    assert_eq!(
+        csv("T:Csv", on_day(10, 0, 5)).await,
+        format!(
+            "{s},1.0,0,0,0\n{},0.001,0,0,0\n{},1.0E7,0,0,0\n{},1.5E-4,0,0,0\n\
+             {},-123.456,2,3,0\n{},NaN,0,0,0\n\n",
+            s + 1,
+            s + 2,
+            s + 3,
+            s + 4,
+            s + 5,
+        )
+    );
+    for ((pv, _), value) in others.iter().zip(["[1.0,2.5]", "[1,-56]", "0.1", "a,b"]) {
+        assert_eq!(
+            csv(pv, on_day(10, 0, 0)).await,
+            format!("{s},{value},0,0,0\n\n"),
+            "{pv}"
+        );
+    }
 }
 
 // --- Binary search / open_seeked tests ---

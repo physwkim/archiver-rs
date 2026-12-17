@@ -506,36 +506,95 @@ fn sample_to_json(s: &ArchiverSample) -> JsonSample {
     }
 }
 
+/// A CSV row as Java's `SinglePVCSVResponse.consumeEvent` writes it
+/// (l.32-38): epoch seconds, value, severity, status, nanoseconds.
 fn sample_to_csv_row(s: &ArchiverSample) -> String {
     let dt = DateTime::<Utc>::from(s.timestamp);
-    let val_str = match &s.value {
-        ArchiverValue::ScalarDouble(v) => v.to_string(),
-        ArchiverValue::ScalarFloat(v) => v.to_string(),
-        ArchiverValue::ScalarInt(v) => v.to_string(),
-        ArchiverValue::ScalarShort(v) => v.to_string(),
-        ArchiverValue::ScalarEnum(v) => v.to_string(),
-        ArchiverValue::ScalarString(v) => csv_escape(v),
-        other => format!("{other:?}"),
-    };
     format!(
         "{},{},{},{},{}\n",
         dt.timestamp(),
-        dt.timestamp_subsec_nanos(),
-        val_str,
+        java_text(&s.value),
         s.severity,
         s.status,
+        dt.timestamp_subsec_nanos(),
     )
 }
 
-/// RFC 4180 CSV escaping: wrap in quotes if the value contains comma,
-/// quote, or newline, and double any internal quotes.
-fn csv_escape(s: &str) -> String {
-    if s.contains('"') || s.contains(',') || s.contains('\n') || s.contains('\r') {
-        let escaped = s.replace('"', "\"\"");
-        format!("\"{escaped}\"")
-    } else {
-        format!("\"{s}\"")
+/// `value` as Java's `SampleValue.toString` writes it: the number as its
+/// boxed type prints it, a string as is, a vector `[a,b]` of those. Java
+/// prints no value for V4 bytes (an object identity); they go as JSON.
+fn java_text(value: &ArchiverValue) -> String {
+    fn list<T>(items: &[T], text: impl Fn(&T) -> String) -> String {
+        let items: Vec<String> = items.iter().map(text).collect();
+        format!("[{}]", items.join(","))
     }
+    match value {
+        ArchiverValue::ScalarDouble(v) => java_double(*v),
+        ArchiverValue::ScalarFloat(v) => java_float(*v),
+        ArchiverValue::ScalarInt(v) => v.to_string(),
+        ArchiverValue::ScalarShort(v) | ArchiverValue::ScalarEnum(v) => (*v as i16).to_string(),
+        ArchiverValue::ScalarByte(v) => v
+            .first()
+            .map(|b| (*b as i8).to_string())
+            .unwrap_or_default(),
+        ArchiverValue::ScalarString(v) => v.clone(),
+        ArchiverValue::VectorString(v) => format!("[{}]", v.join(",")),
+        ArchiverValue::VectorChar(v) => list(v, |b| (*b as i8).to_string()),
+        ArchiverValue::VectorShort(v) | ArchiverValue::VectorEnum(v) => {
+            list(v, |n| (*n as i16).to_string())
+        }
+        ArchiverValue::VectorInt(v) => list(v, |n| n.to_string()),
+        ArchiverValue::VectorFloat(v) => list(v, |f| java_float(*f)),
+        ArchiverValue::VectorDouble(v) => list(v, |d| java_double(*d)),
+        ArchiverValue::V4GenericBytes(_) => archiver_value_to_json_v4(value).to_string(),
+    }
+}
+
+/// Java's `Double.toString`.
+fn java_double(v: f64) -> String {
+    java_decimal(v, format!("{v:e}"))
+}
+
+/// Java's `Float.toString`.
+fn java_float(v: f32) -> String {
+    java_decimal(v.into(), format!("{v:e}"))
+}
+
+/// Java's floating-point text from Rust's shortest round-trip digits
+/// (`{:e}`, the digits Java 19+ picks too): plain with at least one
+/// fraction digit for 10^-3 <= |v| < 10^7, else `d.dddE±n`.
+fn java_decimal(v: f64, sci: String) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    if v.is_infinite() {
+        return format!("{sign}Infinity");
+    }
+    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
+    let exp: i32 = exp.parse().expect("{:e} exponent is an integer");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if digits.bytes().all(|d| d == b'0') {
+        return format!("{sign}0.0");
+    }
+    let fraction = |s: &str| {
+        if s.is_empty() {
+            "0".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if (-3..7).contains(&exp) {
+        if exp < 0 {
+            let zeros = "0".repeat((-exp - 1) as usize);
+            return format!("{sign}0.{zeros}{digits}");
+        }
+        let int_len = exp as usize + 1;
+        let padded = format!("{digits:0<int_len$}");
+        let (int, frac) = padded.split_at(int_len);
+        return format!("{sign}{int}.{}", fraction(frac));
+    }
+    format!("{sign}{}.{}E{exp}", &digits[..1], fraction(&digits[1..]))
 }
 
 /// Maximum time a single retrieval query may run before being terminated.
@@ -747,14 +806,6 @@ async fn get_data_csv(
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(512);
 
     tokio::spawn(async move {
-        if chunk_tx
-            .send(Ok("seconds,nanos,val,severity,status\n".to_string()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-
         let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, end, limit, sample_tx);
@@ -767,9 +818,12 @@ async fn get_data_csv(
                 buf.push_str(&sample_to_csv_row(sample));
             }
             if !buf.is_empty() && chunk_tx.send(Ok(buf.clone())).await.is_err() {
-                break;
+                return;
             }
         }
+        // SinglePVCSVResponse.close (l.46-49) ends the answer with an
+        // empty line.
+        let _ = chunk_tx.send(Ok("\n".to_string())).await;
     });
 
     let stream = ReceiverStream::new(chunk_rx);
