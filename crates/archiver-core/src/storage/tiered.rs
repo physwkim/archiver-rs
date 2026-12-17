@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use crate::config::{StorageConfig, TierConfig};
 use crate::storage::partition::PartitionGranularity;
-use crate::storage::plainpb::{FdBudget, PlainPbStoragePlugin};
+use crate::storage::plainpb::{FdBudget, KeyMigration, PlainPbStoragePlugin};
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin, StoreSummary};
 use crate::types::{ArchDbType, ArchiverSample};
 
@@ -101,6 +101,21 @@ impl TieredStorage {
     /// Get all tiers in order (LTS first for reading — oldest data first).
     pub fn read_order(&self) -> Vec<Arc<PlainPbStoragePlugin>> {
         vec![self.lts.clone(), self.mts.clone(), self.sts.clone()]
+    }
+
+    /// [`PlainPbStoragePlugin::migrate_legacy_keys`] over every tier, for
+    /// the registered PVs `pvs`. Call at startup, before the engine and
+    /// ETL start.
+    pub fn migrate_legacy_keys(&self, pvs: &[String]) -> anyhow::Result<KeyMigration> {
+        let mut all = KeyMigration::default();
+        for tier in [&self.sts, &self.mts, &self.lts] {
+            let report = tier.migrate_legacy_keys(pvs)?;
+            all.moved += report.moved;
+            all.refused.extend(report.refused);
+            // Every tier sees the same PV list, so the same collisions.
+            all.colliding = report.colliding;
+        }
+        Ok(all)
     }
 }
 
@@ -393,5 +408,103 @@ mod tests {
 
         assert_eq!(read.unwrap().unwrap().timestamp, older.timestamp);
         assert_eq!(stored.unwrap().unwrap().timestamp, newer.timestamp);
+    }
+
+    /// Startup migration of legacy (`:`-only) keys in every tier: the
+    /// partitions read back under the PV, the v0.4.0 marker and the ETL
+    /// checkpoint move, a checkpoint already moved by a run that crashed
+    /// before rewriting its owner gets its owner rewritten, and a second
+    /// run moves nothing.
+    #[tokio::test]
+    async fn migrate_legacy_keys_moves_every_tier_once() {
+        use chrono::TimeZone;
+
+        use crate::types::ArchiverValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tiered = TieredStorage {
+            sts: Arc::new(PlainPbStoragePlugin::new(
+                "STS",
+                dir.path().join("sts"),
+                PartitionGranularity::Hour,
+            )),
+            mts: Arc::new(PlainPbStoragePlugin::new(
+                "MTS",
+                dir.path().join("mts"),
+                PartitionGranularity::Day,
+            )),
+            lts: Arc::new(PlainPbStoragePlugin::new(
+                "LTS",
+                dir.path().join("lts"),
+                PartitionGranularity::Year,
+            )),
+        };
+        let utc = |d, h| -> SystemTime {
+            chrono::Utc
+                .with_ymd_and_hms(2024, 6, d, h, 0, 0)
+                .unwrap()
+                .into()
+        };
+        let sample = |t, v| ArchiverSample::new(t, ArchiverValue::ScalarDouble(v));
+        let pv = "BL-1:CAM-2";
+        PlainPbStoragePlugin::write_partition_for_test(
+            &dir.path().join("sts/BL-1/CAM-2:2024_06_15_10.pb"),
+            pv,
+            &[sample(utc(15, 10), 1.0)],
+        );
+        PlainPbStoragePlugin::write_partition_for_test(
+            &dir.path().join("mts/BL-1/CAM-2:2024_06_14.pb"),
+            pv,
+            &[sample(utc(14, 12), 0.0)],
+        );
+        std::fs::write(
+            dir.path().join("sts/BL-1/CAM-2:2024_06_15_09.pb.etl_done"),
+            b"",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("mts/BL-1/CAM-2:2024_06_15.pb.etl_ckpt"),
+            "copying\n0\nCAM-2:2024_06_15_10.pb\n0\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("lts/BL/1/CAM")).unwrap();
+        std::fs::write(
+            dir.path().join("lts/BL/1/CAM/2:2024.pb.etl_ckpt"),
+            "committed\n7\nCAM-2:2024_06_14.pb\n1\n",
+        )
+        .unwrap();
+        let pvs = [pv.to_string(), "SIM:Sine".to_string()];
+
+        let report = tiered.migrate_legacy_keys(&pvs).unwrap();
+        assert_eq!(report.moved, 4);
+        assert!(report.refused.is_empty() && report.colliding.is_empty());
+
+        let mut read = Vec::new();
+        for mut stream in tiered.get_data(pv, utc(14, 0), utc(15, 11)).await.unwrap() {
+            while let Some(s) = stream.next_event().unwrap() {
+                read.push(s.timestamp);
+            }
+        }
+        assert_eq!(read, vec![utc(14, 12), utc(15, 10)]);
+        assert!(
+            dir.path()
+                .join("sts/BL/1/CAM/2:2024_06_15_09.pb.etl_done")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mts/BL/1/CAM/2:2024_06_15.pb.etl_ckpt"))
+                .unwrap(),
+            "copying\n0\n2:2024_06_15_10.pb\n0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lts/BL/1/CAM/2:2024.pb.etl_ckpt")).unwrap(),
+            "committed\n7\n2:2024_06_14.pb\n1\n"
+        );
+
+        assert_eq!(
+            tiered.migrate_legacy_keys(&pvs).unwrap(),
+            KeyMigration::default(),
+            "a second run moves nothing"
+        );
     }
 }

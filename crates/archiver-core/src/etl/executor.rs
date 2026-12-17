@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -12,8 +12,8 @@ const DEFAULT_MOVE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 use crate::registry::{PvRegistry, PvStatus};
 use crate::storage::partition::{PartitionGranularity, partition_start};
-use crate::storage::plainpb::PlainPbStoragePlugin;
 use crate::storage::plainpb::reader::PbFileReader;
+use crate::storage::plainpb::{PlainPbStoragePlugin, list_pv_pb_files_pub};
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin};
 
 /// ETL executor — periodically moves data from source tier to destination tier.
@@ -115,11 +115,11 @@ impl EtlExecutor {
         self.move_gate.clone()
     }
 
-    /// Wire a PV registry so the executor can skip paused PVs in
-    /// `run_once`. Java parity (92db337): without this, PB files for a
-    /// paused PV continue to migrate out of the STS, which surprises
-    /// operators who expect the data to stay accessible there until the
-    /// PV resumes.
+    /// Wire the PV registry the periodic ETL enumerates: every registered
+    /// PV that is neither an alias nor paused (Java parity 92db337: a
+    /// paused PV's partitions stay in the source tier until it resumes).
+    /// Without a registry the periodic ETL has no PVs to move;
+    /// `consolidate_pv` names its PV and needs none.
     pub fn with_pv_registry(mut self, registry: Arc<PvRegistry>) -> Self {
         self.pv_registry = Some(registry);
         self
@@ -149,8 +149,11 @@ impl EtlExecutor {
         }
     }
 
-    /// Execute one round of ETL as of `now`: find old partition files in
-    /// source, move to dest. Groups files by PV name for coherent transfers.
+    /// Execute one round of ETL as of `now`, one registered PV at a time:
+    /// Java runs one ETL job per PV and looks its partitions up by the PV's
+    /// key (PlainStoragePlugin.java:757, ETLJob.java:56-64), so a PV's
+    /// files are never inferred from the tier's tree and one PV's failure
+    /// does not stop the others.
     async fn run_once(&self, now: SystemTime) -> anyhow::Result<()> {
         // Operator-controlled bypass (Java's SKIP_<NAME>_FOR_ETL named flag,
         // adc5889a). Set during e.g. an OS migration to pause writes into a
@@ -180,67 +183,41 @@ impl EtlExecutor {
         // know where the finer tier lives).
         self.reap_orphan_checkpoints(source_root).await?;
 
-        let pb_files = list_pb_files(source_root)?;
-
-        // Group every source partition by its TRUE PV name — the same
-        // key the writer slots use (`pv_name_from_path`) — so per-PV
-        // hold/gather and the live-partition exclusion are applied PER
-        // PV. The old path globally sorted one flat file list and took
-        // the lexicographically smallest, which let a PV whose name
-        // sorts early surrender even its live (newest) partition to ETL.
-        let mut grouped: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for file in pb_files {
-            match self.source.pv_name_from_path(&file) {
-                Some(pv) => grouped.entry(pv).or_default().push(file),
-                None => warn!(?file, "ETL: could not derive PV name from path; skipping"),
-            }
-        }
-
-        // Java parity (92db337): skip files whose owning PV is paused.
-        // `grouped`'s keys come from `pv_name_from_path`, which inverts
-        // `pv_name_to_key` exactly (`is_valid_pv_name` rejects `/`, so
-        // the `:` → `/` encoding is injective), so the raw registry
-        // name is the matching key. Computed once per tick to keep the
-        // registry lookup off the per-file path.
-        let paused: HashSet<String> = match self.pv_registry.as_ref() {
-            Some(reg) => reg
-                .pvs_by_status(PvStatus::Paused)
-                .map(|recs| recs.into_iter().map(|r| r.pv_name).collect())
-                .unwrap_or_else(|e| {
-                    warn!("ETL: failed to read paused PVs from registry: {e}");
-                    HashSet::new()
-                }),
-            None => HashSet::new(),
+        let Some(registry) = self.pv_registry.as_ref() else {
+            debug!("ETL: no PV registry wired; no PVs to move");
+            return Ok(());
         };
-
-        for (pv, mut files) in grouped {
-            if paused.contains(&pv) {
-                debug!(pv, "ETL skipping paused PV");
+        for record in registry.all_records()? {
+            // Aliases hold no data of their own; a paused PV keeps its
+            // partitions in this tier until it resumes (Java parity 92db337).
+            if record.alias_for.is_some() || record.status == PvStatus::Paused {
                 continue;
             }
-            // Chronological within the PV: `{prefix}:{YYYY_MM_DD_HH}.pb`
-            // sorts lexicographically == by time.
-            files.sort();
-            let movable = select_movable(
-                &files,
-                first_event_time,
-                now,
-                self.source.partition_granularity(),
-                self.hold,
-                self.gather,
-            );
-            if movable.is_empty() {
-                continue;
-            }
-            debug!(pv, count = movable.len(), "ETL processing PV group");
-            for file in &movable {
-                info!(?file, dest = self.dest.name(), "ETL moving file");
-                if let Err(e) = self.move_file(file).await {
-                    warn!(?file, "ETL failed to move file: {e}");
-                }
+            if let Err(e) = self.run_pv(&record.pv_name, now).await {
+                warn!(pv = record.pv_name, "ETL failed for PV: {e:#}");
             }
         }
+        Ok(())
+    }
 
+    /// One PV's ETL as of `now`: select its movable partitions in the
+    /// source tier and move each.
+    async fn run_pv(&self, pv: &str, now: SystemTime) -> anyhow::Result<()> {
+        let files = list_pv_pb_files_pub(self.source.root_folder(), pv)?;
+        let movable = select_movable(
+            &files,
+            first_event_time,
+            now,
+            self.source.partition_granularity(),
+            self.hold,
+            self.gather,
+        );
+        for file in &movable {
+            info!(pv, ?file, dest = self.dest.name(), "ETL moving file");
+            if let Err(e) = self.move_file(pv, file).await {
+                warn!(pv, ?file, "ETL failed to move file: {e:#}");
+            }
+        }
         Ok(())
     }
 
@@ -345,8 +322,7 @@ impl EtlExecutor {
         // everything that's been written so far.
         self.source.flush_writes().await?;
 
-        let pv_files =
-            crate::storage::plainpb::list_pv_pb_files_pub(self.source.root_folder(), pv)?;
+        let pv_files = list_pv_pb_files_pub(self.source.root_folder(), pv)?;
         let attempted = pv_files.len();
         info!(
             pv,
@@ -357,7 +333,7 @@ impl EtlExecutor {
         );
         let mut moved = 0u64;
         for file in &pv_files {
-            match self.move_file(file).await {
+            match self.move_file(pv, file).await {
                 Ok(true) => moved += 1,
                 Ok(false) => {
                     debug!(?file, "consolidate_pv: deferred, left in source tier");
@@ -380,13 +356,15 @@ impl EtlExecutor {
     /// cycle.
     async fn delete_moved_source(
         source: &Arc<PlainPbStoragePlugin>,
+        pv: &str,
         path: &Path,
         copied_len: u64,
     ) -> anyhow::Result<bool> {
         let source = source.clone();
+        let pv = pv.to_string();
         let owned = path.to_path_buf();
         let removed = tokio::task::spawn_blocking(move || {
-            source.remove_moved_partition_if_len(&owned, copied_len)
+            source.remove_moved_partition_if_len(&pv, &owned, copied_len)
         })
         .await;
         match removed {
@@ -460,16 +438,19 @@ impl EtlExecutor {
 
     async fn sync_partition_off_worker(
         dest: &Arc<PlainPbStoragePlugin>,
+        pv: &str,
         path: &Path,
     ) -> anyhow::Result<()> {
-        let (dest, path) = (dest.clone(), path.to_path_buf());
+        let (dest, pv, path) = (dest.clone(), pv.to_string(), path.to_path_buf());
         Self::ckpt_blocking("durable-sync of dest partition", move || {
-            dest.sync_partition_durable(&path)
+            dest.sync_partition_durable(&pv, &path)
         })
         .await
     }
 
-    /// Move a single PB file from source to destination tier.
+    /// Move one of `pv_name`'s partition files from source to destination
+    /// tier. The dest partition and its header follow `pv_name`, never the
+    /// source file's header, which may name another PV.
     ///
     /// Idempotent by construction: the copy anchors on an owner-stamped
     /// `<D>.pb.etl_ckpt` checkpoint that survives until the source is
@@ -485,7 +466,7 @@ impl EtlExecutor {
     /// grew / stayed live since the copy. A deferred file is left in the source
     /// tier for a later cycle; callers that report progress must not count it
     /// as moved.
-    async fn move_file(&self, source_path: &Path) -> anyhow::Result<bool> {
+    async fn move_file(&self, pv_name: &str, source_path: &Path) -> anyhow::Result<bool> {
         // Serialize every move so no two run concurrently against the same
         // aggregating dest partition (see `move_gate`). Held across the
         // whole function — recovery included — so a move and a same-source
@@ -532,17 +513,6 @@ impl EtlExecutor {
         let source_name = self.source.name().to_string();
         let dest_name = self.dest.name().to_string();
 
-        // Route by the PATH-derived name, never by the header's
-        // `pvname`. The path is the identity every other step uses
-        // (grouping, the pause check, writer-slot lookups), and
-        // `rename_pv` moves partitions without rewriting headers, so
-        // after renamePV A→B a B partition still says A inside —
-        // routing by it migrated B's data under A, where no reader
-        // looks for it.
-        let pv_name = source.pv_name_from_path(&source_path).ok_or_else(|| {
-            anyhow::anyhow!("ETL: cannot derive PV name from partition path {source_path:?}")
-        })?;
-
         let mut reader = match PbFileReader::open(&source_path) {
             Ok(r) => r,
             Err(e)
@@ -588,11 +558,12 @@ impl EtlExecutor {
             // fails the gate and is re-processed, now non-empty, next cycle).
             // The delete's own outcome IS the move outcome: removed ⇒ moved
             // out, refused (raced backfill) ⇒ deferred.
-            let removed = Self::delete_moved_source(&source, &source_path, copied_len).await?;
+            let removed =
+                Self::delete_moved_source(&source, pv_name, &source_path, copied_len).await?;
             return Ok(removed);
         };
 
-        let d_path = dest.file_path_for(&pv_name, first_sample.timestamp);
+        let d_path = dest.file_path_for(pv_name, first_sample.timestamp);
         let ckpt = d_path.with_extension("pb.etl_ckpt");
         let s_filename = source_path
             .file_name()
@@ -814,9 +785,10 @@ impl EtlExecutor {
         // released and roll a later move's committed bytes off D.
         if let Some(anchor_len) = rollback_to {
             let dest_for_trunc = dest.clone();
+            let pv_for_trunc = pv_name.to_string();
             let d_for_trunc = d_path.clone();
             tokio::task::spawn_blocking(move || {
-                dest_for_trunc.truncate_partition(&d_for_trunc, anchor_len)
+                dest_for_trunc.truncate_partition(&pv_for_trunc, &d_for_trunc, anchor_len)
             })
             .await??;
         }
@@ -869,11 +841,11 @@ impl EtlExecutor {
             let already_in_dest =
                 |ts: SystemTime| dest_ts.as_ref().is_some_and(|set| set.contains(&ts));
             if !already_in_dest(first_sample.timestamp) {
-                dest.append_event_with_meta(&pv_name, dbr_type, &first_sample, &append_meta)
+                dest.append_event_with_meta(pv_name, dbr_type, &first_sample, &append_meta)
                     .await?;
             }
             while let Some(sample) = reader.next_event()? {
-                if dest.file_path_for(&pv_name, sample.timestamp) != d_path {
+                if dest.file_path_for(pv_name, sample.timestamp) != d_path {
                     return Err(anyhow::anyhow!(
                         "ETL: a sample timestamp in {source_path:?} maps to a different dest \
                          partition than {d_path:?}; refusing to split the copy"
@@ -882,7 +854,7 @@ impl EtlExecutor {
                 if already_in_dest(sample.timestamp) {
                     continue;
                 }
-                dest.append_event_with_meta(&pv_name, dbr_type, &sample, &append_meta)
+                dest.append_event_with_meta(pv_name, dbr_type, &sample, &append_meta)
                     .await?;
             }
             // Durability BEFORE the commit. Flush all dest writers, then fsync
@@ -897,7 +869,7 @@ impl EtlExecutor {
             // copy (finding #9 R10). So decouple it, exactly as the checkpoint
             // sidecar and source unlink were decoupled.
             dest.flush_writes().await?;
-            Self::sync_partition_off_worker(&dest, &d_path).await?;
+            Self::sync_partition_off_worker(&dest, pv_name, &d_path).await?;
             anyhow::Ok(())
         })
         .await
@@ -949,7 +921,7 @@ impl EtlExecutor {
         //
         // Awaited to completion (never under the copy timeout) so the unlink
         // can't detach and race a later move.
-        if !Self::delete_moved_source(&source, &source_path, copied_len).await? {
+        if !Self::delete_moved_source(&source, pv_name, &source_path, copied_len).await? {
             // Still live/dirty, or grew an uncopied tail since the copy. Keep
             // BOTH source and checkpoint: the durable copy stays anchored, and
             // the next cycle rolls D back to the anchor and re-copies the
@@ -1174,23 +1146,6 @@ fn first_event_time(path: &Path) -> anyhow::Result<Option<SystemTime>> {
     Ok(PbFileReader::open(path)?.next_event()?.map(|s| s.timestamp))
 }
 
-/// Recursively list all .pb files under a directory.
-fn list_pb_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(list_pb_files(&path)?);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("pb") {
-                files.push(path);
-            }
-        }
-    }
-    Ok(files)
-}
-
 /// Collect every sample timestamp already stored in a dest partition so a
 /// re-copy over a preserved committed tail can SKIP samples D already holds —
 /// making the re-copy idempotent by construction, with no dependence on any
@@ -1243,6 +1198,8 @@ fn list_ckpt_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::collections::HashMap;
 
     fn p(part: &str) -> PathBuf {
         PathBuf::from(format!("/data/SIM/Sine:{part}.pb"))
@@ -1393,8 +1350,9 @@ mod tests {
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
         let period = etl_period_secs(PartitionGranularity::Hour);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), period, 5, 3);
         let pv = "DRAIN:PV";
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), period, 5, 3)
+            .with_pv_registry(registry_with(&[pv]));
         let t0 = partition_start(
             SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS),
             PartitionGranularity::Hour,
@@ -1423,6 +1381,55 @@ mod tests {
         assert!(most <= 7, "STS held up to {most} partitions of one PV");
     }
 
+    /// ETL walks the registry, not the tier: each registered PV's files
+    /// are found by its key (`-` folds like `:`), a paused PV and files of
+    /// an unregistered name stay, and one PV whose directory cannot be
+    /// read does not stop the others.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_once_moves_each_registered_pv_by_its_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let registry = registry_with(&["ETL:A-B", "ETL:Held", "A:Locked"]);
+        registry.set_status("ETL:Held", PvStatus::Paused).unwrap();
+        let exec =
+            EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3).with_pv_registry(registry);
+
+        let old = sample_at(BASE_SECS, 1.0);
+        let live = sample_at(BASE_SECS + 3600, 2.0);
+        for pv in ["ETL:A-B", "ETL:Held", "ETL:Gone", "A:Locked"] {
+            write_source_partition(&src, pv, std::slice::from_ref(&old)).await;
+            write_source_partition(&src, pv, std::slice::from_ref(&live)).await;
+        }
+        let locked = tmp.path().join("sts/A");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = exec
+            .run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400))
+            .await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+
+        let moved = dest.file_path_for("ETL:A-B", old.timestamp);
+        assert!(
+            moved.starts_with(tmp.path().join("mts/ETL/A")),
+            "dest partition under the Java key: {moved:?}"
+        );
+        assert_eq!(count_samples(&moved), 1, "ETL:A-B's old partition moved");
+        assert!(!src.file_path_for("ETL:A-B", old.timestamp).exists());
+        assert!(src.file_path_for("ETL:A-B", live.timestamp).exists());
+        for pv in ["ETL:Held", "ETL:Gone", "A:Locked"] {
+            assert!(
+                src.file_path_for(pv, old.timestamp).exists(),
+                "{pv}'s old partition stays in the source tier"
+            );
+            assert!(!dest.file_path_for(pv, old.timestamp).exists());
+        }
+    }
+
     // ---- crash-safety tests for the idempotent copy (finding #9) ----
 
     use crate::storage::partition::PartitionGranularity;
@@ -1443,6 +1450,21 @@ mod tests {
 
     fn plugin(root: PathBuf, name: &str, g: PartitionGranularity) -> Arc<PlainPbStoragePlugin> {
         Arc::new(PlainPbStoragePlugin::new(name, root, g))
+    }
+
+    fn registry_with(pvs: &[&str]) -> Arc<PvRegistry> {
+        let registry = PvRegistry::in_memory().unwrap();
+        for pv in pvs {
+            registry
+                .register_pv(
+                    pv,
+                    crate::types::ArchDbType::ScalarDouble,
+                    &crate::registry::SampleMode::Monitor,
+                    1,
+                )
+                .unwrap();
+        }
+        Arc::new(registry)
     }
 
     /// Append `samples` (all in one source partition) via the source tier
@@ -1484,18 +1506,18 @@ mod tests {
         let d_path = dest.file_path_for(pv, samples[0].timestamp);
         let ckpt = d_path.with_extension("pb.etl_ckpt");
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(count_samples(&d_path), 50, "dest holds every sample once");
         assert!(!s_path.exists(), "source deleted after durable copy");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
     }
 
-    /// renamePV moves partitions without rewriting their headers, so a
-    /// renamed partition's header still names the OLD PV. The move must
-    /// route by the path (the new name), not the header.
+    /// A partition's header may name another PV (a file placed under a
+    /// PV's key by hand, or by a rename that kept headers). The move
+    /// routes by the PV it was asked to move, never by the header.
     #[tokio::test]
-    async fn move_file_routes_by_path_name_not_header_pvname() {
+    async fn move_file_routes_by_given_pv_not_header_pvname() {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
@@ -1505,7 +1527,6 @@ mod tests {
             .map(|i| sample_at(BASE_SECS + i, i as f64))
             .collect();
         let old_path = write_source_partition(&src, "Old:PV", &samples).await;
-        // What rename_pv does on disk: move the file, header untouched.
         let new_path = src.file_path_for("New:PV", samples[0].timestamp);
         std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
         std::fs::rename(&old_path, &new_path).unwrap();
@@ -1515,7 +1536,7 @@ mod tests {
             "test premise: header still carries the old name"
         );
 
-        assert!(exec.move_file(&new_path).await.unwrap());
+        assert!(exec.move_file("New:PV", &new_path).await.unwrap());
 
         let d_new = dest.file_path_for("New:PV", samples[0].timestamp);
         let d_old = dest.file_path_for("Old:PV", samples[0].timestamp);
@@ -1562,7 +1583,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -1621,7 +1642,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // 25 prior + 40 for S, each exactly once. A truncate-to-0 would
         // give 40; a non-truncated partial would give 25 + 15 + 40 = 80.
@@ -1661,7 +1682,7 @@ mod tests {
         .unwrap();
 
         // Must defer: return Ok without touching D, source, or checkpoint.
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(s_path.exists(), "source kept when deferring");
         assert!(!d_path.exists(), "dest partition untouched when deferring");
@@ -1690,7 +1711,7 @@ mod tests {
         dest.create_etl_sidecar(&ckpt, b"garbage-not-a-length")
             .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(count_samples(&d_path), 40, "copied exactly once");
         assert!(!s_path.exists());
@@ -1723,7 +1744,7 @@ mod tests {
             "both hours land in the same day partition"
         );
 
-        let (r1, r2) = tokio::join!(exec.move_file(&s1_path), exec.move_file(&s2_path));
+        let (r1, r2) = tokio::join!(exec.move_file(pv, &s1_path), exec.move_file(pv, &s2_path));
         r1.unwrap();
         r2.unwrap();
 
@@ -1782,7 +1803,10 @@ mod tests {
             "STS partition aggregates into the same MTS day D"
         );
 
-        let (r1, r2) = tokio::join!(sts_mts.move_file(&s_path), mts_lts.move_file(&d_path));
+        let (r1, r2) = tokio::join!(
+            sts_mts.move_file(pv, &s_path),
+            mts_lts.move_file(pv, &d_path)
+        );
         r1.unwrap();
         r2.unwrap();
 
@@ -1838,7 +1862,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "resume deletes the source");
         assert!(!ckpt.exists(), "resume clears its own dest checkpoint");
@@ -1888,7 +1912,7 @@ mod tests {
         .unwrap();
 
         // Move must DEFER: partition untouched, nothing promoted to LTS.
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
         assert!(s_path.exists(), "deferred: MTS partition not deleted");
         assert_eq!(count_samples(&s_path), 30, "deferred: partition unchanged");
         assert!(!d_path.exists(), "deferred: nothing written to LTS");
@@ -1900,7 +1924,7 @@ mod tests {
         // Finer tier completes and clears its checkpoint → the partition is
         // now eligible and the move proceeds.
         src.remove_etl_sidecar(&inbound_ckpt).unwrap();
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
         assert!(!s_path.exists(), "moved: MTS partition deleted");
         assert_eq!(
             count_samples(&d_path),
@@ -1933,7 +1957,7 @@ mod tests {
         std::fs::create_dir_all(d_parent.parent().unwrap()).unwrap();
         std::fs::write(d_parent, b"not a directory").unwrap();
 
-        let err = exec.move_file(&s_path).await.unwrap_err();
+        let err = exec.move_file(pv, &s_path).await.unwrap_err();
         assert!(
             err.to_string().contains("cannot stat dest partition"),
             "aborted at the anchor stat, not coerced to 0: {err}"
@@ -1974,7 +1998,7 @@ mod tests {
         // A backfill re-creates the same-named partition with NEW samples not
         // yet in D. Evict the cached writer + unlink first so a fresh file is
         // created at the same path.
-        assert!(src.remove_moved_partition(&s_path).unwrap());
+        assert!(src.remove_moved_partition(pv, &s_path).unwrap());
         let backfill: Vec<_> = (0..5)
             .map(|i| sample_at(BASE_SECS + 100 + i, 900.0 + i as f64))
             .collect();
@@ -1984,7 +2008,7 @@ mod tests {
             "backfill re-creates the same partition path"
         );
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "backfill partition moved out");
         assert_eq!(
@@ -2039,7 +2063,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "re-created source moved out");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
@@ -2098,7 +2122,7 @@ mod tests {
         src.flush_writes().await.unwrap();
         assert_eq!(count_samples(&s_path), 25, "source grew to 25");
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "grown source moved out");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
@@ -2143,7 +2167,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2189,7 +2213,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // The committed 20 are preserved (never truncated) AND the re-copy is
         // deduped against D — every source sample is already present, so nothing
@@ -2245,7 +2269,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2296,7 +2320,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2347,7 +2371,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2398,7 +2422,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2450,7 +2474,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2508,7 +2532,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // Committed tail [t20..t24] survives (never truncated); the subset's
         // fresh sample is dedup-appended after it. D = 25 (t0..t24) + 1 = 26.
@@ -2556,7 +2580,7 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert!(!ckpt.exists(), "v0.4.0 wrote no HEAD checkpoint");
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2596,7 +2620,7 @@ mod tests {
         let marker = s_path.with_extension("pb.etl_done");
         std::fs::write(&marker, b"").unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2623,7 +2647,7 @@ mod tests {
 
         let absent = tmp.path().join("sts").join("SimpleSine:2023_11_14_22.pb");
         assert!(!absent.exists());
-        let moved = exec.move_file(&absent).await.unwrap();
+        let moved = exec.move_file("SimpleSine", &absent).await.unwrap();
         assert!(
             !moved,
             "absent source reported deferred (Ok(false)), not error"
@@ -2741,7 +2765,7 @@ mod tests {
         write_source_partition(&sts, pv, &keep).await;
 
         // Before the reap: MTS→LTS defers on the inbound orphan checkpoint.
-        mts_lts.move_file(&d_path).await.unwrap();
+        mts_lts.move_file(pv, &d_path).await.unwrap();
         assert!(d_path.exists(), "wedged: D not moved while orphan present");
         let lts_path = lts.file_path_for(pv, samples[0].timestamp);
         assert!(!lts_path.exists(), "wedged: nothing reached LTS");
@@ -2751,7 +2775,7 @@ mod tests {
         assert!(!ckpt.exists(), "orphan reaped by the forward tier");
 
         // Now MTS→LTS proceeds: D migrates to LTS.
-        mts_lts.move_file(&d_path).await.unwrap();
+        mts_lts.move_file(pv, &d_path).await.unwrap();
         assert!(!d_path.exists(), "unwedged: D moved out to LTS");
         assert_eq!(count_samples(&lts_path), 20, "D's samples reached LTS once");
     }
@@ -2926,7 +2950,7 @@ mod tests {
             vec![("EGU".to_string(), "mm".to_string())]
         );
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // The fresh dest header must carry the SAME metadata, not defaults.
         let dst_desc = PbFileReader::open(&d_path).unwrap().description().clone();

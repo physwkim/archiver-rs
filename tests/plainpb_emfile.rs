@@ -100,7 +100,7 @@ async fn append_recovers_from_emfile_at_the_header_probe() {
     // the next append re-probes it. B and C stay open: one free budget
     // slot, zero free OS fds.
     let a_path = plugin.file_path_for(a, ts1);
-    assert!(plugin.evict_writer_for_path(&a_path));
+    assert!(plugin.evict_writer_for_path(a, &a_path));
 
     let clamp = FdClamp::new();
     let appended = plugin

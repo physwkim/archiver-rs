@@ -89,6 +89,7 @@ impl FdBudget {
     }
 }
 
+use anyhow::Context;
 use async_trait::async_trait;
 use prost::Message;
 use tracing::debug;
@@ -403,8 +404,8 @@ impl PlainPbStoragePlugin {
     }
 
     /// Build the file path for a PV at a given timestamp.
-    /// Format: {root}/{pv_key}:{partition_name}.pb
-    /// where pv_key replaces `:` with `/` in the PV name.
+    /// Format: {root}/{pv_key}:{partition_name}.pb, pv_key as in
+    /// [`pv_name_to_key`].
     pub fn file_path_for(&self, pv: &str, ts: SystemTime) -> PathBuf {
         let pv_key = pv_name_to_key(pv);
         let partition_name = crate::storage::partition::partition_name(ts, self.granularity);
@@ -609,6 +610,23 @@ impl PlainPbStoragePlugin {
         ev.push(pv.to_string());
     }
 
+    /// Test-only: write a ScalarDouble partition file of `samples` at
+    /// `path`, wherever the key mapping would put it.
+    #[cfg(test)]
+    pub(crate) fn write_partition_for_test(path: &Path, pv: &str, samples: &[ArchiverSample]) {
+        let dbr = ArchDbType::ScalarDouble;
+        let (year, _, _) = samples[0].decompose_timestamp().unwrap();
+        let header = writer::build_payload_info(pv, dbr, year, None, &[]);
+        let mut bytes = codec::escape(&header.encode_to_vec());
+        bytes.push(codec::NEWLINE);
+        for sample in samples {
+            bytes.extend(codec::escape(&writer::encode_sample(dbr, sample).unwrap()));
+            bytes.push(codec::NEWLINE);
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
     /// Test-only accessor to seed a loss marker without staging a real
     /// flush failure. Used by the `TieredStorage` drain test to verify
     /// every tier's queue is drained. Compiled out of release builds.
@@ -738,69 +756,21 @@ impl PlainPbStoragePlugin {
         let (_file, _buffered) = cached.writer.into_parts();
     }
 
-    /// Drop any cached BufWriter whose target path matches `path`.
-    /// Call this after `remove_file` on a `.pb` file the engine may have
-    /// open — without it, subsequent `append_event` writes go to the
-    /// deleted-but-still-open inode (a "ghost" file invisible to readers
-    /// because `list_files_for_range` walks the directory). Safe no-op
-    /// when nothing matches. Returns true if a writer was evicted.
+    /// Drop `pv`'s cached BufWriter if it targets `path`. Call this after
+    /// `remove_file` on a `.pb` file the engine may have open — without
+    /// it, subsequent `append_event` writes go to the deleted-but-still-
+    /// open inode (a "ghost" file invisible to readers because
+    /// `list_files_for_range` walks the directory). Safe no-op when
+    /// nothing matches. Returns true if a writer was evicted.
     ///
-    /// **Definitive (principle 3 / eviction ownership):** the slot
-    /// pointing at `path` (if any) is evicted before this returns.
-    /// Fast path uses the file path's deterministic encoding to
-    /// derive the PV name and look up exactly one slot, avoiding
-    /// the previous full-scan blocking-lock cost (where one stuck
-    /// unrelated slot could delay every ETL eviction). Falls back
-    /// to a scan only if the path's filename can't be parsed.
+    /// The caller names the PV: a path does not determine its PV (the
+    /// key mapping folds `:` and `-` alike), and the writer slots are
+    /// keyed by PV name.
     ///
     /// Sync method, blocking on the target slot's mutex — the
     /// ETL caller wraps it in `tokio::task::spawn_blocking` so
     /// the runtime worker isn't held during the wait.
-    pub fn evict_writer_for_path(&self, path: &Path) -> bool {
-        // Fast path: the file path encodes the PV name (see
-        // `pv_name_to_key`), so we can derive it and look up
-        // exactly one slot. Avoids the previous full-scan
-        // behaviour where one stuck unrelated slot could delay
-        // every ETL eviction.
-        if let Some(pv) = self.pv_name_from_path(path) {
-            return self.evict_writer_for_pv_at_path(&pv, path);
-        }
-        // Fallback: file path didn't decode (caller passed a
-        // non-storage path, or the encoding scheme has drifted).
-        // Run the legacy scan so we don't miss a writer just
-        // because the filename was unusual.
-        self.evict_writer_for_path_scan(path)
-    }
-
-    /// Reverse the deterministic `pv_name_to_key` → file-path
-    /// encoding. Returns `Some(pv_name)` for any path under the
-    /// storage root whose filename matches the
-    /// `{pv_key}:{partition}.pb` layout.
-    ///
-    /// Public so the ETL executor can group a tier's partition files
-    /// by their true PV name (the same key the writer slots use)
-    /// rather than a coarser path heuristic — getting this exact for
-    /// multi-segment PV names is what lets ETL guarantee it never
-    /// moves a PV's live partition.
-    pub fn pv_name_from_path(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(&self.root_folder).ok()?;
-        let s = rel.to_str()?;
-        // Strip the trailing partition+extension (everything from
-        // the LAST `:` onward — the last colon is the separator
-        // because `pv_name_to_key` has already replaced any colon
-        // in the PV name with `/`).
-        let colon = s.rfind(':')?;
-        let pv_key = &s[..colon];
-        if pv_key.is_empty() {
-            return None;
-        }
-        Some(pv_key.replace('/', ":"))
-    }
-
-    /// Direct-lookup eviction: lock just one slot (the one keyed
-    /// by `pv`) and evict if its writer's path matches. Returns
-    /// `true` when a writer was evicted, `false` otherwise.
-    fn evict_writer_for_pv_at_path(&self, pv: &str, path: &Path) -> bool {
+    pub fn evict_writer_for_path(&self, pv: &str, path: &Path) -> bool {
         let slot_arc = {
             let cache = self.write_cache.lock().unwrap_or_else(|e| {
                 tracing::warn!(?path, "write cache poisoned at evict_writer_for_path: {e}");
@@ -828,50 +798,6 @@ impl PlainPbStoragePlugin {
         let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.remove(pv);
         true
-    }
-
-    /// Fallback full-scan eviction for paths that don't decode
-    /// to a known PV name. Snapshots every slot Arc and blocking-
-    /// locks each — same correctness as the fast path, but with
-    /// the O(N) cost the fast path is designed to avoid.
-    fn evict_writer_for_path_scan(&self, path: &Path) -> bool {
-        let snapshot: Vec<(String, Arc<Mutex<PvWriterSlot>>)> = {
-            let cache = self.write_cache.lock().unwrap_or_else(|e| {
-                tracing::warn!(?path, "write cache poisoned at evict_writer_for_path: {e}");
-                e.into_inner()
-            });
-            cache
-                .iter()
-                .map(|(pv, slot)| (pv.clone(), slot.clone()))
-                .collect()
-        };
-
-        let mut removed = false;
-        let mut to_remove = Vec::new();
-        for (pv, slot_arc) in snapshot {
-            let mut slot_guard = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let matches = slot_guard
-                .writer
-                .as_ref()
-                .map(|cw| cw.path == path)
-                .unwrap_or(false);
-            if !matches {
-                continue;
-            }
-            if let Some(cached) = slot_guard.writer.take() {
-                self.drop_writer_file_gone(&pv, cached);
-                removed = true;
-            }
-            drop(slot_guard);
-            to_remove.push(pv);
-        }
-        if !to_remove.is_empty() {
-            let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for pv in &to_remove {
-                cache.remove(pv);
-            }
-        }
-        removed
     }
 
     /// Unlink a `.pb` file, treating an already-absent file as success
@@ -940,16 +866,10 @@ impl PlainPbStoragePlugin {
     ///
     /// Sync (blocking slot lock + unlink). ETL wraps it in
     /// `spawn_blocking` so a runtime worker isn't held during the wait.
-    pub fn remove_moved_partition(&self, path: &Path) -> std::io::Result<bool> {
-        // A path that doesn't decode to a known PV layout cannot be held
-        // by any slot — just unlink it.
-        let Some(pv) = self.pv_name_from_path(path) else {
-            return self.unlink_idempotent(path);
-        };
-
+    pub fn remove_moved_partition(&self, pv: &str, path: &Path) -> std::io::Result<bool> {
         let slot_arc = {
             let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(&pv).cloned()
+            cache.get(pv).cloned()
         };
         let Some(arc) = slot_arc else {
             // No slot for this PV → nothing is writing the path.
@@ -1005,17 +925,13 @@ impl PlainPbStoragePlugin {
     /// "unchanged" proof. Mirrors [`remove_moved_partition`]'s slot discipline.
     pub fn remove_moved_partition_if_len(
         &self,
+        pv: &str,
         path: &Path,
         expected_len: u64,
     ) -> std::io::Result<bool> {
-        // A path that doesn't decode to a known PV layout cannot be held by
-        // any slot — length-gate then unlink directly.
-        let Some(pv) = self.pv_name_from_path(path) else {
-            return self.unlink_if_unchanged(path, expected_len);
-        };
         let slot_arc = {
             let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(&pv).cloned()
+            cache.get(pv).cloned()
         };
         let Some(arc) = slot_arc else {
             // No slot for this PV → nothing is writing the path.
@@ -1056,8 +972,8 @@ impl PlainPbStoragePlugin {
 
     /// Length-gated unlink for a path held by no slot: unlink only if the
     /// on-disk length still equals `expected_len`. NotFound → `Ok(true)`
-    /// (already gone). Used by [`remove_moved_partition_if_len`] for paths
-    /// that decode to no PV or have no cached slot.
+    /// (already gone). Used by [`remove_moved_partition_if_len`] when the
+    /// PV has no cached slot.
     fn unlink_if_unchanged(&self, path: &Path, expected_len: u64) -> std::io::Result<bool> {
         match std::fs::metadata(path) {
             Ok(m) if m.len() != expected_len => Ok(false),
@@ -1089,14 +1005,14 @@ impl PlainPbStoragePlugin {
     ///
     /// Sync (blocking slot lock + truncate/fsync); ETL wraps it in
     /// `spawn_blocking` so a runtime worker isn't held during the wait.
-    pub fn truncate_partition(&self, path: &Path, len: u64) -> std::io::Result<()> {
-        // Hold the per-PV slot lock (when the path decodes to a slotted
-        // PV) across the discard + truncate so no concurrent append can
-        // open a writer on `path` between the two.
-        let slot_arc = self.pv_name_from_path(path).and_then(|pv| {
+    pub fn truncate_partition(&self, pv: &str, path: &Path, len: u64) -> std::io::Result<()> {
+        // Hold the per-PV slot lock (when the PV has a slot) across the
+        // discard + truncate so no concurrent append can open a writer on
+        // `path` between the two.
+        let slot_arc = {
             let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(&pv).cloned()
-        });
+            cache.get(pv).cloned()
+        };
         let mut slot_guard = slot_arc
             .as_ref()
             .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1150,31 +1066,29 @@ impl PlainPbStoragePlugin {
     /// buffered tail reaches the file before the `sync_all`, and no concurrent
     /// append interleaves), then fsyncs the file and its parent directory. The
     /// parent-dir fsync makes a brand-new `path`'s own entry durable too.
-    pub fn sync_partition_durable(&self, path: &Path) -> std::io::Result<()> {
+    pub fn sync_partition_durable(&self, pv: &str, path: &Path) -> std::io::Result<()> {
         // If a writer is cached on this exact path, flush its buffer to the
         // file and fsync it under the slot lock.
-        if let Some(pv) = self.pv_name_from_path(path) {
-            let slot_arc = {
-                let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.get(&pv).cloned()
-            };
-            if let Some(arc) = slot_arc {
-                let mut slot = arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = slot.writer.as_mut()
-                    && cached.path == path
-                {
-                    cached.writer.flush()?;
-                    cached.writer.get_ref().sync_all()?;
-                    cached.dirty = false;
-                    if let Some(parent) = path.parent() {
-                        Self::sync_dir(parent)?;
-                    }
-                    return Ok(());
+        let slot_arc = {
+            let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(pv).cloned()
+        };
+        if let Some(arc) = slot_arc {
+            let mut slot = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = slot.writer.as_mut()
+                && cached.path == path
+            {
+                cached.writer.flush()?;
+                cached.writer.get_ref().sync_all()?;
+                cached.dirty = false;
+                if let Some(parent) = path.parent() {
+                    Self::sync_dir(parent)?;
                 }
+                return Ok(());
             }
         }
-        // No cached writer on `path` (already evicted/flushed, or the path
-        // decodes to no PV): the bytes are on disk — fsync the file and its dir.
+        // No cached writer on `path` (already evicted/flushed): the bytes
+        // are on disk — fsync the file and its dir.
         match std::fs::File::open(path) {
             Ok(f) => {
                 f.sync_all()?;
@@ -1959,38 +1873,47 @@ fn trim_to_last_newline(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Convert PV name to file path key.
-/// `SIM:Sine` → `SIM/Sine`
+/// The storage key of `pv`, Java `ConvertPVNameToKey` with the default
+/// `siteNameSpaceSeparators = [\\:\\-]` (archappl.properties): every
+/// `:` and `-` becomes `/`, and a run of them one `/`, which is the path
+/// the filesystem resolves Java's key to. A partition is
+/// `{key}:{partition}.pb`, so two PVs share files exactly when their keys
+/// are equal; the mapping is not invertible.
 ///
-/// Defensive: an attacker-supplied PV name like `../../etc/passwd` would
-/// otherwise pass straight through and let `Path::join` escape the
-/// storage root. Registry-side validation already rejects these at
-/// register_pv / import_pv / add_alias time, but we re-validate here so
-/// any code path that bypasses the registry (e.g. retrieval of a PV
-/// name read directly from a PB file's PayloadInfo) still fails closed.
-/// Returns a sanitized fallback rather than panicking so retrieval
-/// errors stay diagnosable.
-pub(crate) fn pv_name_to_key(pv: &str) -> String {
-    if !crate::registry::is_valid_pv_name(pv) {
-        // Strip every disallowed character so path joins stay anchored
-        // at the storage root. Use a marker prefix so an audit can spot
-        // these: we never write to such paths in normal operation.
-        let mut sanitized = String::with_capacity(pv.len() + 16);
-        sanitized.push_str("__invalid__/");
-        for c in pv.chars() {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                sanitized.push(c);
-            } else {
-                sanitized.push('_');
+/// Defensive: a name the registry validator rejects, or whose key would
+/// be absolute or have a `.`/`..` component (`A-..-B`), would let
+/// `Path::join` leave the storage root or alias another PV. Such a name
+/// gets a sanitized key under `__invalid__/` instead; normal operation
+/// never writes there.
+pub fn pv_name_to_key(pv: &str) -> String {
+    let mut key = String::with_capacity(pv.len());
+    for c in pv.chars() {
+        if c == ':' || c == '-' {
+            if !key.ends_with('/') {
+                key.push('/');
             }
+        } else {
+            key.push(c);
         }
-        tracing::warn!(
-            pv,
-            "PV name rejected by validator; sanitized to {sanitized}"
-        );
-        return sanitized;
     }
-    pv.replace(':', "/")
+    let escapes = key.starts_with('/') || key.split('/').any(|c| c == "." || c == "..");
+    if crate::registry::is_valid_pv_name(pv) && !escapes {
+        return key;
+    }
+    let mut sanitized = String::with_capacity(pv.len() + 16);
+    sanitized.push_str("__invalid__/");
+    for c in pv.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            sanitized.push(c);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    tracing::warn!(
+        pv,
+        "PV name has no safe storage key; sanitized to {sanitized}"
+    );
+    sanitized
 }
 
 /// Read the last sample from a PB file by seeking near the end.
@@ -2081,47 +2004,185 @@ fn read_last_sample_from_file(path: &Path) -> anyhow::Result<Option<ArchiverSamp
     Ok(last)
 }
 
-/// Build PV file prefix info for matching files in a directory.
-fn pv_file_parts(pv: &str) -> (PathBuf, String) {
-    let pv_key = pv_name_to_key(pv);
-    let dir_part = pv_key.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-    let file_prefix = pv_key
-        .rsplit_once('/')
-        .map(|(_, name)| name)
-        .unwrap_or(&pv_key)
-        .to_string();
-    (PathBuf::from(dir_part), file_prefix)
+/// The directory (relative to the tier root) and file-name leaf of a
+/// storage key: files are `{dir}/{leaf}:{partition}{ext}`.
+fn key_file_parts(key: &str) -> (PathBuf, &str) {
+    match key.rsplit_once('/') {
+        Some((dir, leaf)) => (PathBuf::from(dir), leaf),
+        None => (PathBuf::new(), key),
+    }
 }
 
-/// List PB files for a PV in a directory, matching the PV file prefix.
-/// Crate-public re-export of [`list_pv_pb_files`] — used by the ETL
-/// executor to consolidate one PV's files without duplicating the
-/// directory-walking logic.
+fn pv_file_parts(pv: &str) -> (PathBuf, String) {
+    let key = pv_name_to_key(pv);
+    let (dir, leaf) = key_file_parts(&key);
+    (dir, leaf.to_string())
+}
+
+/// List one PV's partition files in a tier, oldest first. Crate-public
+/// re-export of [`list_pv_pb_files`] for the ETL executor.
 pub fn list_pv_pb_files_pub(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
     list_pv_pb_files(root, pv)
 }
 
 fn list_pv_pb_files(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let (dir_part, file_prefix) = pv_file_parts(pv);
-    let pv_dir = root.join(&dir_part);
-
-    if !pv_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&pv_dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().and_then(|e| e.to_str()) == Some("pb")
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with(&file_prefix) && n[file_prefix.len()..].starts_with(':')
-                })
-        })
-        .collect();
-
+    let mut files = list_key_files(root, &pv_name_to_key(pv), ".pb")?;
     files.sort();
     Ok(files)
+}
+
+/// Every file of storage key `key` in the tier at `root` whose name ends
+/// in `ext` (`.pb`, `.pb.etl_ckpt`, ...): `{leaf}:{partition}{ext}` in
+/// the key's directory, with no further `:` in `{partition}`.
+fn list_key_files(root: &Path, key: &str, ext: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let (dir_part, leaf) = key_file_parts(key);
+    let dir = root.join(dir_part);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("listing {dir:?}"))),
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_key_file = name
+            .strip_prefix(leaf)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|rest| rest.strip_suffix(ext))
+            .is_some_and(|partition| !partition.is_empty() && !partition.contains(':'));
+        if is_key_file {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
+}
+
+/// The key a PV's files were written under before keys followed Java:
+/// only `:` became `/`.
+fn legacy_pv_key(pv: &str) -> String {
+    if crate::registry::is_valid_pv_name(pv) {
+        pv.replace(':', "/")
+    } else {
+        pv_name_to_key(pv)
+    }
+}
+
+/// What [`PlainPbStoragePlugin::migrate_legacy_keys`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KeyMigration {
+    /// Files moved from a PV's legacy key to its current key.
+    pub moved: u64,
+    /// Legacy files left in place because a file already sits at their
+    /// destination.
+    pub refused: Vec<PathBuf>,
+    /// Registered PVs whose current key another registered PV shares;
+    /// their legacy files were left in place.
+    pub colliding: Vec<String>,
+}
+
+impl PlainPbStoragePlugin {
+    /// Move the files of every PV in `pvs` from its legacy key (only `:`
+    /// mapped to `/`) to its current Java key ([`pv_name_to_key`]): the
+    /// partitions, v0.4.0 `.etl_done` markers and ETL checkpoints, whose
+    /// owner (a partition file name) is renamed to the new leaf too.
+    ///
+    /// Run before the engine and ETL start. Each file moves by one
+    /// rename, so a crash leaves every file at its old or its new name
+    /// and a rerun finishes the job; a second run moves nothing. A file
+    /// whose destination exists is never overwritten: it stays, and is
+    /// logged and reported in `refused`. A PV whose current key another
+    /// PV in `pvs` shares is not migrated and is reported in `colliding`.
+    pub fn migrate_legacy_keys(&self, pvs: &[String]) -> anyhow::Result<KeyMigration> {
+        let mut report = KeyMigration::default();
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        for pv in pvs {
+            *by_key.entry(pv_name_to_key(pv)).or_default() += 1;
+        }
+        for pv in pvs {
+            let key = pv_name_to_key(pv);
+            let legacy = legacy_pv_key(pv);
+            if legacy == key {
+                continue;
+            }
+            if by_key[&key] > 1 {
+                tracing::error!(
+                    tier = self.plugin_name,
+                    pv,
+                    key,
+                    "another registered PV has the same storage key; \
+                     leaving this PV's files under its legacy key {legacy:?}"
+                );
+                report.colliding.push(pv.clone());
+                continue;
+            }
+            self.migrate_key(&legacy, &key, &mut report)
+                .with_context(|| format!("migrating {pv} from {legacy:?} to {key:?}"))?;
+        }
+        Ok(report)
+    }
+
+    fn migrate_key(
+        &self,
+        legacy: &str,
+        key: &str,
+        report: &mut KeyMigration,
+    ) -> anyhow::Result<()> {
+        let root = &self.root_folder;
+        let (legacy_dir, legacy_leaf) = key_file_parts(legacy);
+        let (dir, leaf) = key_file_parts(key);
+        let (legacy_dir, dir) = (root.join(legacy_dir), root.join(dir));
+        let mut moved_any = false;
+        for ext in [".pb", ".pb.etl_done", ".pb.etl_ckpt"] {
+            for old in list_key_files(root, legacy, ext)? {
+                let Some(name) = old.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let new = dir.join(format!("{leaf}{}", &name[legacy_leaf.len()..]));
+                if new.try_exists()? {
+                    tracing::error!(
+                        tier = self.plugin_name,
+                        ?old,
+                        ?new,
+                        "legacy-key file not migrated: destination exists"
+                    );
+                    report.refused.push(old);
+                    continue;
+                }
+                if !moved_any {
+                    self.create_dir_all_synced(&dir)?;
+                }
+                std::fs::rename(&old, &new)?;
+                moved_any = true;
+                report.moved += 1;
+            }
+        }
+        if moved_any {
+            Self::sync_dir(&dir)?;
+            Self::sync_dir(&legacy_dir)?;
+        }
+        // Rewritten only after the checkpoint has moved, so a crash in
+        // between leaves an old owner under the new key, which a rerun
+        // finds here.
+        if legacy_leaf != leaf {
+            let legacy_owner = format!("{legacy_leaf}:");
+            for ckpt in list_key_files(root, key, ".pb.etl_ckpt")? {
+                let contents = std::fs::read_to_string(&ckpt)?;
+                let mut lines: Vec<&str> = contents.lines().collect();
+                let Some(rest) = lines.get(2).and_then(|o| o.strip_prefix(&legacy_owner)) else {
+                    continue;
+                };
+                let owner = format!("{leaf}:{rest}");
+                lines[2] = &owner;
+                let mut rewritten = lines.join("\n");
+                rewritten.push('\n');
+                self.overwrite_etl_sidecar(&ckpt, rewritten.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Rewrite one partition to `new_type` (see `convert_pv_type`). The
@@ -2780,26 +2841,81 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
-    /// The on-disk key encoding must be injective and exactly
-    /// inverted by `pv_name_from_path`: ETL grouping, the paused-set
-    /// check and every path-derived slot lookup compare the raw
-    /// registry name against the path-derived one. `/` in a name is
-    /// rejected by `is_valid_pv_name` precisely because it would
-    /// collide with the `:` → `/` encoding.
+    /// Java ConvertPVNameToKey with the default separators `[\:\-]`:
+    /// both become a directory level, and the partition follows the
+    /// `:` terminator.
     #[test]
-    fn pv_key_round_trips_exactly_for_valid_names() {
+    fn pv_name_to_key_follows_java_separators() {
+        for (pv, key) in [
+            ("SIM:Sine", "SIM/Sine"),
+            ("BL01-ID:CAM-1:Gain", "BL01/ID/CAM/1/Gain"),
+            ("A--B", "A/B"),
+            ("A-", "A/"),
+            ("PLAIN", "PLAIN"),
+        ] {
+            assert_eq!(pv_name_to_key(pv), key, "key of {pv:?}");
+        }
         let plugin =
             PlainPbStoragePlugin::new("t", PathBuf::from("/root"), PartitionGranularity::Hour);
-        for pv in ["SIM:Sine", "RING:DCCT:AVG", "PLAIN", "IOC[A]:val<x>"] {
+        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_718_445_600);
+        assert_eq!(
+            plugin.file_path_for("BL01-ID:CAM-1", ts),
+            PathBuf::from("/root/BL01/ID/CAM/1:2024_06_15_10.pb")
+        );
+    }
+
+    /// A name whose Java key would climb out of its directory, or out of
+    /// the root, never reaches the filesystem as such.
+    #[test]
+    fn pv_name_to_key_never_escapes_the_root() {
+        for pv in ["A-..-B", "A:-.:B", "X-..-..-..-etc"] {
             let key = pv_name_to_key(pv);
-            let path = PathBuf::from(format!("/root/{key}:2024_01_01_00.pb"));
-            assert_eq!(
-                plugin.pv_name_from_path(&path).as_deref(),
-                Some(pv),
-                "pv_name_from_path must invert pv_name_to_key for {pv:?}"
+            assert!(key.starts_with("__invalid__/"), "{pv:?} → {key:?}");
+            assert!(
+                !key.split('/').any(|c| c == ".." || c == "."),
+                "{pv:?} → {key:?}"
             );
         }
-        assert!(!crate::registry::is_valid_pv_name("RING/DCCT"));
+    }
+
+    /// A legacy file whose destination is taken stays put and is
+    /// reported; a PV sharing its key with another registered PV is not
+    /// migrated at all.
+    #[test]
+    fn migrate_legacy_keys_never_overwrites_and_skips_colliding_pvs() {
+        use crate::types::ArchiverValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("STS", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_718_445_600);
+        let sample = |v| ArchiverSample::new(ts, ArchiverValue::ScalarDouble(v));
+
+        let legacy = dir.path().join("BL/CAM-2:2024_06_15_10.pb");
+        let current = plugin.file_path_for("BL:CAM-2", ts);
+        PlainPbStoragePlugin::write_partition_for_test(&legacy, "BL:CAM-2", &[sample(1.0)]);
+        PlainPbStoragePlugin::write_partition_for_test(&current, "BL:CAM-2", &[sample(2.0)]);
+        let colliding = dir.path().join("X/Y-Z:2024_06_15_10.pb");
+        PlainPbStoragePlugin::write_partition_for_test(&colliding, "X:Y-Z", &[sample(3.0)]);
+        let before: Vec<Vec<u8>> = [&legacy, &current, &colliding]
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+
+        let pvs = ["BL:CAM-2", "X:Y-Z", "X:Y:Z"].map(String::from);
+        assert_eq!(
+            plugin.migrate_legacy_keys(&pvs).unwrap(),
+            KeyMigration {
+                moved: 0,
+                refused: vec![legacy.clone()],
+                colliding: vec!["X:Y-Z".to_string()],
+            }
+        );
+        let after: Vec<Vec<u8>> = [&legacy, &current, &colliding]
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        assert_eq!(after, before, "no file was moved or overwritten");
     }
 
     #[tokio::test]
@@ -2821,7 +2937,7 @@ mod tests {
         assert!(d.exists());
 
         // Truncate to 0 while the writer is still dirty.
-        plugin.truncate_partition(&d, 0).unwrap();
+        plugin.truncate_partition("PV:X", &d, 0).unwrap();
 
         // The dirty buffer was DISCARDED, not surfaced as loss — an
         // intentional truncate is not archive loss.
@@ -2845,7 +2961,7 @@ mod tests {
             PlainPbStoragePlugin::new("MTS", dir.path().to_path_buf(), PartitionGranularity::Day);
         let missing = dir.path().join("PV:X:2024_01_01.pb");
         // No file yet, target length 0 — idempotent no-op.
-        plugin.truncate_partition(&missing, 0).unwrap();
+        plugin.truncate_partition("PV:X", &missing, 0).unwrap();
         assert!(!missing.exists());
     }
 
@@ -2881,7 +2997,7 @@ mod tests {
         plugin.flush_writes().await.unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > n);
         assert!(
-            !plugin.remove_moved_partition_if_len(&path, n).unwrap(),
+            !plugin.remove_moved_partition_if_len(pv, &path, n).unwrap(),
             "grown source (uncopied tail) must NOT be deleted"
         );
         assert!(path.exists(), "kept on length mismatch");
@@ -2891,7 +3007,9 @@ mod tests {
         let grown = std::fs::metadata(&path).unwrap().len();
         plugin.append_event(pv, dbr, &mk(6)).await.unwrap(); // dirty, unflushed
         assert!(
-            !plugin.remove_moved_partition_if_len(&path, grown).unwrap(),
+            !plugin
+                .remove_moved_partition_if_len(pv, &path, grown)
+                .unwrap(),
             "live/dirty source must NOT be deleted even if on-disk length matches"
         );
         assert!(path.exists());
@@ -2901,14 +3019,18 @@ mod tests {
         plugin.flush_writes().await.unwrap();
         let cur = std::fs::metadata(&path).unwrap().len();
         assert!(
-            plugin.remove_moved_partition_if_len(&path, cur).unwrap(),
+            plugin
+                .remove_moved_partition_if_len(pv, &path, cur)
+                .unwrap(),
             "unchanged, durably-copied source is deleted"
         );
         assert!(!path.exists(), "removed on exact-length match");
 
         // ABSENT: idempotent success regardless of expected length.
         assert!(
-            plugin.remove_moved_partition_if_len(&path, 999).unwrap(),
+            plugin
+                .remove_moved_partition_if_len(pv, &path, 999)
+                .unwrap(),
             "already-absent path is idempotent success"
         );
     }
@@ -2957,14 +3079,18 @@ mod tests {
         // Exact-length, clean → durable unlink (fsyncs the STS partition dir
         // even under the default config).
         assert!(
-            plugin.remove_moved_partition_if_len(&path, cur).unwrap(),
+            plugin
+                .remove_moved_partition_if_len(pv, &path, cur)
+                .unwrap(),
             "unchanged source deleted (durable unlink, default config)"
         );
         assert!(!path.exists(), "removed, and the removal was dir-fsync'd");
 
         // Idempotent success once already gone (no double-fsync error).
         assert!(
-            plugin.remove_moved_partition_if_len(&path, cur).unwrap(),
+            plugin
+                .remove_moved_partition_if_len(pv, &path, cur)
+                .unwrap(),
             "already-absent is idempotent success"
         );
     }
@@ -3004,14 +3130,14 @@ mod tests {
 
         // Cached-writer path: a dirty writer is still open on `path`; the sync
         // flushes its buffer to the file, then fsyncs file + dir.
-        plugin.sync_partition_durable(&path).unwrap();
+        plugin.sync_partition_durable(pv, &path).unwrap();
         assert!(path.exists(), "partition present after durable sync");
         let len_after = std::fs::metadata(&path).unwrap().len();
         assert!(len_after > 0, "copied bytes are on disk after durable sync");
 
         // Re-sync is a no-op-safe repeat (buffer already flushed): still Ok,
         // length unchanged.
-        plugin.sync_partition_durable(&path).unwrap();
+        plugin.sync_partition_durable(pv, &path).unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             len_after,
@@ -3021,7 +3147,7 @@ mod tests {
         // Absent path (no cached writer, File::open NotFound) → idempotent Ok.
         let missing = plugin.file_path_for(pv, mk(10_000_000).timestamp);
         assert!(!missing.exists());
-        plugin.sync_partition_durable(&missing).unwrap();
+        plugin.sync_partition_durable(pv, &missing).unwrap();
     }
 
     #[test]

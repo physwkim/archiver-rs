@@ -1193,7 +1193,7 @@ async fn evict_writer_for_path_records_loss_when_dirty() {
     // ETL caller has just `remove_file`-d the path and now wants
     // to drop the cached writer.
     std::fs::remove_file(&path).unwrap();
-    assert!(plugin.evict_writer_for_path(&path));
+    assert!(plugin.evict_writer_for_path(pv, &path));
 
     // The loss was queued at evict time (before this flush); the
     // owner surfaces it via `take_loss_markers`.
@@ -1370,7 +1370,7 @@ async fn remove_moved_partition_deletes_non_live() {
     assert!(old.exists() && live.exists());
 
     assert!(
-        plugin.remove_moved_partition(&old).unwrap(),
+        plugin.remove_moved_partition(pv, &old).unwrap(),
         "non-live partition must be removable"
     );
     assert!(!old.exists(), "moved partition file must be gone");
@@ -1405,7 +1405,7 @@ async fn remove_moved_partition_refuses_dirty_live() {
     let path = plugin.file_path_for(pv, ts);
 
     assert!(
-        !plugin.remove_moved_partition(&path).unwrap(),
+        !plugin.remove_moved_partition(pv, &path).unwrap(),
         "a dirty live partition must NOT be deleted"
     );
     assert!(path.exists(), "refused partition file must remain on disk");
@@ -1440,7 +1440,7 @@ async fn remove_moved_partition_drops_clean_live_and_deletes() {
     let path = plugin.file_path_for(pv, ts);
 
     assert!(
-        plugin.remove_moved_partition(&path).unwrap(),
+        plugin.remove_moved_partition(pv, &path).unwrap(),
         "a clean (already-durable) live partition must be removable"
     );
     assert!(!path.exists(), "drained partition file must be gone");
