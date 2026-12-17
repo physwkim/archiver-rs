@@ -8,6 +8,7 @@ use epics_rs::base::server::snapshot::DbrClass;
 use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::CaError;
 use epics_rs::ca::client::{CaChannel, CaClient, ConnectionEvent};
+use epics_rs::ca::protocol::{DBE_ALARM, DBE_LOG};
 use epics_rs::pva::client_native::PvaClient;
 use epics_rs::pva::client_native::ops_v2::{MonitorConnEvent, MonitorEvent, MonitorEventMask};
 use epics_rs::pva::proto::ByteOrder;
@@ -32,6 +33,9 @@ const CA_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CA_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Bound on a scan-mode CA get.
 const CA_GET_TIMEOUT: Duration = Duration::from_secs(30);
+/// Every CA monitor asks for these events. Not `DBE_VALUE`: the IOC's
+/// ADEL, not MDEL, decides what is archived.
+const ARCHIVE_EVENTS: u16 = DBE_LOG | DBE_ALARM;
 /// Longest a caller of `ChannelManager::stop_and_finalize` waits for a
 /// PV's stop transition before it gets an error. The transition itself
 /// is not bounded: it sets the registry status when the PV's tasks
@@ -2394,7 +2398,7 @@ async fn monitor_loop(
         }
 
         // Subscribe.
-        let mut monitor = match channel.subscribe().await {
+        let mut monitor = match channel.subscribe_with_mask(0.0, ARCHIVE_EVENTS).await {
             Ok(m) => m,
             Err(e) => {
                 counters
@@ -3076,7 +3080,7 @@ async fn extra_field_monitor_body(
         // Cancel-aware subscribe attempt.
         tokio::select! {
             _ = parent_token.cancelled() => return,
-            sub = channel.subscribe() => {
+            sub = channel.subscribe_with_mask(0.0, ARCHIVE_EVENTS) => {
                 let mut monitor = match sub {
                     Ok(m) => m,
                     Err(e) => {

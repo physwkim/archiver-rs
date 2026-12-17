@@ -17,13 +17,16 @@ use archiver_core::retrieval::query::query_data;
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::traits::StoragePlugin;
-use archiver_core::types::{ArchDbType, ArchiverValue};
+use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 use archiver_engine::channel_manager::{
     ChannelManager, PvCountersSnapshot, PvSample, ShardedWritePoolConfig, WriteLoopConfig,
     run_sharded_write_pool,
 };
+use epics_rs::base::server::database::PvDatabase;
+use epics_rs::base::server::pv::ProcessVariable;
+use epics_rs::base::server::recgbl::EventMask;
 use epics_rs::base::server::records::waveform::WaveformRecord;
-use epics_rs::base::server::snapshot::DbrClass;
+use epics_rs::base::server::snapshot::{DbrClass, Snapshot};
 use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::client::{CaChannel, CaClient};
 use epics_rs::ca::server::CaServer;
@@ -790,5 +793,241 @@ async fn restart_with_a_registry_ahead_of_the_store_stores_the_current_value() {
     assert_eq!(c.events_stored, 1, "{c:?}");
 
     stop_restarted(PV, mgr2, pool2, pool2_shutdown).await;
+    s.finish().await;
+}
+
+/// A double the IOC reports with its own time and alarm.
+fn reading(value: f64, ts: SystemTime, severity: u16, status: u16) -> Snapshot {
+    Snapshot::new(EpicsValue::Double(value), status, severity, ts)
+}
+
+/// An in-process CA server of simple PVs whose value, alarm and time the
+/// test posts, with a manager and write pool archiving them to PlainPB.
+struct Ioc {
+    _dir: tempfile::TempDir,
+    storage: Arc<dyn StoragePlugin>,
+    mgr: Arc<ChannelManager>,
+    db: Arc<PvDatabase>,
+    pool: tokio::task::JoinHandle<()>,
+    pool_shutdown: tokio::sync::watch::Sender<bool>,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl Ioc {
+    async fn start(pvs: &[(&str, Snapshot)]) -> Self {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().join("sts"),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
+
+        common::loopback_env();
+        let server = CaServer::builder()
+            .port(0)
+            .build()
+            .await
+            .expect("in-process CA server");
+        let port = server.udp_port();
+        let db = server.database().clone();
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        let s = {
+            let (mgr, rx) = common::manager(registry.clone(), loopback(port), None).await;
+            let (pool_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let pool = tokio::spawn(run_sharded_write_pool(
+                storage.clone(),
+                registry,
+                rx,
+                shutdown_rx,
+                ShardedWritePoolConfig {
+                    shards: 1,
+                    per_shard_buffer: 1024,
+                    write_loop: WriteLoopConfig {
+                        flush_period: Duration::from_millis(300),
+                        ..Default::default()
+                    },
+                },
+            ));
+            Self {
+                _dir: dir,
+                storage,
+                mgr: Arc::new(mgr),
+                db,
+                pool,
+                pool_shutdown,
+                server_task,
+            }
+        };
+        for (pv, first) in pvs {
+            s.serve(pv, first.clone());
+        }
+        s
+    }
+
+    /// Serve `pv` with `first` as its current value, alarm and time.
+    fn serve(&self, pv: &str, first: Snapshot) {
+        let served = ProcessVariable::new(pv, first.value.clone());
+        served.set_snapshot(first);
+        self.db.add_simple_pv(served).expect("serve PV");
+    }
+
+    /// Process `pv` with `snapshot`, posting it for the events in `mask`.
+    fn post(&self, pv: &str, snapshot: Snapshot, mask: EventMask) {
+        self.db
+            .find_pv(pv)
+            .expect("PV is served")
+            .set_snapshot_as(snapshot, mask);
+    }
+
+    async fn archive(&self, pv: &str, mode: SampleMode) {
+        self.mgr
+            .archive_pv(pv, &mode, Protocol::Ca)
+            .await
+            .expect("archive_pv over CA");
+    }
+
+    /// Every sample on disk for `pv`, in stream order.
+    async fn stored(&self, pv: &str) -> Vec<ArchiverSample> {
+        let now = SystemTime::now();
+        let mut stream = query_data(
+            &*self.storage,
+            pv,
+            now - Duration::from_secs(4 * 3600),
+            now + Duration::from_secs(3600),
+            None,
+        )
+        .await
+        .expect("query_data");
+        let mut got = Vec::new();
+        while let Some(e) = stream.next_event().expect("next_event") {
+            got.push(e);
+        }
+        got
+    }
+
+    /// Poll the disk until a sample of `pv` holds `value`.
+    async fn wait_stored(&self, pv: &str, value: f64) -> Vec<ArchiverSample> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = self.stored(pv).await;
+            if got
+                .iter()
+                .any(|s| s.value == ArchiverValue::ScalarDouble(value))
+            {
+                return got;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {value} on disk; have {:?}; counters {:?}",
+                values(&got),
+                counters(&self.mgr, pv)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn finish(self) {
+        self.pool_shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), self.pool)
+            .await
+            .expect("write pool exits on shutdown")
+            .unwrap();
+        self.server_task.abort();
+    }
+}
+
+fn values(samples: &[ArchiverSample]) -> Vec<f64> {
+    samples
+        .iter()
+        .map(|s| match s.value {
+            ArchiverValue::ScalarDouble(v) => v,
+            ref other => panic!("stored value is not a double: {other:?}"),
+        })
+        .collect()
+}
+
+/// The monitor selects DBE_LOG | DBE_ALARM, as Java's does
+/// (`EPICS_V3_PV.java:477-478`): an event the IOC posts for DBE_VALUE
+/// alone, a change inside ADEL, is not archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_posted_for_dbe_value_alone_is_not_archived() {
+    const PV: &str = "SMOKE:CA:ADEL";
+    let t0 = SystemTime::now();
+    let s = Ioc::start(&[(PV, reading(1.0, t0, 0, 0))]).await;
+    s.archive(PV, SampleMode::Monitor).await;
+    s.wait_stored(PV, 1.0).await;
+
+    let at = |secs| t0 + Duration::from_secs(secs);
+    s.post(PV, reading(2.0, at(1), 0, 0), EventMask::VALUE);
+    s.post(PV, reading(3.0, at(2), 0, 0), EventMask::LOG);
+    s.post(PV, reading(4.0, at(3), 0, 0), EventMask::ALARM);
+    let got = s.wait_stored(PV, 4.0).await;
+    assert_eq!(values(&got), [1.0, 3.0, 4.0]);
+
+    s.finish().await;
+}
+
+/// An archived field's monitor selects the same events: its DBE_VALUE
+/// post leaves the value attached to the PV's samples unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_field_ignores_its_dbe_value_events() {
+    const PV: &str = "SMOKE:CA:FIELDADEL";
+    const HIHI: &str = "SMOKE:CA:FIELDADEL.HIHI";
+    let t0 = SystemTime::now();
+    let s = Ioc::start(&[(PV, reading(1.0, t0, 0, 0)), (HIHI, reading(5.0, t0, 0, 0))]).await;
+    s.archive(PV, SampleMode::Monitor).await;
+    s.mgr
+        .update_archive_fields(PV, &["HIHI".to_string()])
+        .await
+        .unwrap();
+    let hihi = || s.mgr.extras_snapshot(PV).get("HIHI").cloned();
+    let wait_hihi = |want: &'static str| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while hihi().as_deref() != Some(want) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "HIHI never became {want}: {:?}",
+                hihi()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    wait_hihi("5").await;
+
+    s.post(
+        HIHI,
+        reading(6.0, t0 + Duration::from_secs(1), 0, 0),
+        EventMask::VALUE,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(hihi().as_deref(), Some("5"));
+    s.post(
+        HIHI,
+        reading(7.0, t0 + Duration::from_secs(2), 0, 0),
+        EventMask::LOG,
+    );
+    wait_hihi("7").await;
+
+    s.post(
+        PV,
+        reading(2.0, t0 + Duration::from_secs(3), 0, 0),
+        EventMask::LOG,
+    );
+    let got = s.wait_stored(PV, 2.0).await;
+    let last = got.last().unwrap();
+    assert!(
+        last.field_values
+            .contains(&("HIHI".to_string(), "7".to_string())),
+        "{:?}",
+        last.field_values
+    );
+
     s.finish().await;
 }
