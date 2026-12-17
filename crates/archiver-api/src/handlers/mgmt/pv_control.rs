@@ -365,6 +365,7 @@ pub async fn pause_archiving_pv(
     // forwarded rather than silently no-op'd.
     if has_multi_pv_chars(&params.pv) {
         let pvs = expand_pv_spec(&state, &params.pv).await;
+        let pvs = RealPvNames::resolve(&state, &pvs)?;
         return Ok(pause_pvs_bulk(&state, &headers, pvs).await);
     }
     let canonical = super::resolve_canonical(&state, &params.pv);
@@ -417,11 +418,42 @@ async fn expand_pv_spec(state: &AppState, spec: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// The names a bulk pause, resume or delete acts on: each requested name
+/// mapped to the real PV it denotes, as Java does before dispatching
+/// (BulkPauseResumeUtils.java:103-113, DeletePV.java:84-88).
+struct RealPvNames(Vec<String>);
+
+impl RealPvNames {
+    fn resolve(state: &AppState, requested: &[String]) -> Result<Self, ApiError> {
+        let aliases: std::collections::HashMap<String, String> = state
+            .pv_query
+            .all_aliases()
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        Ok(Self(
+            requested
+                .iter()
+                .map(|pv| {
+                    let pv = archiver_core::registry::normalize_pv_name(pv.trim());
+                    aliases.get(pv).cloned().unwrap_or_else(|| pv.to_string())
+                })
+                .filter(|pv| seen.insert(pv.clone()))
+                .collect(),
+        ))
+    }
+}
+
 /// Cluster-aware bulk pause used by both the GET-with-glob entry and
 /// the POST bulk handler. Routes through `route_pvs` so peer-owned PVs
 /// in the input are forwarded to their owning appliance instead of
 /// being silently no-op'd locally.
-async fn pause_pvs_bulk(state: &AppState, headers: &HeaderMap, pvs: Vec<String>) -> Response {
+async fn pause_pvs_bulk(
+    state: &AppState,
+    headers: &HeaderMap,
+    RealPvNames(pvs): RealPvNames,
+) -> Response {
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
     let (local_pvs, remote_batches) = super::route_pvs(state, &pvs, is_proxied).await;
     let mut results = Vec::with_capacity(pvs.len());
@@ -450,7 +482,11 @@ async fn pause_pvs_bulk(state: &AppState, headers: &HeaderMap, pvs: Vec<String>)
     axum::Json(results).into_response()
 }
 
-async fn resume_pvs_bulk(state: &AppState, headers: &HeaderMap, pvs: Vec<String>) -> Response {
+async fn resume_pvs_bulk(
+    state: &AppState,
+    headers: &HeaderMap,
+    RealPvNames(pvs): RealPvNames,
+) -> Response {
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
     let (local_pvs, remote_batches) = super::route_pvs(state, &pvs, is_proxied).await;
     let mut results = Vec::with_capacity(pvs.len());
@@ -496,6 +532,7 @@ pub async fn resume_archiving_pv(
     // Java parity (289c603): glob/comma → cluster-aware bulk dispatch.
     if has_multi_pv_chars(&params.pv) {
         let pvs = expand_pv_spec(&state, &params.pv).await;
+        let pvs = RealPvNames::resolve(&state, &pvs)?;
         return Ok(resume_pvs_bulk(&state, &headers, pvs).await);
     }
     let canonical = super::resolve_canonical(&state, &params.pv);
@@ -520,7 +557,10 @@ pub async fn bulk_pause_archiving_pv(
     headers: HeaderMap,
     PvListInput(pvs): PvListInput,
 ) -> Response {
-    pause_pvs_bulk(&state, &headers, pvs).await
+    match RealPvNames::resolve(&state, &pvs) {
+        Ok(pvs) => pause_pvs_bulk(&state, &headers, pvs).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 pub async fn bulk_resume_archiving_pv(
@@ -528,7 +568,10 @@ pub async fn bulk_resume_archiving_pv(
     headers: HeaderMap,
     PvListInput(pvs): PvListInput,
 ) -> Response {
-    resume_pvs_bulk(&state, &headers, pvs).await
+    match RealPvNames::resolve(&state, &pvs) {
+        Ok(pvs) => resume_pvs_bulk(&state, &headers, pvs).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 // --- Delete PV ---
@@ -572,6 +615,10 @@ pub async fn bulk_delete_pv(
     Query(params): Query<DeletePvOptions>,
     PvListInput(pvs): PvListInput,
 ) -> Response {
+    let RealPvNames(pvs) = match RealPvNames::resolve(&state, &pvs) {
+        Ok(pvs) => pvs,
+        Err(e) => return e.into_response(),
+    };
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
     let (local_pvs, remote_batches) = route_pvs(&state, &pvs, is_proxied).await;
 

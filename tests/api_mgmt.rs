@@ -2435,3 +2435,59 @@ async fn test_put_pv_type_info_pauses_only_a_new_type_info() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_to_json(resp.into_body()).await["status"], "Paused");
 }
+
+#[tokio::test]
+async fn test_bulk_pause_resume_delete_act_on_the_alias_target() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let req = get_request("/mgmt/bpl/addAlias?pv=SIM:Sine&aliasname=DEV:Foo");
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let status = |pv: &str| reg.get_pv(pv).unwrap().map(|r| r.status);
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/pauseArchivingPV",
+            serde_json::json!(["DEV:Foo"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), Some(PvStatus::Paused));
+    assert_eq!(status("DEV:Foo"), Some(PvStatus::Alias));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/resumeArchivingPV",
+            serde_json::json!(["DEV:Foo"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), Some(PvStatus::Active));
+    assert_eq!(status("DEV:Foo"), Some(PvStatus::Alias));
+
+    let resp = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/pauseArchivingPV?pv=DEV:F*"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), Some(PvStatus::Paused));
+    assert_eq!(status("DEV:Foo"), Some(PvStatus::Alias));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/deletePV",
+            serde_json::json!(["DEV:Foo"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), None);
+    assert_eq!(status("DEV:Foo"), None);
+}
