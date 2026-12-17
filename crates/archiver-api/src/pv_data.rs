@@ -10,14 +10,13 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
 use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
+use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::EventStream;
 use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc};
 
 use crate::AppState;
 use crate::errors::ApiError;
 
-/// Default time range when no `from` parameter is specified (1 hour).
-const DEFAULT_TIME_RANGE_SECS: u64 = 3600;
 /// Maximum number of samples a single retrieval request can return.
 const MAX_RETRIEVAL_LIMIT: usize = 1_000_000;
 
@@ -133,10 +132,10 @@ async fn get_data_at_time(
     axum::extract::Query(p): axum::extract::Query<GetDataAtTimeParams>,
     crate::pv_input::PvListInput(pvs): crate::pv_input::PvListInput,
 ) -> Response {
-    let target =
-        p.at.as_deref()
-            .and_then(parse_iso8601)
-            .unwrap_or_else(SystemTime::now);
+    let target = match instant_or(p.at.as_deref(), SystemTime::now()) {
+        Ok(t) => t,
+        Err(e) => return ApiError::BadRequest(e).into_response(),
+    };
 
     let mut out = serde_json::Map::new();
 
@@ -297,24 +296,6 @@ struct JsonSample {
     status: i32,
 }
 
-fn parse_iso8601(s: &str) -> Option<SystemTime> {
-    // Try RFC3339 first, then common ISO8601 variants.
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt.and_utc().into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt.and_utc().into());
-    }
-    // Handle nanosecond-precision timestamps like %Y-%m-%dT%H:%M:%S.%fZ
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ") {
-        return Some(dt.and_utc().into());
-    }
-    None
-}
-
 /// Parse PV specification: optionally "postprocessor(pvname)" or just "pvname".
 fn parse_pv_spec(spec: &str) -> (String, Option<String>) {
     if let Some(paren_pos) = spec.find('(')
@@ -451,16 +432,12 @@ async fn fetch_peer_raw_stream(
     Ok(Box::new(reader))
 }
 
-/// Parse and validate common retrieval parameters.
-fn parse_retrieval_params(params: &GetDataParams) -> RetrievalParams {
+/// Parse and validate common retrieval parameters; the reason when the
+/// window is not one.
+fn parse_retrieval_params(params: &GetDataParams) -> Result<RetrievalParams, ApiError> {
     let (pv_name, pp_spec) = parse_pv_spec(&params.pv);
-    let now = SystemTime::now();
-    let start = params
-        .from
-        .as_deref()
-        .and_then(parse_iso8601)
-        .unwrap_or(now - std::time::Duration::from_secs(DEFAULT_TIME_RANGE_SECS));
-    let end = params.to.as_deref().and_then(parse_iso8601).unwrap_or(now);
+    let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())
+        .map_err(ApiError::BadRequest)?;
     let limit = Some(
         params
             .limit
@@ -476,7 +453,7 @@ fn parse_retrieval_params(params: &GetDataParams) -> RetrievalParams {
     // a protocol-qualified name resolves to the bare-name registry entry.
     // The original requested name is preserved for response echo.
     let lookup_name = archiver_core::registry::normalize_pv_name(&pv_name).to_string();
-    RetrievalParams {
+    Ok(RetrievalParams {
         requested_name: pv_name,
         pv_name: lookup_name,
         pp_spec,
@@ -484,7 +461,7 @@ fn parse_retrieval_params(params: &GetDataParams) -> RetrievalParams {
         start,
         end,
         limit,
-    }
+    })
 }
 
 /// Resolve the post-processor for a retrieval request.
@@ -637,7 +614,10 @@ async fn get_data_json(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    let mut rp = parse_retrieval_params(&params);
+    let mut rp = match parse_retrieval_params(&params) {
+        Ok(rp) => rp,
+        Err(e) => return e.into_response(),
+    };
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
 
     if let Some(resp) =
@@ -741,7 +721,10 @@ async fn get_data_csv(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    let mut rp = parse_retrieval_params(&params);
+    let mut rp = match parse_retrieval_params(&params) {
+        Ok(rp) => rp,
+        Err(e) => return e.into_response(),
+    };
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
 
     if let Some(resp) =
@@ -870,7 +853,10 @@ async fn get_data_raw(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    let mut rp = parse_retrieval_params(&params);
+    let mut rp = match parse_retrieval_params(&params) {
+        Ok(rp) => rp,
+        Err(e) => return e.into_response(),
+    };
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
 
     if let Some(resp) =

@@ -25,9 +25,8 @@
 //!   by Phoebus DataBrowser to populate gauges.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use chrono::DateTime;
 use epics_rs::pva::nt::NTTable;
 use epics_rs::pva::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_rs::pva::server_native::{
@@ -35,6 +34,7 @@ use epics_rs::pva::server_native::{
 };
 
 use archiver_core::retrieval::query::{Leading, parse_post_processor, query_data, sample_at};
+use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, ArchiverValue};
 
@@ -187,22 +187,7 @@ fn run_get_data_rpc(
     }
     let canonical = pv_query.canonical_name(&pv_in).unwrap_or(pv_in.clone());
 
-    // Empty `from`/`to` fall back to defaults; non-empty unparseable strings
-    // are an error so client bugs surface instead of silently being mapped
-    // to "last hour". Cap echoed user input so a malicious 1MB payload
-    // doesn't translate into a 1MB error response.
-    let start = if from.is_empty() {
-        SystemTime::now() - Duration::from_secs(3600)
-    } else {
-        parse_iso8601(&from)
-            .ok_or_else(|| format!("invalid 'from' timestamp: {}", truncate_for_error(&from)))?
-    };
-    let end = if to.is_empty() {
-        SystemTime::now()
-    } else {
-        parse_iso8601(&to)
-            .ok_or_else(|| format!("invalid 'to' timestamp: {}", truncate_for_error(&to)))?
-    };
+    let (start, end) = request_window(Some(&from), Some(&to))?;
 
     let post = processing.as_deref().and_then(parse_post_processor);
 
@@ -224,12 +209,7 @@ fn run_get_data_at_time_rpc(
         return Err("pv field is required".to_string());
     }
     let canonical = pv_query.canonical_name(&pv_in).unwrap_or(pv_in.clone());
-    let target = if at.is_empty() {
-        SystemTime::now()
-    } else {
-        parse_iso8601(&at)
-            .ok_or_else(|| format!("invalid 'at' timestamp: {}", truncate_for_error(&at)))?
-    };
+    let target = instant_or(Some(&at), SystemTime::now())?;
 
     let sample_opt = tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(sample_at(storage.as_ref(), &canonical, target))
@@ -346,40 +326,6 @@ fn sample_to_double(v: &ArchiverValue) -> f64 {
     }
 }
 
-/// Truncate a user-provided string for inclusion in an error response. ISO
-/// 8601 is at most ~30 chars; 64 leaves headroom while bounding response
-/// size when the client sends garbage.
-fn truncate_for_error(s: &str) -> String {
-    const MAX: usize = 64;
-    if s.len() <= MAX {
-        return s.to_string();
-    }
-    let mut end = MAX;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
-fn parse_iso8601(s: &str) -> Option<SystemTime> {
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt.and_utc().into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt.and_utc().into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ") {
-        return Some(dt.and_utc().into());
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,7 +416,8 @@ mod tests {
         root.fields.push(("query".into(), PvField::Structure(q)));
         let req = PvField::Structure(root);
 
-        let (_desc, value) = run_get_data_rpc(&storage, pv_query.as_ref(), req).expect("rpc ok");
+        let (_desc, value) =
+            run_get_data_rpc(&storage, pv_query.as_ref(), req.clone()).expect("rpc ok");
 
         let PvField::Structure(resp) = value else {
             panic!("expected struct");
@@ -519,5 +466,18 @@ mod tests {
         } else {
             panic!("expected double values");
         }
+
+        // The same window backwards is refused.
+        let PvField::Structure(mut backwards) = req else {
+            unreachable!()
+        };
+        let Some((_, PvField::Structure(query))) = backwards.fields.first_mut() else {
+            unreachable!()
+        };
+        let (from, to) = (query.fields[1].1.clone(), query.fields[2].1.clone());
+        query.fields[1].1 = to;
+        query.fields[2].1 = from;
+        let refused = run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(backwards));
+        assert!(refused.is_err());
     }
 }

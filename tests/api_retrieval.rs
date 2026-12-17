@@ -216,11 +216,11 @@ async fn test_get_data_raw_basic() {
 #[tokio::test]
 async fn test_get_data_json_iso_formats() {
     let (app, start, end, _dir) = build_retrieval_app().await;
-    // Test with space-separated ISO format.
+    // An offset instead of `Z`, no fraction.
     let dt_start = chrono::DateTime::<chrono::Utc>::from(start - Duration::from_secs(1));
     let dt_end = chrono::DateTime::<chrono::Utc>::from(end + Duration::from_secs(1));
-    let from = dt_start.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let to = dt_end.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let from = dt_start.format("%Y-%m-%dT%H:%M:%S%%2B00:00").to_string();
+    let to = dt_end.format("%Y-%m-%dT%H:%M:%S%%2B00:00").to_string();
     let uri = format!("/retrieval/data/getData.json?pv=SIM:Sine&from={from}&to={to}");
 
     let resp = app.oneshot(get_request(&uri)).await.unwrap();
@@ -629,6 +629,39 @@ async fn test_get_data_at_time_takes_the_sample_at_at() {
     let secs = chrono::DateTime::<chrono::Utc>::from(on_day(10, 0, 10)).timestamp();
     assert_eq!(json["T:At"]["secs"].as_i64(), Some(secs));
     assert_eq!(json["T:At"]["val"].as_f64(), Some(1.0));
+}
+
+/// A time that does not parse, or a `to` before `from`, is a bad request
+/// (DataRetrievalServlet.getRequestTimes, l.690-713), never a default
+/// window in its place.
+#[tokio::test]
+async fn test_get_data_refuses_a_window_it_cannot_read() {
+    let (app, start, end, _dir) = build_retrieval_app().await;
+    let from = to_rfc3339(start);
+    let to = to_rfc3339(end);
+    let naive = chrono::DateTime::<chrono::Utc>::from(start)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    for query in [
+        format!("from=yesterday&to={to}"),
+        format!("from={from}&to=now"),
+        format!("from={naive}&to={to}"),
+        format!("from={to}&to={from}"),
+    ] {
+        for format in ["json", "csv", "raw"] {
+            let uri = format!("/retrieval/data/getData.{format}?pv=SIM:Sine&{query}");
+            let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+    let req = Request::builder()
+        .method("POST")
+        .uri("/retrieval/data/getDataAtTime?at=noon")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["SIM:Sine"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 // --- Binary search / open_seeked tests ---
