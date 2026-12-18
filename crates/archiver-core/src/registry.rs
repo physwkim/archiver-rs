@@ -294,7 +294,7 @@ impl SampleMode {
             );
         }
         Ok(Self::Scan {
-            period_secs: period_secs.max(MIN_SCAN_PERIOD_SECS),
+            period_secs: period,
         })
     }
 
