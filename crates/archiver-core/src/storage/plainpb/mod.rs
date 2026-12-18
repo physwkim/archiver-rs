@@ -2288,12 +2288,11 @@ impl PlainPbStoragePlugin {
 /// original intact and at most a stray temp file (not a `.pb`, so no
 /// listing sees it; the next attempt truncates it). Returns `false`
 /// when the partition already holds `new_type`.
-fn convert_partition_file(
-    path: &Path,
-    pv: &str,
-    new_type: ArchDbType,
-    fsync: bool,
-) -> anyhow::Result<bool> {
+///
+/// Synced whatever `fsync_on_flush` says: the rename replaces history
+/// already stored, not recent samples, and the registry takes the new
+/// type once this returns.
+fn convert_partition_file(path: &Path, pv: &str, new_type: ArchDbType) -> anyhow::Result<bool> {
     let mut reader = PbFileReader::open(path)?;
     let desc = reader.description().clone();
     if desc.db_type == new_type {
@@ -2323,10 +2322,7 @@ fn convert_partition_file(
             frame.push(codec::NEWLINE);
             out.write_all(&frame)?;
         }
-        let file = out.into_inner().map_err(|e| e.into_error())?;
-        if fsync {
-            file.sync_all()?;
-        }
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         Ok(())
     };
     if let Err(e) = write() {
@@ -2334,7 +2330,7 @@ fn convert_partition_file(
         return Err(e.context(format!("converting {path:?} to {new_type:?}")));
     }
     std::fs::rename(&tmp, path)?;
-    if fsync && let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent() {
         PlainPbStoragePlugin::sync_dir(parent)?;
     }
     Ok(true)
@@ -2755,11 +2751,9 @@ impl StoragePlugin for PlainPbStoragePlugin {
         let mut converted = 0u64;
         for path in files {
             let pv = pv.to_string();
-            let fsync = self.fsync_on_flush;
-            let rewritten = tokio::task::spawn_blocking(move || {
-                convert_partition_file(&path, &pv, new_type, fsync)
-            })
-            .await??;
+            let rewritten =
+                tokio::task::spawn_blocking(move || convert_partition_file(&path, &pv, new_type))
+                    .await??;
             if rewritten {
                 converted += 1;
             }
