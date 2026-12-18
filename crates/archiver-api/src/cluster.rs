@@ -41,7 +41,7 @@ pub enum PeerLookup {
 /// have it is unreachable" so the second case can surface as
 /// `Appliance Down` rather than the misleading `Not being archived`.
 pub enum RemoteStatusOutcome {
-    /// A peer claims it is archiving the PV (carrier).
+    /// A peer archives the PV or holds a request to: it claims it.
     Found(serde_json::Value),
     /// All peers responded and none of them archive the PV.
     NotArchived,
@@ -155,8 +155,9 @@ impl ClusterClient {
             drop(entry);
             self.pv_cache.remove(pv);
         }
-        match self.probe_peers(pv).await {
-            PeerProbe::Found(peer, _) => {
+        let probe = self.probe_peers(pv).await;
+        match probe.archived {
+            Some((peer, _)) => {
                 let peer = &self.peers[peer];
                 self.pv_cache.insert(
                     pv.to_string(),
@@ -171,8 +172,8 @@ impl ClusterClient {
                     mgmt_url: peer.mgmt_url.clone(),
                 })
             }
-            PeerProbe::NotArchived => PeerLookup::NotArchived,
-            PeerProbe::Unreachable => PeerLookup::Unknown,
+            None if probe.unreachable => PeerLookup::Unknown,
+            None => PeerLookup::NotArchived,
         }
     }
 
@@ -498,16 +499,19 @@ impl ClusterClient {
     /// negative ("no peer is archiving this PV") from the case where at
     /// least one peer was unreachable. Java parity (c2d9f9e).
     pub async fn remote_pv_status_detailed(&self, pv: &str) -> RemoteStatusOutcome {
-        match self.probe_peers(pv).await {
-            PeerProbe::Found(_, status) => RemoteStatusOutcome::Found(status),
-            PeerProbe::NotArchived => RemoteStatusOutcome::NotArchived,
-            PeerProbe::Unreachable => RemoteStatusOutcome::ApplianceDown,
+        let probe = self.probe_peers(pv).await;
+        match (probe.archived, probe.requested) {
+            (Some((_, status)), _) | (None, Some(status)) => RemoteStatusOutcome::Found(status),
+            (None, None) if probe.unreachable => RemoteStatusOutcome::ApplianceDown,
+            (None, None) => RemoteStatusOutcome::NotArchived,
         }
     }
 
-    /// Ask every peer's getPVStatus about `pv`. Any status but "Not being
-    /// archived" names the owner, paused or not; a peer that fails or
-    /// answers without a status leaves the answer unknown.
+    /// Ask every peer's getPVStatus about `pv`. "Initial sampling" is a
+    /// request the peer holds: it claims the PV but holds no data yet. Any
+    /// other status but "Not being archived" names the owner, paused or
+    /// not; a peer that fails or answers without a status leaves the
+    /// answer unknown.
     async fn probe_peers(&self, pv: &str) -> PeerProbe {
         use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -524,45 +528,54 @@ impl ClusterClient {
                 let req = self.peer_get(&peer.mgmt_url, &url);
                 async move {
                     let Ok(resp) = req.send().await else {
-                        return PeerProbe::Unreachable;
+                        return PeerAnswer::Unreachable;
                     };
                     if !resp.status().is_success() {
-                        return PeerProbe::Unreachable;
+                        return PeerAnswer::Unreachable;
                     }
                     let Ok(body) = resp.json::<serde_json::Value>().await else {
-                        return PeerProbe::Unreachable;
+                        return PeerAnswer::Unreachable;
                     };
                     match body.get("status").and_then(|s| s.as_str()) {
-                        Some("Not being archived") => PeerProbe::NotArchived,
-                        Some(_) => PeerProbe::Found(i, body),
-                        None => PeerProbe::Unreachable,
+                        Some("Not being archived") => PeerAnswer::NotArchived,
+                        Some("Initial sampling") => PeerAnswer::Requested(body),
+                        Some(_) => PeerAnswer::Archived(i, body),
+                        None => PeerAnswer::Unreachable,
                     }
                 }
             })
             .collect();
 
-        // The first peer that claims the PV answers; a dead peer must not
-        // hold up a carrier that already replied.
-        let mut any_unreachable = false;
+        // The first peer that archives the PV answers; a dead peer must
+        // not hold up a carrier that already replied.
+        let mut probe = PeerProbe::default();
         while let Some(r) = probes.next().await {
             match r {
-                found @ PeerProbe::Found(..) => return found,
-                PeerProbe::NotArchived => {}
-                PeerProbe::Unreachable => any_unreachable = true,
+                PeerAnswer::Archived(i, body) => {
+                    probe.archived = Some((i, body));
+                    return probe;
+                }
+                PeerAnswer::Requested(body) => probe.requested = Some(body),
+                PeerAnswer::NotArchived => {}
+                PeerAnswer::Unreachable => probe.unreachable = true,
             }
         }
-        if any_unreachable {
-            PeerProbe::Unreachable
-        } else {
-            PeerProbe::NotArchived
-        }
+        probe
     }
 }
 
-enum PeerProbe {
-    Found(usize, serde_json::Value),
+enum PeerAnswer {
+    Archived(usize, serde_json::Value),
+    Requested(serde_json::Value),
     NotArchived,
     Unreachable,
+}
+
+#[derive(Default)]
+struct PeerProbe {
+    archived: Option<(usize, serde_json::Value)>,
+    requested: Option<serde_json::Value>,
+    unreachable: bool,
 }
 
 /// Stream `resp`'s body and bail when accumulated bytes exceed `cap`.

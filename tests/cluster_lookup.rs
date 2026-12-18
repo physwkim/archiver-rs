@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-use archiver_api::cluster::{ClusterClient, PeerLookup};
+use archiver_api::cluster::{ClusterClient, PeerLookup, RemoteStatusOutcome};
 use archiver_core::config::{ApplianceIdentity, ClusterConfig, PeerConfig};
 
 /// A peer whose getPVStatus always gives `answer`.
@@ -77,5 +77,23 @@ async fn every_peer_saying_no_means_not_archived() {
     assert!(matches!(
         cluster.locate_pv("X").await,
         PeerLookup::NotArchived
+    ));
+}
+
+/// A peer that holds only a request for the PV claims it, so no other
+/// appliance archives it too, but holds no data to route a client to.
+#[tokio::test]
+async fn a_requested_pv_is_claimed_but_has_no_owner() {
+    let requested = peer(|| status("Initial sampling")).await;
+    let other = peer(|| status("Not being archived")).await;
+    let cluster = client(&[requested, other]);
+
+    assert!(matches!(
+        cluster.locate_pv("X").await,
+        PeerLookup::NotArchived
+    ));
+    assert!(matches!(
+        cluster.remote_pv_status_detailed("X").await,
+        RemoteStatusOutcome::Found(_)
     ));
 }
