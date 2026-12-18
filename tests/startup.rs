@@ -45,8 +45,16 @@ fn register_paused(registry: &PvRegistry, pv: &str) {
 /// Starts the archiver on `dir`, with `extra` appended to its config,
 /// and returns it with its log lines.
 fn start(dir: &Path, extra: &str) -> (Child, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    start_with(dir, &(config(dir) + extra))
+}
+
+/// Starts the archiver on `dir` with the config `text`.
+fn start_with(
+    dir: &Path,
+    text: &str,
+) -> (Child, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
     let config_path = dir.join("archiver.toml");
-    std::fs::write(&config_path, config(dir) + extra).unwrap();
+    std::fs::write(&config_path, text).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_epics-archiver"))
         .arg(&config_path)
         .env("RUST_LOG", "info")
@@ -167,6 +175,25 @@ fn startup_refuses_a_policy_file_it_cannot_read_fully() {
     assert!(!listening, "archiver started; log:\n{}", log.join("\n"));
     assert!(
         log.iter().any(|l| l.contains("policy file")),
+        "log:\n{}",
+        log.join("\n")
+    );
+}
+
+/// An archiver that cannot listen still drains its write pool before it
+/// exits, as on a signal.
+#[test]
+fn a_port_in_use_still_drains_the_write_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let text = config(dir.path()).replace("listen_port = 0", &format!("listen_port = {port}"));
+    let (mut child, rx, reader) = start_with(dir.path(), &text);
+    let (listening, log) = run_until_exit_or_listening(&mut child, &rx);
+    reader.join().unwrap();
+    assert!(!listening, "archiver listened; log:\n{}", log.join("\n"));
+    assert!(
+        log.iter().any(|l| l.contains("Flush owner exiting")),
         "log:\n{}",
         log.join("\n")
     );

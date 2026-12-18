@@ -413,6 +413,58 @@ async fn main() -> anyhow::Result<()> {
         etl_chain,
         reassign_appliance_enabled,
     };
+    // Stop the sample producers before the write pool is told to drain,
+    // so the queue tail it moves to disk is the whole tail.
+    let begin_shutdown = {
+        let producers = channel_mgr.clone();
+        let shutdown_tx = shutdown_tx.clone();
+        let producer_stop_timeout = Duration::from_secs(10);
+        move || async move {
+            if tokio::time::timeout(producer_stop_timeout, producers.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    timeout = ?producer_stop_timeout,
+                    "PV tasks did not stop in time; draining the write pool anyway"
+                );
+            }
+            let _ = shutdown_tx.send(true);
+        }
+    };
+    // Every exit from here on drains the write pool, a serving error too:
+    // its queued samples and their timestamps reach the disk.
+    let served = serve(
+        config,
+        app_state,
+        termination,
+        &supervisor,
+        begin_shutdown.clone(),
+    )
+    .await;
+    if let Err(e) = &served {
+        tracing::error!("REST API stopped: {e:#}");
+        begin_shutdown().await;
+    }
+    let stopped = supervisor.shutdown(write_pool_shutdown_budget).await;
+    served?;
+    stopped?;
+    info!("Archiver stopped");
+    Ok(())
+}
+
+/// Serve the REST API, and the PVA retrieval server if configured, until
+/// a signal or the supervisor asks to stop; then `begin_shutdown`.
+async fn serve<F>(
+    config: ArchiverConfig,
+    app_state: AppState,
+    termination: Termination,
+    supervisor: &RuntimeSupervisor,
+    begin_shutdown: impl FnOnce() -> F + Send + 'static,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
     // Optional PVA retrieval RPC server. Starts before the HTTP listener
     // so a startup failure surfaces while logs are still attached. The
     // server keeps running concurrently for the lifetime of the process.
@@ -443,8 +495,6 @@ async fn main() -> anyhow::Result<()> {
     // Graceful-shutdown trigger for the HTTP server: the OS signal, or
     // the supervisor flipping the watch because a critical task died.
     let supervisor_shutdown = supervisor.shutdown_requested();
-    let producers = channel_mgr.clone();
-    let producer_stop_timeout = Duration::from_secs(10);
     let shutdown_signal = async move {
         tokio::select! {
             signal = termination.wait() => info!(signal, "Shutdown signal received"),
@@ -452,18 +502,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::warn!("Shutdown requested by the supervisor");
             }
         }
-        // Stop the sample producers before the write pool is told to
-        // drain, so the queue tail it moves to disk is the whole tail.
-        if tokio::time::timeout(producer_stop_timeout, producers.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                timeout = ?producer_stop_timeout,
-                "PV tasks did not stop in time; draining the write pool anyway"
-            );
-        }
-        let _ = shutdown_tx.send(true);
+        begin_shutdown().await;
     };
 
     // Serve with optional TLS.
@@ -499,8 +538,5 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal);
         server.await?;
     }
-
-    supervisor.shutdown(write_pool_shutdown_budget).await?;
-    info!("Archiver stopped");
     Ok(())
 }
