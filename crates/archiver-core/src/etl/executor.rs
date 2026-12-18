@@ -236,12 +236,15 @@ impl EtlExecutor {
             return Ok(runs);
         };
         for record in registry.all_records()? {
-            // Aliases hold no data of their own; a paused PV keeps its
-            // partitions in this tier until it resumes (Java parity 92db337).
-            if record.alias_for.is_some() || record.status == PvStatus::Paused {
+            // Aliases hold no data of their own.
+            if record.alias_for.is_some() {
                 continue;
             }
-            match self.run_pv(&record.pv_name, now).await {
+            // A paused PV keeps its partitions in this tier until it
+            // resumes (Java parity 92db337); a move of it begun before, or
+            // by a pause's consolidation, is finished.
+            let begun_only = record.status == PvStatus::Paused;
+            match self.run_pv(&record.pv_name, now, begun_only).await {
                 None => {
                     debug!(pv = record.pv_name, "ETL deferring: its files are busy");
                     runs.busy.push(record.pv_name);
@@ -265,13 +268,20 @@ impl EtlExecutor {
     /// the run goes on to the next PV; later runs skip the PV until that
     /// work ends. Only one PV is left at a time: on a dead mount every PV
     /// hangs, and leaving each would pile up blocking threads.
-    async fn run_pv(&self, pv: &str, now: SystemTime) -> Option<anyhow::Result<()>> {
+    async fn run_pv(
+        &self,
+        pv: &str,
+        now: SystemTime,
+        begun_only: bool,
+    ) -> Option<anyhow::Result<()>> {
         let wait = Duration::from_secs(self.period_secs);
         let held = self.pv_locks.lock_within(pv, wait).await?;
         let hold = held.mark();
         let (this, owned) = (self.mover(), pv.to_string());
         let mut work =
-            tokio::spawn(async move { Self::run_pv_owned(&this, &held, &owned, now).await });
+            tokio::spawn(
+                async move { Self::run_pv_owned(&this, &held, &owned, now, begun_only).await },
+            );
         let done = match tokio::time::timeout(wait, &mut work).await {
             Ok(done) => done,
             Err(_) => match self.left_running.clone().try_acquire_owned() {
@@ -297,12 +307,14 @@ impl EtlExecutor {
     }
 
     /// Reap the PV's orphan checkpoints, then select its movable
-    /// partitions in the source tier and move each.
+    /// partitions in the source tier and move each; with `begun_only`,
+    /// those whose move a run resumes.
     async fn run_pv_owned(
         this: &Mover,
         held: &PvFilesHeld,
         pv: &str,
         now: SystemTime,
+        begun_only: bool,
     ) -> anyhow::Result<()> {
         // Reap terminal orphan checkpoints before moving. A checkpoint whose
         // owning source has been deleted (a crash in the commit's
@@ -323,7 +335,11 @@ impl EtlExecutor {
         let (root, owned_pv) = (this.source.root_folder().to_path_buf(), pv.to_string());
         let (granularity, hold, gather) =
             (this.source.partition_granularity(), this.hold, this.gather);
+        let dest_root = this.dest.root_folder().to_path_buf();
         let selection = tokio::task::spawn_blocking(move || {
+            if begun_only {
+                return begun_moves(&root, &dest_root, &owned_pv);
+            }
             let files = list_pv_pb_files_pub(&root, &owned_pv)?;
             anyhow::Ok(select_movable(
                 &files,
@@ -445,28 +461,8 @@ impl EtlExecutor {
     pub async fn unfinished_moves(&self, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
         let (source, dest, pv) = (self.source.clone(), self.dest.clone(), pv.to_string());
         tokio::task::spawn_blocking(move || {
-            let (source_root, dest_root) = (source.root_folder(), dest.root_folder());
-            let present = |path: &Path| !matches!(path.try_exists(), Ok(false));
-            let mut unfinished = Vec::new();
-            for ckpt in list_pv_ckpt_files(dest_root, &pv)? {
-                let owner = match read_ckpt(&ckpt) {
-                    Ok(CkptRead::Valid(ck)) => owner_path(&ckpt, &ck.owner, source_root, dest_root),
-                    Ok(CkptRead::Absent | CkptRead::Torn) => continue,
-                    Err(_) => {
-                        unfinished.push(ckpt);
-                        continue;
-                    }
-                };
-                if present(&owner) {
-                    unfinished.push(ckpt);
-                }
-            }
-            for marker in list_pv_done_markers(source_root, &pv)? {
-                if present(&marker.with_extension("")) {
-                    unfinished.push(marker);
-                }
-            }
-            Ok(unfinished)
+            let moves = unfinished_moves(source.root_folder(), dest.root_folder(), &pv)?;
+            Ok(moves.into_iter().map(|(sidecar, _)| sidecar).collect())
         })
         .await?
     }
@@ -1254,6 +1250,56 @@ impl CkptState {
             _ => None,
         }
     }
+}
+
+/// `pv`'s moves from the tier at `source_root` into the one at
+/// `dest_root` that a run resumes, each as the sidecar naming it and its
+/// source partition: a dest checkpoint whose owner is present, or cannot
+/// be told gone, and a v0.4.0 `.etl_done` marker whose source is present.
+/// A checkpoint that cannot be read names no source.
+fn unfinished_moves(
+    source_root: &Path,
+    dest_root: &Path,
+    pv: &str,
+) -> anyhow::Result<Vec<(PathBuf, Option<PathBuf>)>> {
+    let present = |path: &Path| !matches!(path.try_exists(), Ok(false));
+    let mut unfinished = Vec::new();
+    for ckpt in list_pv_ckpt_files(dest_root, pv)? {
+        let owner = match read_ckpt(&ckpt) {
+            Ok(CkptRead::Valid(ck)) => owner_path(&ckpt, &ck.owner, source_root, dest_root),
+            Ok(CkptRead::Absent | CkptRead::Torn) => continue,
+            Err(_) => {
+                unfinished.push((ckpt, None));
+                continue;
+            }
+        };
+        if present(&owner) {
+            unfinished.push((ckpt, Some(owner)));
+        }
+    }
+    for marker in list_pv_done_markers(source_root, pv)? {
+        let source = marker.with_extension("");
+        if present(&source) {
+            unfinished.push((marker, Some(source)));
+        }
+    }
+    Ok(unfinished)
+}
+
+/// The partitions of `pv` whose move a run resumes, oldest first.
+fn begun_moves(source_root: &Path, dest_root: &Path, pv: &str) -> anyhow::Result<Selection> {
+    let mut selection = Selection::default();
+    for (sidecar, source) in unfinished_moves(source_root, dest_root, pv)? {
+        match source {
+            Some(source) => selection.movable.push(source),
+            None => selection
+                .unreadable
+                .push(format!("reading {}", sidecar.display())),
+        }
+    }
+    selection.movable.sort();
+    selection.movable.dedup();
+    Ok(selection)
 }
 
 /// Where a dest checkpoint's owner lives: the checkpoint's directory under
@@ -2223,6 +2269,42 @@ mod tests {
             n += 1;
         }
         n
+    }
+
+    /// A run finishes a paused PV's move begun before it paused, and moves
+    /// none of its other partitions, which stay until it resumes.
+    #[tokio::test]
+    async fn a_run_finishes_a_paused_pvs_begun_move_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let pv = "PAUSED:Pv";
+        let registry = registry_with(&[pv]);
+        registry.set_status(pv, PvStatus::Paused).unwrap();
+        let exec =
+            EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 0).with_pv_registry(registry);
+
+        let begun: Vec<_> = (0..5).map(|i| sample_at(BASE_SECS + i, i as f64)).collect();
+        let s_path = write_source_partition(&src, pv, &begun).await;
+        let later: Vec<_> = (0..5)
+            .map(|i| sample_at(BASE_SECS + 3600 + i, i as f64))
+            .collect();
+        let later_path = write_source_partition(&src, pv, &later).await;
+        let newest = [sample_at(BASE_SECS + 7200, 0.0)];
+        write_source_partition(&src, pv, &newest).await;
+        let d_path = dest.file_path_for(pv, begun[0].timestamp);
+        std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        let owner = s_path.file_name().unwrap().to_str().unwrap();
+        std::fs::write(&ckpt, ckpt_contents(CkptState::Copying, 0, owner, false)).unwrap();
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400);
+        exec.run_once(now).await.unwrap();
+
+        assert!(!s_path.exists(), "the begun move is finished");
+        assert!(!ckpt.exists());
+        assert_eq!(count_samples(&d_path), begun.len());
+        assert!(later_path.exists(), "a paused PV's partition stays");
     }
 
     #[tokio::test]
