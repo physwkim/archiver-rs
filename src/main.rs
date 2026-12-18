@@ -420,6 +420,7 @@ async fn main() -> anyhow::Result<()> {
         let source = archiver_api::pva::build_archiver_pva_source(
             app_state.storage.clone(),
             app_state.pv_query.clone(),
+            app_state.failover.clone(),
         );
         info!(
             tcp = pva_cfg.tcp_port,

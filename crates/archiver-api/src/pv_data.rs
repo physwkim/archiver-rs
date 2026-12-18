@@ -339,34 +339,55 @@ fn resolve_alias(state: &AppState, name: &str) -> String {
 }
 
 /// Build the EventStream for a retrieval request, applying failover merge if
-/// configured. The post-processor (if any) runs on the merged stream, so
-/// peer samples are summarised together with local ones rather than each
-/// side being summarised independently and then mixed.
+/// configured.
 async fn build_retrieval_stream(
     state: &AppState,
     rp: &RetrievalParams,
     post: Option<Box<dyn PostProcessor>>,
     headers: &HeaderMap,
 ) -> anyhow::Result<Box<dyn archiver_core::storage::traits::EventStream>> {
-    use archiver_core::retrieval::merge::MergedEventStream;
-    use archiver_core::retrieval::query::{query_data, up_to};
-
     // A peer's own failover fetch is answered from local storage alone;
     // two archivers naming each other as peers would fetch without end.
     let failover = state
         .failover
-        .as_ref()
+        .as_deref()
         .filter(|_| !headers.contains_key("X-Archiver-Failover"));
+    read_pv(
+        state.storage.as_ref(),
+        failover,
+        &rp.pv_name,
+        rp.start,
+        rp.end,
+        post,
+    )
+    .await
+}
+
+/// `pv`'s samples over `[start, end]`, merged with each `failover` peer's.
+/// The post-processor (if any) runs on the merged stream, so peer samples
+/// are summarised together with local ones rather than each side being
+/// summarised independently and then mixed.
+pub(crate) async fn read_pv(
+    storage: &dyn archiver_core::storage::traits::StoragePlugin,
+    failover: Option<&crate::FailoverState>,
+    pv: &str,
+    start: SystemTime,
+    end: SystemTime,
+    post: Option<Box<dyn PostProcessor>>,
+) -> anyhow::Result<Box<dyn archiver_core::storage::traits::EventStream>> {
+    use archiver_core::retrieval::merge::MergedEventStream;
+    use archiver_core::retrieval::query::{query_data, up_to};
+
     let Some(failover) = failover else {
-        return query_data(state.storage.as_ref(), &rp.pv_name, rp.start, rp.end, post).await;
+        return query_data(storage, pv, start, end, post).await;
     };
 
     // Fetch local + each peer as raw streams (no post-processing yet).
-    let local = query_data(state.storage.as_ref(), &rp.pv_name, rp.start, rp.end, None).await?;
+    let local = query_data(storage, pv, start, end, None).await?;
     let mut streams: Vec<Box<dyn archiver_core::storage::traits::EventStream>> = vec![local];
 
     for peer in &failover.peers {
-        match fetch_peer_raw_stream(peer, &rp.pv_name, rp.start, rp.end, failover.timeout).await {
+        match fetch_peer_raw_stream(peer, pv, start, end, failover.timeout).await {
             Ok(s) => {
                 streams.push(s);
                 metrics::counter!(
@@ -376,7 +397,7 @@ async fn build_retrieval_stream(
                 .increment(1);
             }
             Err(e) => {
-                tracing::warn!(peer, pv = rp.pv_name, "Failover peer fetch failed: {e}");
+                tracing::warn!(peer, pv, "Failover peer fetch failed: {e}");
                 metrics::counter!(
                     "archiver_failover_peer_fetch_total",
                     "result" => "error",
@@ -387,7 +408,7 @@ async fn build_retrieval_stream(
     }
 
     let desc = streams[0].description().clone();
-    let merged = up_to(Box::new(MergedEventStream::new(desc, streams)), rp.end);
+    let merged = up_to(Box::new(MergedEventStream::new(desc, streams)), end);
 
     Ok(match post {
         Some(pp) => pp.process(merged),

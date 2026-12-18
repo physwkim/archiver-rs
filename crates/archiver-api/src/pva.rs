@@ -34,21 +34,24 @@ use epics_rs::pva::server_native::{
     PvaServer, PvaServerConfig, SharedPV, SharedSource, run_pva_server,
 };
 
-use archiver_core::retrieval::query::{Leading, query_data, requested_post_processor, sample_at};
+use archiver_core::retrieval::query::{Leading, requested_post_processor, sample_at};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, ArchiverValue, epoch_parts};
 
+use crate::FailoverState;
 use crate::pv_data::requested_pv;
 use crate::services::traits::PvQueryRepository;
 
 /// Maximum samples a single PVA RPC call may return.
 const PVA_RPC_LIMIT: usize = 1_000_000;
 
-/// Build the `SharedSource` exposing both archiver RPC PVs.
+/// Build the `SharedSource` exposing both archiver RPC PVs. `getData`
+/// merges each `failover` peer's samples, as the HTTP one does.
 pub fn build_archiver_pva_source(
     storage: Arc<dyn StoragePlugin>,
     pv_query: Arc<dyn PvQueryRepository>,
+    failover: Option<Arc<FailoverState>>,
 ) -> Arc<SharedSource> {
     let source = Arc::new(SharedSource::new());
 
@@ -69,7 +72,7 @@ pub fn build_archiver_pva_source(
         let storage = storage.clone();
         let pv_query = pv_query.clone();
         pv.on_rpc(move |_pv, _req_desc, req_value| {
-            run_get_data_rpc(&storage, pv_query.as_ref(), req_value)
+            run_get_data_rpc(&storage, pv_query.as_ref(), failover.as_deref(), req_value)
         });
         source.add("archappl/getData", pv);
     }
@@ -169,11 +172,12 @@ fn nturi_query(req: &PvField) -> Option<&PvStructure> {
 }
 
 /// `archappl/getData` handler. Pulls pv/from/to/pp/usereduced out of the NTURI
-/// query, runs `query_data` synchronously inside a `block_in_place` so we
+/// query, reads the PV synchronously inside a `block_in_place` so we
 /// don't deadlock the runtime, and returns the columnar response.
 fn run_get_data_rpc(
     storage: &Arc<dyn StoragePlugin>,
     pv_query: &dyn PvQueryRepository,
+    failover: Option<&FailoverState>,
     req: PvField,
 ) -> Result<(FieldDesc, PvField), String> {
     let pv_in = query_string_field(&req, "pv");
@@ -191,8 +195,8 @@ fn run_get_data_rpc(
     let usereduced = query_string_field(&req, "usereduced");
     let post = requested_post_processor(pp.as_deref(), Some(&usereduced), start, end)?;
 
-    let samples =
-        collect_samples(storage, &canonical, start, end, post).map_err(|e| format!("{e}"))?;
+    let samples = collect_samples(storage, failover, &canonical, start, end, post)
+        .map_err(|e| format!("{e}"))?;
     Ok((response_table().build(), build_table_value(&samples)))
 }
 
@@ -233,16 +237,16 @@ fn canonical_name(pv_query: &dyn PvQueryRepository, pv: &str) -> String {
 /// it from the sync RPC handler without blocking a runtime worker.
 fn collect_samples(
     storage: &Arc<dyn StoragePlugin>,
+    failover: Option<&FailoverState>,
     pv: &str,
     start: SystemTime,
     end: SystemTime,
     post: Option<Box<dyn archiver_core::storage::traits::PostProcessor>>,
 ) -> anyhow::Result<Vec<ArchiverSample>> {
-    let storage = storage.clone();
-    let pv = pv.to_string();
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async move {
-            let mut stream = query_data(storage.as_ref(), &pv, start, end, post).await?;
+            let mut stream =
+                crate::pv_data::read_pv(storage.as_ref(), failover, pv, start, end, post).await?;
             let mut out = Vec::new();
             let mut leading = Leading::before(start);
             // A stream that fails ends the answer with what it gave, as
@@ -460,7 +464,7 @@ mod tests {
         let req = PvField::Structure(root);
 
         let (_desc, value) =
-            run_get_data_rpc(&storage, pv_query.as_ref(), req.clone()).expect("rpc ok");
+            run_get_data_rpc(&storage, pv_query.as_ref(), None, req.clone()).expect("rpc ok");
 
         let PvField::Structure(resp) = value else {
             panic!("expected struct");
@@ -520,8 +524,117 @@ mod tests {
         let (from, to) = (query.fields[1].1.clone(), query.fields[2].1.clone());
         query.fields[1].1 = to;
         query.fields[2].1 = from;
-        let refused = run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(backwards));
+        let refused = run_get_data_rpc(
+            &storage,
+            pv_query.as_ref(),
+            None,
+            PvField::Structure(backwards),
+        );
         assert!(refused.is_err());
+    }
+
+    /// `getData` merges a failover peer's samples, as the HTTP one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_merges_a_failover_peers_samples() {
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let at = |s: i64| SystemTime::from(year_start + chrono::Duration::seconds(s));
+        let store = |dir: &std::path::Path, samples: &[(i64, f64)]| {
+            let storage =
+                PlainPbStoragePlugin::new("sts", dir.to_path_buf(), PartitionGranularity::Year);
+            let samples: Vec<ArchiverSample> = samples
+                .iter()
+                .map(|&(s, v)| ArchiverSample::new(at(s), ArchiverValue::ScalarDouble(v)))
+                .collect();
+            async move {
+                for sample in &samples {
+                    storage
+                        .append_event_with_meta(
+                            "PV:Fo",
+                            ArchDbType::ScalarDouble,
+                            sample,
+                            &AppendMeta::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                storage.flush_writes().await.unwrap();
+                storage
+            }
+        };
+        let local_dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> =
+            Arc::new(store(local_dir.path(), &[(10, 1.0), (30, 3.0)]).await);
+        let peer_dir = tempfile::tempdir().unwrap();
+        store(peer_dir.path(), &[(20, 2.0)]).await;
+        let file = archiver_core::storage::plainpb::list_pv_pb_files_pub(peer_dir.path(), "PV:Fo")
+            .unwrap()
+            .remove(0);
+        let body = std::fs::read(file).unwrap();
+        let peer = axum::Router::new().route(
+            "/retrieval/data/getData.raw",
+            axum::routing::get(move || std::future::ready(body.clone())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let failover = FailoverState {
+            peers: vec![format!("http://{addr}/retrieval")],
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("PV:Fo", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+        let mut q = PvStructure::new("");
+        for (name, value) in [
+            ("pv", "PV:Fo".to_string()),
+            ("from", year_start.to_rfc3339()),
+            (
+                "to",
+                (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+            ),
+        ] {
+            q.fields.push((
+                name.into(),
+                PvField::Scalar(ScalarValue::String(value.into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        let (_, value) = run_get_data_rpc(
+            &storage,
+            &pv_query,
+            Some(&failover),
+            PvField::Structure(root),
+        )
+        .expect("rpc ok");
+        let PvField::Structure(resp) = value else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(table))) =
+            resp.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let Some((_, PvField::ScalarArray(column))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value column");
+        };
+        let values: Vec<f64> = column
+            .iter()
+            .map(|v| match v {
+                ScalarValue::Double(v) => *v,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(values, [1.0, 2.0, 3.0]);
     }
 
     /// A summary of a text PV answers no bins, as the HTTP one does.
@@ -576,8 +689,9 @@ mod tests {
         }
         let mut root = PvStructure::new("epics:nt/NTURI:1.0");
         root.fields.push(("query".into(), PvField::Structure(q)));
-        let (_, value) = run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(root))
-            .expect("rpc ok");
+        let (_, value) =
+            run_get_data_rpc(&storage, pv_query.as_ref(), None, PvField::Structure(root))
+                .expect("rpc ok");
         let PvField::Structure(resp) = value else {
             panic!("expected struct");
         };
@@ -652,7 +766,7 @@ mod tests {
             let mut root = PvStructure::new("epics:nt/NTURI:1.0");
             root.fields.push(("query".into(), PvField::Structure(q)));
             let (_, value) =
-                run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(root))
+                run_get_data_rpc(&storage, pv_query.as_ref(), None, PvField::Structure(root))
                     .expect("rpc ok");
             let PvField::Structure(resp) = value else {
                 panic!("expected struct");
@@ -697,7 +811,7 @@ mod tests {
         let mut root = PvStructure::new("epics:nt/NTURI:1.0");
         root.fields.push(("query".into(), PvField::Structure(q)));
         assert!(
-            run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(root)).is_err(),
+            run_get_data_rpc(&storage, pv_query.as_ref(), None, PvField::Structure(root)).is_err(),
             "optimized past an answer's most samples"
         );
         assert_eq!(values(&[("pv", "mean(PV:Test,60)")]), [2.0]);
