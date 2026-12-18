@@ -243,16 +243,18 @@ pub fn parse_post_processor(
 ) -> Result<Option<Box<dyn PostProcessor>>, String> {
     use crate::retrieval::postprocessors::{counts, last_sample, statistics};
     use std::num::IntErrorKind;
-    let (name, args) = match spec.split_once('_') {
-        Some((name, args)) => (name, Some(args)),
-        None => (spec, None),
+    let Some(&(_, found)) = POST_PROCESSORS
+        .iter()
+        .find(|(key, ..)| spec.starts_with(key))
+    else {
+        return Ok(None);
     };
-    match name {
-        "ncount" => return Ok(Some(Box::new(counts::NCountPostProcessor::new(start, end)))),
-        "optimized" | "firstSample" | "lastSample" => {}
-        name if statistics::Stat::from_name(name).is_some() => {}
-        _ => return Ok(None),
-    }
+    let binning = match found {
+        Found::NCount => return Ok(Some(Box::new(counts::NCountPostProcessor::new(start, end)))),
+        Found::Optimized(fill) => Err(fill),
+        Found::Binned(binning) => Ok(binning),
+    };
+    let args = spec.split_once('_').map(|(_, args)| args);
     // Java reads `split("_")[1]`, the argument before any further one.
     let arg = match args.map(|args| args.split('_').next().unwrap_or(args)) {
         None => None,
@@ -264,33 +266,90 @@ pub fn parse_post_processor(
             Err(_) => return Err(format!("{spec}: {arg:?} is not a number")),
         },
     };
-    if name == "optimized" {
-        let points = arg.unwrap_or(1000);
-        if points > MAX_OPTIMIZED_POINTS {
-            return Err(format!(
-                "{spec}: optimized bins a window in at most {MAX_OPTIMIZED_POINTS} points"
-            ));
+    let binning = match binning {
+        Ok(binning) => binning,
+        Err(fill) => {
+            let points = arg.unwrap_or(1000);
+            if points > MAX_OPTIMIZED_POINTS {
+                return Err(format!(
+                    "{spec}: optimized bins a window in at most {MAX_OPTIMIZED_POINTS} points"
+                ));
+            }
+            let optimized = statistics::Optimized::new(points, start, end);
+            return Ok(Some(match fill {
+                true => Box::new(optimized),
+                false => Box::new(optimized.without_fill()),
+            }));
         }
-        return Ok(Some(Box::new(statistics::Optimized::new(
-            points, start, end,
-        ))));
-    }
+    };
     if arg.is_some_and(|arg| arg > i32::MAX as u64) {
         return Ok(None);
     }
     let interval = arg.unwrap_or(DEFAULT_SUMMARIZING_INTERVAL_SECS);
-    Ok(match name {
-        "firstSample" => Some(Box::new(
-            crate::etl::decimation::FirstSampleDecimation::new(interval),
-        )),
-        "lastSample" => Some(Box::new(last_sample::LastSamplePostProcessor::new(
-            interval,
-        ))),
-        name => statistics::Stat::from_name(name).map(|stat| -> Box<dyn PostProcessor> {
-            Box::new(statistics::Summary::new(stat, interval, start, end))
-        }),
-    })
+    Ok(Some(match binning {
+        Binning::FirstSample => {
+            Box::new(crate::etl::decimation::FirstSampleDecimation::new(interval))
+        }
+        Binning::LastSample => Box::new(last_sample::LastSamplePostProcessor::new(interval)),
+        Binning::Summary(stat, fill) => {
+            let summary = statistics::Summary::new(stat, interval, start, end);
+            match fill {
+                true => Box::new(summary),
+                false => Box::new(summary.without_fill()),
+            }
+        }
+    }))
 }
+
+/// A post-processor; a `bool` says whether its empty bins are filled.
+#[derive(Clone, Copy)]
+enum Found {
+    NCount,
+    Optimized(bool),
+    Binned(Binning),
+}
+
+/// A post-processor over bins of an interval.
+#[derive(Clone, Copy)]
+enum Binning {
+    FirstSample,
+    LastSample,
+    Summary(crate::retrieval::postprocessors::statistics::Stat, bool),
+}
+
+/// The post-processors run here, in Java's registration order
+/// (PostProcessors.java:62-92), as `findPostProcessor` finds them: the
+/// first key the spec starts with. A `<name>Sample` key, registered
+/// before its `<name>`, leaves empty bins out. No other Java key is a
+/// prefix of one of these or the other way round. `rms` is this
+/// archiver's own.
+const POST_PROCESSORS: &[(&str, Found)] = {
+    use crate::retrieval::postprocessors::statistics::Stat::*;
+    use Binning::{FirstSample, LastSample, Summary};
+    use Found::{Binned, NCount, Optimized};
+    &[
+        ("firstSample", Binned(FirstSample)),
+        ("meanSample", Binned(Summary(Mean, false))),
+        ("mean", Binned(Summary(Mean, true))),
+        ("stdSample", Binned(Summary(Std, false))),
+        ("std", Binned(Summary(Std, true))),
+        ("medianSample", Binned(Summary(Median, false))),
+        ("median", Binned(Summary(Median, true))),
+        ("varianceSample", Binned(Summary(Variance, false))),
+        ("variance", Binned(Summary(Variance, true))),
+        ("lastSample", Binned(LastSample)),
+        ("maxSample", Binned(Summary(Max, false))),
+        ("max", Binned(Summary(Max, true))),
+        ("minSample", Binned(Summary(Min, false))),
+        ("min", Binned(Summary(Min, true))),
+        ("countSample", Binned(Summary(Count, false))),
+        ("count", Binned(Summary(Count, true))),
+        ("ncount", NCount),
+        ("optimizedSample", Optimized(false)),
+        ("optimized", Optimized(true)),
+        ("rms", Binned(Summary(Rms, true))),
+    ]
+};
 
 use chrono::Datelike;
 

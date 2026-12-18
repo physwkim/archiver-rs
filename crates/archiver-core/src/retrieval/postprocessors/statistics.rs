@@ -21,20 +21,6 @@ pub enum Stat {
 }
 
 impl Stat {
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "mean" => Self::Mean,
-            "max" => Self::Max,
-            "min" => Self::Min,
-            "std" => Self::Std,
-            "median" => Self::Median,
-            "variance" => Self::Variance,
-            "rms" => Self::Rms,
-            "count" => Self::Count,
-            _ => return None,
-        })
-    }
-
     fn name(self) -> &'static str {
         match self {
             Self::Mean => "mean",
@@ -61,6 +47,7 @@ pub struct Summary {
     interval_secs: u64,
     start: SystemTime,
     end: SystemTime,
+    fill: bool,
 }
 
 impl Summary {
@@ -70,6 +57,16 @@ impl Summary {
             interval_secs,
             start,
             end,
+            fill: true,
+        }
+    }
+
+    /// Java's `<stat>Sample` variant (`doNotInheritValuesFromPrevioisBins`):
+    /// an empty bin is left out, not filled.
+    pub fn without_fill(self) -> Self {
+        Self {
+            fill: false,
+            ..self
         }
     }
 }
@@ -102,11 +99,25 @@ pub struct Optimized {
     points: u64,
     start: SystemTime,
     end: SystemTime,
+    fill: bool,
 }
 
 impl Optimized {
     pub fn new(points: u64, start: SystemTime, end: SystemTime) -> Self {
-        Self { points, start, end }
+        Self {
+            points,
+            start,
+            end,
+            fill: true,
+        }
+    }
+
+    /// Java's `optimizedSample`: its mean's empty bins are left out.
+    pub fn without_fill(self) -> Self {
+        Self {
+            fill: false,
+            ..self
+        }
     }
 }
 
@@ -126,7 +137,10 @@ impl PostProcessor for Optimized {
     }
 
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
-        let mean = Summary::new(Stat::Mean, self.interval_secs(), self.start, self.end);
+        let mean = Summary {
+            fill: self.fill,
+            ..Summary::new(Stat::Mean, self.interval_secs(), self.start, self.end)
+        };
         Box::new(OptimizedStream {
             // The answer's type is known only once the window is read;
             // each sample carries its own.
@@ -312,6 +326,7 @@ impl EventStream for SummaryStream {
 struct Bins {
     stat: Stat,
     interval: u64,
+    fill: bool,
     first_bin: i64,
     last_bin: i64,
     open: Option<Bin>,
@@ -326,6 +341,7 @@ impl Bins {
         Self {
             stat: summary.stat,
             interval: summary.interval_secs,
+            fill: summary.fill,
             first_bin: bin_of(summary.start, summary.interval_secs),
             last_bin: bin_of(summary.end, summary.interval_secs),
             open: None,
@@ -396,7 +412,7 @@ impl Bins {
             None => return None,
         };
         let next = match &self.sent {
-            Some((num, held)) if num + 1 < bound => {
+            Some((num, held)) if self.fill && num + 1 < bound => {
                 let fill = match self.stat {
                     Stat::Count => BinValue {
                         value: 0.0,
@@ -794,6 +810,53 @@ mod tests {
         assert_eq!(values(Stat::Max, &[f64::NAN, 1.0]), 1.0);
         assert!(values(Stat::Mean, &[f64::NAN]).is_nan());
         assert_eq!(values(Stat::Count, &[f64::NAN]), 0.0);
+    }
+
+    /// Java's `<name>Sample` post-processors leave empty bins out where the
+    /// others repeat the bin before (`count` with 0); Java finds a name by
+    /// prefix, `<name>Sample` before `<name>`.
+    #[test]
+    fn a_sample_variant_leaves_empty_bins_out() {
+        let run = |spec: &str| {
+            let pp = crate::retrieval::query::parse_post_processor(spec, at(T0), at(T0 + 50))
+                .unwrap()
+                .expect(spec);
+            let mut stream = pp.process(Box::new(VecStream {
+                desc: desc(ArchDbType::ScalarDouble),
+                items: vec![sample(1, 2.0), sample(31, 4.0)].into_iter(),
+            }));
+            let mut out = Vec::new();
+            while let Some(s) = stream.next_event().unwrap() {
+                out.push((offset(s.timestamp), s.value.as_f64().unwrap()));
+            }
+            out
+        };
+        let filled = [
+            (5.0, 2.0),
+            (15.0, 2.0),
+            (25.0, 2.0),
+            (35.0, 4.0),
+            (45.0, 4.0),
+        ];
+        let filled = [&filled[..], &[(55.0, 4.0)]].concat();
+        assert_eq!(run("mean_10"), filled);
+        assert_eq!(run("meanly_10"), filled);
+        assert_eq!(run("meanSample_10"), [(5.0, 2.0), (35.0, 4.0)]);
+        assert_eq!(run("meanSamples_10"), [(5.0, 2.0), (35.0, 4.0)]);
+        assert_eq!(
+            run("count_10"),
+            [
+                (5.0, 1.0),
+                (15.0, 0.0),
+                (25.0, 0.0),
+                (35.0, 1.0),
+                (45.0, 0.0),
+                (55.0, 0.0)
+            ]
+        );
+        assert_eq!(run("countSample_10"), [(5.0, 1.0), (35.0, 1.0)]);
+        assert_eq!(run("optimized_1"), [(25.0, 3.0), (75.0, 3.0)]);
+        assert_eq!(run("optimizedSample_1"), [(25.0, 3.0)]);
     }
 
     /// T0 is 20 s past a minute: 60 s bins start at T0 - 20, T0 + 40, ...
