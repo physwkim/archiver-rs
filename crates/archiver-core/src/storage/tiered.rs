@@ -306,12 +306,19 @@ impl StoragePlugin for TieredStorage {
         Ok(all)
     }
 
-    fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
+    async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
         let mut all = Vec::with_capacity(3);
-        all.extend(self.sts.appliance_metrics()?);
-        all.extend(self.mts.appliance_metrics()?);
-        all.extend(self.lts.appliance_metrics()?);
+        all.extend(self.sts.appliance_metrics().await?);
+        all.extend(self.mts.appliance_metrics().await?);
+        all.extend(self.lts.appliance_metrics().await?);
         Ok(all)
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        let mut all = self.sts.store_roots();
+        all.extend(self.mts.store_roots());
+        all.extend(self.lts.store_roots());
+        all
     }
 
     async fn rename_pv(&self, from: &str, to: &str) -> anyhow::Result<u64> {

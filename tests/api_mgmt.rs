@@ -3056,6 +3056,102 @@ async fn test_storage_metrics_for_appliance() {
     }
 }
 
+/// A store whose full walk must not run: the storage report reads only
+/// each store's root.
+struct NoWalkStorage(PlainPbStoragePlugin);
+
+#[async_trait::async_trait]
+impl archiver_core::storage::traits::StoragePlugin for NoWalkStorage {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn partition_granularity(&self) -> PartitionGranularity {
+        self.0.partition_granularity()
+    }
+
+    async fn append_event(
+        &self,
+        pv: &str,
+        dbr_type: archiver_core::types::ArchDbType,
+        sample: &archiver_core::types::ArchiverSample,
+    ) -> anyhow::Result<()> {
+        self.0.append_event(pv, dbr_type, sample).await
+    }
+
+    async fn get_data(
+        &self,
+        pv: &str,
+        start: SystemTime,
+        end: SystemTime,
+    ) -> anyhow::Result<Vec<Box<dyn archiver_core::storage::traits::EventStream>>> {
+        self.0.get_data(pv, start, end).await
+    }
+
+    async fn get_last_known_event(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Option<archiver_core::types::ArchiverSample>> {
+        self.0.get_last_known_event(pv).await
+    }
+
+    fn stores_for_pv(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        self.0.stores_for_pv(pv)
+    }
+
+    async fn appliance_metrics(
+        &self,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        panic!("the storage report walked every data file")
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.0.store_roots()
+    }
+}
+
+/// getStorageMetricsForAppliance reads each store's filesystem without
+/// walking the store's data files, as Java asks only the filesystem.
+#[tokio::test]
+async fn test_storage_metrics_for_appliance_walks_no_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let engine = Arc::new(archiver_api::services::fakes::FakeArchiverControl::new());
+    let state = AppState {
+        storage: Arc::new(NoWalkStorage(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Hour,
+        ))),
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: engine.clone(),
+        archiver_cmd: engine,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getStorageMetricsForAppliance"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stores = body_to_json(resp.into_body()).await;
+    assert_eq!(stores[0]["name"], "sts", "{stores}");
+    assert!(stores[0]["total_space"].is_string(), "{stores}");
+}
+
 /// getETLFailures lists, for each ETL step, the PVs whose latest run
 /// failed, readable without a key.
 #[cfg(unix)]

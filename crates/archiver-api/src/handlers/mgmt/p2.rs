@@ -876,7 +876,7 @@ pub async fn named_flags_set(Query(p): Query<NamedFlagParam>) -> Response {
 // ─── ApplianceMetricsDetails ──────────────────────────────────────────
 
 pub async fn appliance_metrics_details(State(state): State<AppState>) -> Response {
-    let summaries = match state.storage.appliance_metrics() {
+    let summaries = match state.storage.appliance_metrics().await {
         Ok(s) => s,
         Err(e) => return ApiError::internal(e).into_response(),
     };

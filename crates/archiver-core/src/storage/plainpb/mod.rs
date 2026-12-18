@@ -2606,8 +2606,10 @@ impl StoragePlugin for PlainPbStoragePlugin {
         }])
     }
 
-    fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
-        let (total_files, total_size) = total_pb_stats(&self.root_folder);
+    async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
+        let root = self.root_folder.clone();
+        let (total_files, total_size) =
+            tokio::task::spawn_blocking(move || total_pb_stats(&root)).await?;
         Ok(vec![StoreSummary {
             name: self.plugin_name.clone(),
             root_folder: self.root_folder.clone(),
@@ -2617,6 +2619,10 @@ impl StoragePlugin for PlainPbStoragePlugin {
             total_size_bytes: Some(total_size),
             total_files: Some(total_files),
         }])
+    }
+
+    fn store_roots(&self) -> Vec<(String, PathBuf)> {
+        vec![(self.plugin_name.clone(), self.root_folder.clone())]
     }
 
     async fn convert_pv_type(&self, pv: &str, new_type: ArchDbType) -> anyhow::Result<u64> {

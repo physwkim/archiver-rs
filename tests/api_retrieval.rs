@@ -1068,10 +1068,14 @@ impl StoragePlugin for SlowStorage {
         self.inner.stores_for_pv(pv)
     }
 
-    fn appliance_metrics(
+    async fn appliance_metrics(
         &self,
     ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
-        self.inner.appliance_metrics()
+        self.inner.appliance_metrics().await
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.inner.store_roots()
     }
 }
 
@@ -1219,10 +1223,14 @@ impl StoragePlugin for PlentyStorage {
         Ok(Vec::new())
     }
 
-    fn appliance_metrics(
+    async fn appliance_metrics(
         &self,
     ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
         Ok(Vec::new())
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
     }
 }
 

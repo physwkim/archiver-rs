@@ -22,6 +22,7 @@ pub async fn get_appliance_metrics(
     let summaries = state
         .storage
         .appliance_metrics()
+        .await
         .map_err(ApiError::internal)?;
 
     let total = state.pv_query.count(None).unwrap_or(0);
@@ -93,17 +94,13 @@ pub async fn storage_metrics_for_appliance(
             Err(e) => ApiError::internal(e).into_response(),
         };
     }
-    let summaries = match state.storage.appliance_metrics() {
-        Ok(s) => s,
-        Err(e) => return ApiError::internal(e).into_response(),
-    };
-    let mut stores = Vec::with_capacity(summaries.len());
-    for s in summaries {
-        let root = s.root_folder.clone();
+    let roots = state.storage.store_roots();
+    let mut stores = Vec::with_capacity(roots.len());
+    for (name, root) in roots {
         let space =
             tokio::task::spawn_blocking(move || archiver_core::storage::disk::disk_space(&root))
                 .await;
-        let mut entry = serde_json::json!({ "name": s.name });
+        let mut entry = serde_json::json!({ "name": name });
         match space {
             Ok(Ok(space)) => {
                 let gb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -112,8 +109,8 @@ pub async fn storage_metrics_for_appliance(
                 entry["available_space"] = java_decimal(available).into();
                 entry["available_space_percent"] = java_decimal(available * 100.0 / total).into();
             }
-            Ok(Err(e)) => tracing::warn!(store = s.name, "Cannot read the store's disk space: {e}"),
-            Err(e) => tracing::warn!(store = s.name, "Disk space read panicked: {e}"),
+            Ok(Err(e)) => tracing::warn!(store = name, "Cannot read the store's disk space: {e}"),
+            Err(e) => tracing::warn!(store = name, "Disk space read panicked: {e}"),
         }
         stores.push(entry);
     }

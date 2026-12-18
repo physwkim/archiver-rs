@@ -195,8 +195,12 @@ pub trait StoragePlugin: Send + Sync {
     fn stores_for_pv(&self, pv: &str) -> anyhow::Result<Vec<StoreSummary>>;
 
     /// Per-tier summary aggregated across all PVs: total size on disk and
-    /// total file count. `pv_file_count` is left None.
-    fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>>;
+    /// total file count. `pv_file_count` is left None. It reads every
+    /// data file, so it does that off the runtime.
+    async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>>;
+
+    /// Each store's name and root folder, reading no file.
+    fn store_roots(&self) -> Vec<(String, PathBuf)>;
 
     /// Copy `from`'s data to `to` (Java renamePV is a copy): after a
     /// successful return, reads for `to` see all data stored under `from`,

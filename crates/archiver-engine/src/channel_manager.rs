@@ -6139,8 +6139,12 @@ mod shard_lifecycle_tests {
         fn stores_for_pv(&self, _pv: &str) -> anyhow::Result<Vec<StoreSummary>> {
             Ok(Vec::new())
         }
-        fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
+        async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
             Ok(Vec::new())
+        }
+
+        fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+            Vec::new()
         }
     }
 

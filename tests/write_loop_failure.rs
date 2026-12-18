@@ -294,8 +294,12 @@ impl StoragePlugin for InjectingStorage {
         Ok(Vec::new())
     }
 
-    fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
+    async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
         Ok(Vec::new())
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
     }
 }
 
