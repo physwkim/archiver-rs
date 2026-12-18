@@ -94,6 +94,10 @@ impl ArchiverQuery for FakeArchiverControl {
         Vec::new()
     }
 
+    fn archive_requested(&self, pv: &str) -> bool {
+        self.state.lock().unwrap().kept.contains(pv)
+    }
+
     fn get_currently_disconnected_pvs(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         state.paused.iter().cloned().collect()

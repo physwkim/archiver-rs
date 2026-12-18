@@ -1452,6 +1452,11 @@ impl ChannelManager {
         }
     }
 
+    /// Whether an archive request for `pv_name` has not registered it yet.
+    pub fn archive_requested(&self, pv_name: &str) -> bool {
+        self.pending_archives.contains_key(pv_name)
+    }
+
     /// End `pv_name`'s archive request if it has not registered the PV
     /// yet; whether it did.
     pub fn abort_pending_archive(&self, pv_name: &str) -> bool {

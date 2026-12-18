@@ -2856,6 +2856,30 @@ async fn test_archive_pv_reports_a_kept_request() {
     assert!(engine.is_kept("LATE:PV"));
 }
 
+/// getPVStatus answers "Initial sampling" for a PV whose archive request
+/// waits on its connect, as Java does; a peer probing it takes it as
+/// claimed.
+#[tokio::test]
+async fn test_get_pv_status_of_a_kept_request() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("LATE:PV");
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "LATE:PV"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getPVStatus?pv=LATE:PV"))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "Initial sampling", "{json}");
+}
+
 /// appendAndAliasPV withdraws a request whose PV has not connected: the
 /// alias needs the PV registered.
 #[tokio::test]

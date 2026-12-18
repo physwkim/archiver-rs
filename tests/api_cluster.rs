@@ -24,6 +24,7 @@ async fn start_mock_peer(
 ) -> (String, tokio::task::JoinHandle<()>) {
     let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
+    channel_mgr.resume_archive_requests().unwrap();
     let repo = Arc::new(RegistryRepository::new(registry));
     let archiver = Arc::new(ChannelArchiverControl::new(channel_mgr));
     let state = AppState {
@@ -613,6 +614,32 @@ async fn test_archive_pv_forwards_to_appliance() {
             || status == StatusCode::BAD_GATEWAY,
         "Expected 200, 500, or 502, got {status}: {text}"
     );
+}
+
+/// A PV a peer keeps an archive request for is claimed: archivePV here
+/// refuses it, as Java's cluster-wide workflow check does.
+#[tokio::test]
+async fn test_archive_pv_rejects_a_pv_a_peer_keeps_a_request_for() {
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .put_archive_request(
+            "KEPT:PV",
+            &archiver_core::registry::RequestedSampling::Fallback(SampleMode::Monitor),
+            archiver_core::registry::RequestedProtocol::Unnamed,
+        )
+        .unwrap();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage).await;
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/archivePV")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({"pv": "KEPT:PV"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]

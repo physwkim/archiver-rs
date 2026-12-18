@@ -34,6 +34,10 @@ impl ArchiverQuery for ChannelArchiverControl {
         self.inner.get_never_connected_pvs()
     }
 
+    fn archive_requested(&self, pv: &str) -> bool {
+        self.inner.archive_requested(pv)
+    }
+
     fn get_currently_disconnected_pvs(&self) -> Vec<String> {
         self.inner.get_currently_disconnected_pvs()
     }

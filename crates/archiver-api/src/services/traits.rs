@@ -86,6 +86,9 @@ pub trait PvCommandRepository: Send + Sync {
 pub trait ArchiverQuery: Send + Sync {
     fn get_connection_info(&self, pv: &str) -> Option<ConnectionInfoDto>;
     fn get_never_connected_pvs(&self) -> Vec<String>;
+    /// Whether an archive request for `pv` has not registered it yet
+    /// (Java `PVNames.determineIfPVInWorkflow`).
+    fn archive_requested(&self, pv: &str) -> bool;
     fn get_currently_disconnected_pvs(&self) -> Vec<String>;
     /// Per-PV counter snapshots for the BPL drop / rate / connection
     /// reports. Returns one entry per actively-archived PV.

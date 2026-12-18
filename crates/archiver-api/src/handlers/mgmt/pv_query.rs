@@ -195,6 +195,19 @@ async fn resolve_pv_status(
         };
     }
 
+    // Java GetPVStatusAction: a peer probing before it archives the PV
+    // takes this as claimed.
+    if state.archiver_query.archive_requested(&canonical) {
+        return PvStatusResponse {
+            pv_name: requested.to_string(),
+            status: "Initial sampling".to_string(),
+            dbr_type: None,
+            sample_mode: None,
+            element_count: None,
+            last_event_timestamp: None,
+        };
+    }
+
     // Java parity (c2d9f9e): unreachable peer surfaces as "Appliance
     // Down" rather than masquerading as "Not being archived".
     if cluster_enabled && let Some(ref cluster) = state.cluster {
