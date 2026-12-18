@@ -1610,8 +1610,8 @@ async fn a_kept_request_ends_when_its_pv_was_registered_meanwhile() {
     server_task.abort();
 }
 
-/// A request kept by an earlier run resumes, and archives its PV once
-/// an IOC serves it.
+/// A request kept by an earlier run resumes, and archives its PV soon
+/// after an IOC serves it, not at a later retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resumed_request_archives_its_pv_once_it_is_served() {
     const PV: &str = "SMOKE:CA:LATE";
@@ -1636,15 +1636,16 @@ async fn a_resumed_request_archives_its_pv_once_it_is_served() {
     assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
     assert!(mgr.get_never_connected_pvs().contains(&PV.to_string()));
 
+    tokio::time::sleep(Duration::from_secs(1)).await;
     db.add_pv(PV, EpicsValue::Double(1.0))
         .await
         .expect("serve PV");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while registry.get_pv(PV).unwrap().is_none() || !registry.archive_requests().unwrap().is_empty()
     {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the kept request never archived its PV"
+            "the kept request did not archive its PV soon after it was served"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

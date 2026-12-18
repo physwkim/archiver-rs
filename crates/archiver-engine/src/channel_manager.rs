@@ -1356,7 +1356,7 @@ impl ChannelManager {
         }
     }
 
-    /// Try a kept archive request every [`ARCHIVE_RETRY`] until its PV is
+    /// Try a kept archive request each time its PV answers until it is
     /// archived, the request is aborted, or [`ARCHIVE_GIVE_UP`] passes;
     /// this task alone then forgets the stored request. At shutdown the
     /// request stays stored, for the next start.
@@ -1370,23 +1370,38 @@ impl ChannelManager {
         tokio::spawn(async move {
             let _claim = claim;
             let pv = request.pv_name.as_str();
+            let protocol = request.protocol.or_stored(None);
             let give_up_at = request.requested_at + ARCHIVE_GIVE_UP;
+            let give_up = tokio::time::sleep(
+                give_up_at
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default(),
+            );
+            tokio::pin!(give_up);
+            let mut tried = false;
             loop {
+                let answered = async {
+                    if tried {
+                        tokio::time::sleep(ARCHIVE_RETRY).await;
+                    }
+                    mgr.wait_answering(pv, protocol).await;
+                };
                 tokio::select! {
                     _ = mgr.closing.cancelled() => return,
                     _ = pending.aborted.cancelled() => {
                         info!(pv, "Archive request aborted");
                         break;
                     }
-                    _ = tokio::time::sleep(ARCHIVE_RETRY) => {}
+                    _ = &mut give_up => {
+                        warn!(
+                            pv,
+                            "Archive request given up: not connected in {ARCHIVE_GIVE_UP:?}"
+                        );
+                        break;
+                    }
+                    () = answered => {}
                 }
-                if SystemTime::now() >= give_up_at {
-                    warn!(
-                        pv,
-                        "Archive request given up: not connected in {ARCHIVE_GIVE_UP:?}"
-                    );
-                    break;
-                }
+                tried = true;
                 match mgr.registry.get_pv(pv) {
                     Ok(None) => {}
                     Ok(Some(_)) => {
@@ -1414,6 +1429,30 @@ impl ChannelManager {
                 warn!(pv, "Failed to forget the archive request: {e:#}");
             }
         });
+    }
+
+    /// Wait until `pv_name` answers over `protocol`. One channel serves
+    /// the whole wait, so the client's search backs off as for any
+    /// long-lived channel (Java's `MetaGet` holds its channel too); a new
+    /// channel per try restarts the fast search steps.
+    async fn wait_answering(&self, pv_name: &str, protocol: Protocol) {
+        match protocol {
+            Protocol::Ca => {
+                let channel = self.ca_client.create_channel(pv_name);
+                while channel.wait_connected(ARCHIVE_GIVE_UP).await.is_err() {
+                    tokio::time::sleep(ARCHIVE_RETRY).await;
+                }
+            }
+            // The client keeps a PV's channel by name between tries.
+            Protocol::Pva => loop {
+                let connect =
+                    tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvconnect(pv_name));
+                if let Ok(Ok(_)) = connect.await {
+                    return;
+                }
+                tokio::time::sleep(ARCHIVE_RETRY).await;
+            },
+        }
     }
 
     /// End `pv_name`'s archive request if it has not registered the PV
