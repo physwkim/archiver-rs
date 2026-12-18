@@ -1783,13 +1783,10 @@ async fn test_p2_change_type_for_pv_refuses_a_scalar_type_for_an_array_pv() {
     );
 }
 
-/// changeTypeForPV must serialize with the ETL chain's move gate. The
-/// ETL skips paused PVs only when a run starts, so a move that began
-/// before the pause could delete the source partition after the
-/// conversion opened it; the converted rewrite would then resurrect
-/// the partition next to the coarser tier's old-type copy.
-#[tokio::test]
-async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
+/// An app whose ETL chain has one executor, and that executor's move
+/// gate; `SIM:Sine` is paused with one sample in the STS.
+async fn app_with_an_etl_move_gate()
+-> (axum::Router, Arc<tokio::sync::Mutex<()>>, tempfile::TempDir) {
     use archiver_core::etl::executor::EtlExecutor;
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 
@@ -1846,32 +1843,60 @@ async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
         reassign_appliance_enabled: false,
     };
     let app = build_router(state, &SecurityConfig::default());
+    (app, gate, dir)
+}
 
-    // An ETL move in flight holds the gate.
+/// Waits until `request` is answered, after checking it was not while
+/// the test holds `gate`, as an ETL move in flight does.
+async fn answered_after_the_move(
+    app: &axum::Router,
+    gate: &tokio::sync::Mutex<()>,
+    uri: String,
+) -> axum::response::Response {
     let in_flight_move = gate.lock().await;
-    let app_for_req = app.clone();
-    let newtype = ArchDbType::ScalarInt as i32;
-    let request = tokio::spawn(async move {
-        app_for_req
-            .oneshot(get_request(&format!(
-                "/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"
-            )))
-            .await
-            .unwrap()
-    });
+    let app = app.clone();
+    let request = tokio::spawn(async move { app.oneshot(get_request(&uri)).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !request.is_finished(),
-        "changeTypeForPV must wait for the in-flight ETL move"
-    );
+    assert!(!request.is_finished(), "answered during the move");
     drop(in_flight_move);
-    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+    tokio::time::timeout(Duration::from_secs(5), request)
         .await
-        .expect("request completes once the move gate is released")
-        .unwrap();
+        .expect("answered once the move gate is released")
+        .unwrap()
+}
+
+/// changeTypeForPV must serialize with the ETL chain's move gate. The
+/// ETL skips paused PVs only when a run starts, so a move that began
+/// before the pause could delete the source partition after the
+/// conversion opened it; the converted rewrite would then resurrect
+/// the partition next to the coarser tier's old-type copy.
+#[tokio::test]
+async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
+    let (app, gate, _dir) = app_with_an_etl_move_gate().await;
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    let resp = answered_after_the_move(
+        &app,
+        &gate,
+        format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["partitionsConverted"], 1);
+}
+
+/// renamePV and deletePV with its data change a PV's files as
+/// changeTypeForPV does, so they too wait for a move in flight.
+#[tokio::test]
+async fn test_rename_and_delete_with_data_wait_for_the_etl_move_gate() {
+    let (app, gate, _dir) = app_with_an_etl_move_gate().await;
+    for uri in [
+        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
+        "/mgmt/bpl/deletePV?pv=SIM:Renamed&deleteData=true",
+    ] {
+        let resp = answered_after_the_move(&app, &gate, uri.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    }
 }
 
 #[tokio::test]

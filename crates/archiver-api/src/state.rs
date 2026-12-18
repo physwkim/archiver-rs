@@ -49,6 +49,32 @@ pub struct AppState {
     pub reassign_appliance_enabled: bool,
 }
 
+/// No ETL move is in flight while this is held: what a change to a PV's
+/// stored files holds, as a move reads, copies, then deletes a partition
+/// and the ETL skips a paused PV only when a run starts.
+pub struct EtlMovesHeld {
+    _gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl AppState {
+    /// Every ETL move gate, taken in chain order; main shares one gate
+    /// across the chain.
+    pub async fn hold_etl_moves(&self) -> EtlMovesHeld {
+        let mut gates: Vec<Arc<tokio::sync::Mutex<()>>> = Vec::new();
+        for exec in &self.etl_chain {
+            let gate = exec.move_gate();
+            if !gates.iter().any(|g| Arc::ptr_eq(g, &gate)) {
+                gates.push(gate);
+            }
+        }
+        let mut held = Vec::with_capacity(gates.len());
+        for gate in gates {
+            held.push(gate.lock_owned().await);
+        }
+        EtlMovesHeld { _gates: held }
+    }
+}
+
 /// Middleware that records HTTP request metrics.
 /// Uses the path (without query string) as a label.
 pub(crate) async fn http_metrics(request: Request<axum::body::Body>, next: Next) -> Response {

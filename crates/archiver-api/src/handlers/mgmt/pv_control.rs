@@ -615,13 +615,17 @@ pub async fn delete_pv(
     if let Some(resp) = try_mgmt_dispatch(&state, &canonical, "deletePV", &qs, &headers).await {
         return Ok(resp);
     }
+    let held = match params.delete_data.unwrap_or(false) {
+        true => Some(state.hold_etl_moves().await),
+        false => None,
+    };
     let result = crate::usecases::delete_pv::delete_pv(
         state.archiver_cmd.as_ref(),
         state.pv_query.as_ref(),
         state.pv_cmd.as_ref(),
         state.storage.as_ref(),
         &canonical,
-        params.delete_data.unwrap_or(false),
+        held.as_ref(),
     )
     .await?;
 
@@ -659,13 +663,17 @@ pub async fn bulk_delete_pv(
     }
 
     for pv in &local_pvs {
+        let held = match params.delete_data.unwrap_or(false) {
+            true => Some(state.hold_etl_moves().await),
+            false => None,
+        };
         let status = match crate::usecases::delete_pv::delete_pv(
             state.archiver_cmd.as_ref(),
             state.pv_query.as_ref(),
             state.pv_cmd.as_ref(),
             state.storage.as_ref(),
             pv,
-            params.delete_data.unwrap_or(false),
+            held.as_ref(),
         )
         .await
         {

@@ -536,10 +536,14 @@ pub async fn rename_pv(
     // (RenamePVAction.java:136-143): storage never writes under a name
     // the registry refused, and a failed copy leaves a paused row that
     // owns whatever was copied, so deletePV can remove it.
+    // A move in flight would leave its half-copied partition, without its
+    // checkpoint, under the new name.
+    let no_moves_in_flight = state.hold_etl_moves().await;
     let copied = match state.storage.rename_pv(&q.pv, &q.newname).await {
         Ok(c) => c,
         Err(e) => return ApiError::internal(e).into_response(),
     };
+    drop(no_moves_in_flight);
     // The copied partitions end where the source's committed
     // last_timestamp says; the new row starts there so a resume drops
     // the connect-time redelivery instead of storing it again.

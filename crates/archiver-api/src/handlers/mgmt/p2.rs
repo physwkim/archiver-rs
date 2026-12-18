@@ -232,23 +232,11 @@ pub async fn change_type_for_pv(
     // crash between the conversion and the registry update is repaired
     // by re-issuing the request — converted partitions are skipped.
     //
-    // Held under the ETL chain's move gates: the ETL skips paused PVs
-    // only when a run starts, so a move that began before the pause
-    // could delete the source partition after the conversion opened
-    // it, and the converted rewrite would then resurrect the partition
-    // next to the coarser tier's old-type copy. main shares one gate
-    // across the chain; distinct gates are taken in chain order.
-    let mut gates: Vec<std::sync::Arc<tokio::sync::Mutex<()>>> = Vec::new();
-    for exec in &state.etl_chain {
-        let gate = exec.move_gate();
-        if !gates.iter().any(|g| std::sync::Arc::ptr_eq(g, &gate)) {
-            gates.push(gate);
-        }
-    }
-    let mut no_moves_in_flight = Vec::with_capacity(gates.len());
-    for gate in &gates {
-        no_moves_in_flight.push(gate.lock().await);
-    }
+    // A move that began before the pause could delete the source
+    // partition after the conversion opened it, and the converted
+    // rewrite would then resurrect the partition next to the coarser
+    // tier's old-type copy.
+    let no_moves_in_flight = state.hold_etl_moves().await;
     let converted = match state.storage.convert_pv_type(&canonical, new_type).await {
         Ok(n) => n,
         Err(e) => {
@@ -489,9 +477,11 @@ pub async fn reassign_appliance(
     }
 
     let count = samples_json.len();
+    let no_moves_in_flight = state.hold_etl_moves().await;
     if let Err(e) = state.storage.delete_pv_data(&canonical).await {
         tracing::warn!(pv = canonical, "failed to delete migrated source data: {e}");
     }
+    drop(no_moves_in_flight);
     if let Err(e) = state.archiver_cmd.destroy_pv(&canonical).await {
         tracing::warn!(pv = canonical, "failed to destroy source channel: {e}");
     }
