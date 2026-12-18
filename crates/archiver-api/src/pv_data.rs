@@ -292,6 +292,10 @@ struct JsonSample {
     val: serde_json::Value,
     severity: i32,
     status: i32,
+    /// A sample's field values, as Java's `JSONResponse.consumeMetadata`
+    /// writes them; none when it has none.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    fields: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The PV and post-processor a retrieval request names, read as Java's
@@ -495,6 +499,11 @@ fn sample_to_json(s: &ArchiverSample) -> JsonSample {
         val: archiver_value_to_json_v4(&s.value),
         severity: s.severity,
         status: s.status,
+        fields: s
+            .field_values
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
     }
 }
 

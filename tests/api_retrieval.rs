@@ -409,6 +409,40 @@ async fn get_json(app: &axum::Router, uri: &str) -> Vec<serde_json::Value> {
     json[0]["data"].as_array().unwrap().clone()
 }
 
+/// A sample's field values come in its `fields`, as Java's JSONResponse
+/// writes them; a sample with none has no `fields`.
+#[tokio::test]
+async fn test_get_data_json_writes_a_samples_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let mut with = ArchiverSample::new(on_day(10, 0, 1), ArchiverValue::ScalarDouble(1.0));
+    with.field_values = vec![("cnxlostepsecs".to_string(), "5".to_string())];
+    let without = ArchiverSample::new(on_day(10, 0, 2), ArchiverValue::ScalarDouble(2.0));
+    for sample in [&with, &without] {
+        storage
+            .append_event("T:Fields", ArchDbType::ScalarDouble, sample)
+            .await
+            .unwrap();
+    }
+    storage.flush_writes().await.unwrap();
+    let app = app_over(storage, "T:Fields").await;
+    let data = get_json(
+        &app,
+        &format!(
+            "/retrieval/data/getData.json?pv=T:Fields&from={}&to={}",
+            to_rfc3339(on_day(10, 0, 1)),
+            to_rfc3339(on_day(10, 0, 3)),
+        ),
+    )
+    .await;
+    assert_eq!(data[0]["fields"], serde_json::json!({"cnxlostepsecs": "5"}));
+    assert!(data[1].get("fields").is_none(), "{}", data[1]);
+}
+
 /// ETL copies a partition before it deletes it, so between the two the
 /// same samples sit in two tiers; a client sees each once, and a count
 /// counts it once.
