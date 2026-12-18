@@ -664,6 +664,12 @@ async fn a_field_added_to_a_running_pva_pv_is_read_from_its_structure() {
         "{:?}",
         back.field_values
     );
+    // The resubscribe is a new start, not a loss (Java restarts the
+    // channel with fresh metrics).
+    assert_eq!(field_value(&back, "startup").as_deref(), Some("true"));
+    assert_eq!(field_value(&back, "cnxlostepsecs").as_deref(), Some("0"));
+    let c = live.counters();
+    assert_eq!(c.disconnect_count, 0, "{c:?}");
 
     live.shutdown().await;
 }

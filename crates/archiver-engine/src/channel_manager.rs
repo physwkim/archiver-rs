@@ -184,6 +184,9 @@ pub struct ConnectionInfo {
 struct Link {
     state: Mutex<LinkState>,
     counters: Arc<PvCounters>,
+    /// This link's own, as Java's `PVMetrics` is its `ArchiveChannel`'s:
+    /// a link stopped for a new one cannot touch the new one's.
+    connect: Arc<ConnectMark>,
 }
 
 struct LinkState {
@@ -193,30 +196,37 @@ struct LinkState {
     /// passes the scan gate at once.
     first: bool,
     scan: Option<ScanGate>,
+    /// Its PV's tasks were stopped: the disconnect their teardown reports
+    /// is no loss (Java counts one only while `is_running`).
+    retired: bool,
 }
 
-/// An update to store: the sample, the element count the IOC sent, and
-/// when it came.
+/// An update to store: the sample, and the element count the IOC sent.
 struct Update {
     sample: ArchiverSample,
     element_count: i32,
-    arrival: Arrival,
 }
 
-impl Update {
+/// An update the link let through, stamped as it left.
+struct Admitted {
+    update: Update,
+    stamp: Stamp,
+}
+
+impl Admitted {
     fn into_pv_sample(
         self,
         pv_name: &str,
         dbr_type: ArchDbType,
         counters: &Arc<PvCounters>,
     ) -> PvSample {
-        PvSample::arrived(
+        PvSample::from_link(
             pv_name.to_string(),
             dbr_type,
-            self.sample,
-            Some(self.element_count),
+            self.update.sample,
+            Some(self.update.element_count),
             Some(counters.clone()),
-            self.arrival,
+            self.stamp,
         )
     }
 }
@@ -272,91 +282,127 @@ impl ScanGate {
     }
 }
 
-/// The connection fields the first sample stored after a connect carries
-/// (Java `PVMetrics.addConnectionLostRegainedFields`): armed by the PV's
-/// link, taken by the write pool only for a sample it stores.
-///
-/// Java takes the mark as each update arrives; here the write pool takes
-/// it later, so an update queued before a loss would take the mark the
-/// loss armed. Each start and loss opens a generation, and only an update
-/// that arrived in the generation the mark was armed for may take or
-/// reset it.
-#[derive(Debug, Default)]
-struct ConnectMark(Mutex<MarkState>);
+/// The connection fields of one link (Java `PVMetrics`, of one
+/// `ArchiveChannel`): Java decides them for each update as it arrives,
+/// the write pool only once the update passed its ordering gate. So the
+/// link records its losses and stamps each update it lets through with
+/// how many came before it; the write pool applies those, and only
+/// those, before it decides for the update.
+#[derive(Debug)]
+struct ConnectMark(Mutex<Ledger>);
 
-#[derive(Debug, Default)]
-struct MarkState {
-    generation: u64,
-    first: Option<FirstAfterConnect>,
+#[derive(Debug)]
+struct Ledger {
+    /// Java `firstDataAfterStartUp`.
+    startup: bool,
+    /// Java `isFirstDataAfterConnection`.
+    first_after_connect: bool,
+    /// Java `connectionLastLostEpochSeconds`.
+    lost_secs: i64,
+    /// Losses recorded and not applied yet, oldest first.
+    losses: VecDeque<i64>,
+    /// How many losses were applied.
+    applied: u64,
+    /// An update left after the last loss in `losses`. A loss with none
+    /// between joins the one before it, as Java's later loss overwrites
+    /// the earlier, so `losses` stays one longer than the updates in
+    /// flight at most.
+    followed: bool,
 }
 
-/// When an update came, and in which generation of its PV's connection.
-#[derive(Debug, Clone, Copy, Default)]
-struct Arrival {
-    generation: u64,
+/// Where an update stands among its link's losses, and when it left the
+/// link (Java stamps `cnxregainedepsecs` as the update is added).
+#[derive(Debug, Clone)]
+struct Stamp {
+    mark: Arc<ConnectMark>,
+    after_losses: u64,
     secs: i64,
 }
 
 impl ConnectMark {
-    fn lock(&self) -> std::sync::MutexGuard<'_, MarkState> {
+    fn new() -> Self {
+        Self(Mutex::new(Ledger {
+            startup: true,
+            first_after_connect: false,
+            lost_secs: 0,
+            losses: VecDeque::new(),
+            applied: 0,
+            followed: false,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A new archiving task of the PV.
-    fn start(&self) {
-        let mut mark = self.lock();
-        mark.generation += 1;
-        mark.first = Some(FirstAfterConnect::Startup { lost_secs: 0 });
-    }
-
-    /// The channel was lost at `lost_secs`.
+    /// The channel was lost at `lost_secs`; the next update is the first
+    /// after it reconnects (Java `setConnectionLastLostEpochSeconds`, then
+    /// `setConnectionEstablishedEpochSeconds`).
     fn lost(&self, lost_secs: i64) {
-        let mut mark = self.lock();
-        mark.generation += 1;
-        mark.first = Some(match mark.first {
-            Some(FirstAfterConnect::Startup { .. }) => FirstAfterConnect::Startup { lost_secs },
-            _ => FirstAfterConnect::Regained { lost_secs },
-        });
-    }
-
-    /// An update that comes `now`.
-    fn arrival(&self, now: SystemTime) -> Arrival {
-        Arrival {
-            generation: self.lock().generation,
-            secs: unix_secs(now),
+        let mut l = self.lock();
+        let followed = std::mem::replace(&mut l.followed, false);
+        match l.losses.back_mut() {
+            Some(last) if !followed => *last = lost_secs,
+            _ => l.losses.push_back(lost_secs),
         }
     }
 
-    /// The value already stored came again: the PV has not processed
-    /// since, so a loss in between is not reported (Java
-    /// `resetConnectionLastLostEpochSeconds`).
-    fn resent(&self, came: Arrival) {
-        let mut mark = self.lock();
-        if came.generation < mark.generation {
-            return;
+    /// An update leaves the link at `secs`.
+    fn stamp(self: &Arc<Self>, secs: i64) -> Stamp {
+        let mut l = self.lock();
+        l.followed = true;
+        Stamp {
+            mark: self.clone(),
+            after_losses: l.applied + l.losses.len() as u64,
+            secs,
         }
-        mark.first = match mark.first {
-            Some(FirstAfterConnect::Startup { .. }) => {
-                Some(FirstAfterConnect::Startup { lost_secs: 0 })
-            }
-            _ => None,
-        };
-    }
-
-    fn take(&self, came: Arrival) -> Option<FirstAfterConnect> {
-        let mut mark = self.lock();
-        if came.generation < mark.generation {
-            return None;
-        }
-        mark.first.take()
     }
 }
 
-/// What [`Link::sample`] tells of an update: `first` for the first since
-/// the channel (re)connected.
-struct Heard {
-    first: bool,
-    arrival: Arrival,
+impl Ledger {
+    /// Apply the losses recorded before `stamp`'s update left.
+    fn catch_up(&mut self, stamp: &Stamp) {
+        while self.applied < stamp.after_losses {
+            let Some(lost_secs) = self.losses.pop_front() else {
+                break;
+            };
+            self.applied += 1;
+            self.lost_secs = lost_secs;
+            self.first_after_connect = true;
+        }
+    }
+}
+
+impl Stamp {
+    /// The value already stored came again: the PV has not processed
+    /// since, so a loss in between is not reported (Java
+    /// `resetConnectionLastLostEpochSeconds`).
+    fn resent(&self) {
+        let mut l = self.mark.lock();
+        l.catch_up(self);
+        l.lost_secs = 0;
+    }
+
+    /// The fields the update carries as it is stored (Java
+    /// `addConnectionLostRegainedFields`).
+    fn take(&self) -> Option<FirstAfterConnect> {
+        let mut l = self.mark.lock();
+        l.catch_up(self);
+        let lost_secs = l.lost_secs;
+        if std::mem::replace(&mut l.startup, false) {
+            l.first_after_connect = false;
+            l.lost_secs = 0;
+            return Some(FirstAfterConnect::Startup { lost_secs });
+        }
+        if !std::mem::replace(&mut l.first_after_connect, false)
+            || lost_secs == 0
+            || lost_secs == self.secs
+        {
+            return None;
+        }
+        l.lost_secs = 0;
+        Some(FirstAfterConnect::Regained { lost_secs })
+    }
 }
 
 /// The first update of this generation (Java `firstDataAfterStartUp`) or
@@ -371,14 +417,15 @@ enum FirstAfterConnect {
 impl Link {
     /// `scan` is the period of a scanned PV, `None` for a monitored one.
     fn new(counters: Arc<PvCounters>, scan: Option<Duration>) -> Self {
-        counters.connect.start();
         Self {
             state: Mutex::new(LinkState {
                 info: ConnectionInfo::default(),
                 first: true,
                 scan: scan.map(ScanGate::new),
+                retired: false,
             }),
             counters,
+            connect: Arc::new(ConnectMark::new()),
         }
     }
 
@@ -396,21 +443,34 @@ impl Link {
     /// `emit` the update to store now, if any, of one that passed the
     /// drift check; `first` as [`Self::sample`] answered for it. `emit`
     /// runs under the lock, so two producers' updates leave in the order
-    /// the gate passed them (Java's `synchronized` scan channel).
-    fn admit<R>(&self, update: Update, first: bool, emit: impl FnOnce(Update) -> R) -> Option<R> {
+    /// the gate passed them (Java's `synchronized` scan channel), and in
+    /// that order among the losses [`Self::down`] records.
+    fn admit<R>(&self, update: Update, first: bool, emit: impl FnOnce(Admitted) -> R) -> Option<R> {
         let mut state = self.lock();
         let update = match state.scan.as_mut() {
             Some(gate) => gate.offer(update, first, std::time::Instant::now())?,
             None => update,
         };
-        Some(emit(update))
+        Some(emit(self.stamped(update)))
     }
 
     /// `emit` a held update whose period has passed, as [`Self::admit`].
-    fn due<R>(&self, emit: impl FnOnce(Update) -> R) -> Option<R> {
+    fn due<R>(&self, emit: impl FnOnce(Admitted) -> R) -> Option<R> {
         let mut state = self.lock();
         let update = state.scan.as_mut()?.due(std::time::Instant::now())?;
-        Some(emit(update))
+        Some(emit(self.stamped(update)))
+    }
+
+    fn stamped(&self, update: Update) -> Admitted {
+        Admitted {
+            update,
+            stamp: self.connect.stamp(unix_secs(SystemTime::now())),
+        }
+    }
+
+    /// Its PV's tasks are being stopped.
+    fn retire(&self) {
+        self.lock().retired = true;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
@@ -431,29 +491,29 @@ impl Link {
         info.state = PvConnectionState::Connected;
     }
 
-    /// An update of the archived type arrived at `now`. Under the lock a
-    /// loss takes, so its arrival is in the generation it came in.
-    fn sample(&self, now: SystemTime) -> Heard {
+    /// An update of the archived type arrived at `now`; `true` for the
+    /// first one since the channel (re)connected.
+    fn sample(&self, now: SystemTime) -> bool {
         let mut s = self.lock();
         Self::mark_up(&mut s.info, now);
         s.info.last_event_time = Some(now);
         self.counters.received(now);
-        Heard {
-            first: std::mem::replace(&mut s.first, false),
-            arrival: self.counters.connect.arrival(now),
-        }
+        std::mem::replace(&mut s.first, false)
     }
 
     /// The channel is not connected at `now`: lost, or not found yet.
     fn down(&self, now: SystemTime) {
         let mut s = self.lock();
+        if s.retired {
+            return;
+        }
         if let Some(gate) = s.scan.as_mut() {
             gate.held = None;
         }
         if s.info.is_connected {
             let lost_secs = unix_secs(now);
             s.first = true;
-            self.counters.connect.lost(lost_secs);
+            self.connect.lost(lost_secs);
             s.info.is_connected = false;
             s.info.state = PvConnectionState::Disconnected;
             self.counters
@@ -504,23 +564,39 @@ mod link_tests {
 
     /// The mark the first sample the write pool stores takes.
     fn stored(l: &Link) -> Option<FirstAfterConnect> {
-        let connect = &l.counters.connect;
-        connect.take(connect.arrival(SystemTime::now()))
+        l.connect.stamp(unix_secs(SystemTime::now())).take()
+    }
+
+    /// Java counts a loss only while the channel runs: a link stopped for
+    /// a new one neither counts its teardown nor marks the new one's.
+    #[test]
+    fn a_stopped_links_teardown_is_no_loss() {
+        let counters = Arc::new(PvCounters::default());
+        let old = Link::new(counters.clone(), None);
+        old.sample(at(1));
+        old.retire();
+        let new = Link::new(counters.clone(), None);
+        old.down(at(2));
+        assert_eq!(counters.disconnect_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stored(&new),
+            Some(FirstAfterConnect::Startup { lost_secs: 0 })
+        );
     }
 
     #[test]
     fn the_first_sample_is_startup_and_the_first_after_a_loss_is_regained() {
         let l = link();
-        assert!(l.sample(at(1)).first);
-        assert!(!l.sample(at(2)).first);
+        assert!(l.sample(at(1)));
+        assert!(!l.sample(at(2)));
         assert_eq!(
             stored(&l),
             Some(FirstAfterConnect::Startup { lost_secs: 0 })
         );
         l.down(at(3));
         l.up(at(4));
-        assert!(l.sample(at(5)).first);
-        assert!(!l.sample(at(6)).first);
+        assert!(l.sample(at(5)));
+        assert!(!l.sample(at(6)));
         assert_eq!(
             stored(&l),
             Some(FirstAfterConnect::Regained {
@@ -534,10 +610,10 @@ mod link_tests {
     fn a_loss_before_the_first_sample_stored_is_still_startup() {
         let l = link();
         l.up(at(1));
-        assert!(l.sample(at(2)).first);
+        assert!(l.sample(at(2)));
         l.down(at(3));
         l.down(at(4));
-        assert!(l.sample(at(5)).first);
+        assert!(l.sample(at(5)));
         assert_eq!(
             stored(&l),
             Some(FirstAfterConnect::Startup {
@@ -553,7 +629,7 @@ mod link_tests {
         stored(&l);
         l.down(at(4));
         l.down(at(5));
-        assert!(l.sample(at(6)).first);
+        assert!(l.sample(at(6)));
         assert_eq!(
             stored(&l),
             Some(FirstAfterConnect::Regained {
@@ -592,7 +668,6 @@ mod scan_gate_tests {
         Update {
             sample: ArchiverSample::new(ioc(secs), ArchiverValue::ScalarDouble(secs)),
             element_count: 1,
-            arrival: Arrival::default(),
         }
     }
 
@@ -687,13 +762,13 @@ mod scan_gate_tests {
                 link.due(|u| {
                     released.send(()).unwrap();
                     std::thread::sleep(Duration::from_millis(50));
-                    queue.lock().unwrap().push(u.sample.timestamp);
+                    queue.lock().unwrap().push(u.update.sample.timestamp);
                 })
             })
         };
         wait_released.recv().unwrap();
         link.admit(update(1.0), false, |u| {
-            queue.lock().unwrap().push(u.sample.timestamp)
+            queue.lock().unwrap().push(u.update.sample.timestamp)
         })
         .expect("a period after the released one");
         assert!(tick.join().unwrap().is_some());
@@ -819,7 +894,6 @@ pub struct PvCounters {
     /// from the store (`seed_ordering_gate`): once per life of the
     /// counters, so a resume does not read the store again.
     gate_seeded: AtomicBool,
-    connect: ConnectMark,
     /// Samples of this PV that exist anywhere between the producer and
     /// the end of their storage append: queued, parked, or being
     /// written. Maintained only by [`InFlight`], which every
@@ -854,7 +928,6 @@ impl Default for PvCounters {
             flush_losses: AtomicU64::new(0),
             ordering_last_ts_nanos: AtomicU64::new(0),
             gate_seeded: AtomicBool::new(false),
-            connect: ConnectMark::default(),
             in_flight: AtomicU64::new(0),
             settled: tokio::sync::Notify::new(),
         }
@@ -981,6 +1054,14 @@ struct PvHandle {
     /// `stop_and_finalize` waits on it so a stopped PV has no task left that
     /// could still queue a sample.
     tasks: TaskTracker,
+}
+
+impl PvHandle {
+    /// Stop the PV's tasks; its link first, so their teardown is no loss.
+    fn stop(&self) {
+        self.link.retire();
+        self.cancel_token.cancel();
+    }
 }
 
 /// Thread-safe cache of latest extra-field values for one PV.
@@ -1193,13 +1274,14 @@ pub struct PvSample {
     /// drops. None on samples produced before counter support was
     /// wired up — write_loop tolerates the absence.
     pub counters: Option<Arc<PvCounters>>,
-    arrival: Arrival,
+    /// `None` for a sample no link let through: it carries no
+    /// connection fields.
+    stamp: Option<Stamp>,
     /// Released when the sample is dropped, on whichever path.
     _in_flight: InFlight,
 }
 
 impl PvSample {
-    /// A sample that comes as it is made.
     pub fn new(
         pv_name: String,
         dbr_type: ArchDbType,
@@ -1207,24 +1289,28 @@ impl PvSample {
         element_count: Option<i32>,
         counters: Option<Arc<PvCounters>>,
     ) -> Self {
-        let now = SystemTime::now();
-        let arrival = match &counters {
-            Some(c) => c.connect.arrival(now),
-            None => Arrival {
-                generation: 0,
-                secs: unix_secs(now),
-            },
-        };
-        Self::arrived(pv_name, dbr_type, sample, element_count, counters, arrival)
+        Self::build(pv_name, dbr_type, sample, element_count, counters, None)
     }
 
-    fn arrived(
+    fn from_link(
         pv_name: String,
         dbr_type: ArchDbType,
         sample: ArchiverSample,
         element_count: Option<i32>,
         counters: Option<Arc<PvCounters>>,
-        arrival: Arrival,
+        stamp: Stamp,
+    ) -> Self {
+        let stamp = Some(stamp);
+        Self::build(pv_name, dbr_type, sample, element_count, counters, stamp)
+    }
+
+    fn build(
+        pv_name: String,
+        dbr_type: ArchDbType,
+        sample: ArchiverSample,
+        element_count: Option<i32>,
+        counters: Option<Arc<PvCounters>>,
+        stamp: Option<Stamp>,
     ) -> Self {
         let _in_flight = InFlight::new(counters.clone());
         Self {
@@ -1233,7 +1319,7 @@ impl PvSample {
             sample,
             element_count,
             counters,
-            arrival,
+            stamp,
             _in_flight,
         }
     }
@@ -1379,7 +1465,7 @@ impl ChannelManager {
             let mut closed = self.lifecycle.write().await;
             *closed = true;
             for entry in self.channels.iter() {
-                entry.value().cancel_token.cancel();
+                entry.value().stop();
             }
         }
         self.tasks.close();
@@ -2159,7 +2245,7 @@ impl ChannelManager {
         let Some((_key, old)) = self.channels.remove(pv_name) else {
             return Ok(());
         };
-        old.cancel_token.cancel();
+        old.stop();
         old.tasks.close();
         self.start_archiving_internal(&record).await
     }
@@ -2198,7 +2284,7 @@ impl ChannelManager {
         let handle = self.channels.remove(pv_name).map(|(_key, handle)| handle);
         if let Some(handle) = &handle {
             let extra_count = handle.field_tokens.len() as f64;
-            handle.cancel_token.cancel();
+            handle.stop();
             metrics::gauge!("archiver_pvs_active").decrement(1.0);
             if extra_count > 0.0 {
                 metrics::gauge!("archiver_extra_field_tasks").decrement(extra_count);
@@ -2285,7 +2371,7 @@ impl ChannelManager {
         // Cancel any orphaned task to prevent duplicate subscriptions.
         if let Some((_key, handle)) = self.channels.remove(pv_name) {
             let extra_count = handle.field_tokens.len() as f64;
-            handle.cancel_token.cancel();
+            handle.stop();
             if extra_count > 0.0 {
                 metrics::gauge!("archiver_extra_field_tasks").decrement(extra_count);
             }
@@ -2633,7 +2719,7 @@ fn pva_handle_event(
     if !of_archived_type(&value, dbr_type, pv_name, counters) {
         return;
     }
-    let Heard { first, arrival } = link.sample(now);
+    let first = link.sample(now);
 
     let reading = Reading::from_pva(value, field);
     if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first) {
@@ -2658,7 +2744,6 @@ fn pva_handle_event(
     let update = Update {
         sample: reading.into_sample(extras),
         element_count: elem_count,
-        arrival,
     };
     link.admit(update, first, |update| {
         offer_pva_update(update, pv_name, dbr_type, tx, slot, counters)
@@ -2692,7 +2777,7 @@ fn of_archived_type(
 /// `drain_overflow_slot`; only the parked sample it replaces is lost. A
 /// closed channel means the write pool is gone (shutdown).
 fn offer_pva_update(
-    update: Update,
+    update: Admitted,
     pv_name: &str,
     dbr_type: ArchDbType,
     tx: &mpsc::Sender<PvSample>,
@@ -3184,7 +3269,7 @@ async fn monitor_loop(
                             // drift window (reconnect backfill); the 1991
                             // floor and the future bound apply to every
                             // sample — see `accept_ioc_timestamp`.
-                            let Heard { first, arrival } = link.sample(now);
+                            let first = link.sample(now);
                             if !accept_ioc_timestamp(
                                 reading.timestamp,
                                 now,
@@ -3202,7 +3287,6 @@ async fn monitor_loop(
                             let update = Update {
                                 sample: reading.into_sample(&extras),
                                 element_count,
-                                arrival,
                             };
                             let Some(update) = link.admit(update, first, |u| u) else {
                                 continue;
@@ -3729,12 +3813,8 @@ mod overflow_slot_tests {
 /// sample of a generation carries `startup`, and a loss regained within
 /// its second is not reported.
 fn attach_cnx_lost_headers(sample: &mut ArchiverSample, first: FirstAfterConnect, now_secs: i64) {
-    let lost_secs = match first {
-        FirstAfterConnect::Regained { lost_secs } if lost_secs == now_secs => return,
-        FirstAfterConnect::Startup { lost_secs } | FirstAfterConnect::Regained { lost_secs } => {
-            lost_secs
-        }
-    };
+    let (FirstAfterConnect::Startup { lost_secs } | FirstAfterConnect::Regained { lost_secs }) =
+        first;
     sample
         .field_values
         .push(("cnxlostepsecs".to_string(), lost_secs.to_string()));
@@ -5631,8 +5711,10 @@ async fn shard_handle_sample(
         seed_ordering_gate(shard_idx, storage, &pv_sample.pv_name, c, append_timeout).await;
         let prev = c.ordering_last_ts_nanos.load(Ordering::Relaxed);
         if prev != 0 && ts_nanos <= prev {
-            if ts_nanos == prev {
-                c.connect.resent(pv_sample.arrival);
+            if ts_nanos == prev
+                && let Some(stamp) = &pv_sample.stamp
+            {
+                stamp.resent();
             }
             c.timestamp_drops.fetch_add(1, Ordering::Relaxed);
             debug!(
@@ -5644,9 +5726,10 @@ async fn shard_handle_sample(
             );
             return;
         }
-        if let Some(first) = c.connect.take(pv_sample.arrival) {
-            let regained = pv_sample.arrival.secs;
-            attach_cnx_lost_headers(&mut pv_sample.sample, first, regained);
+        if let Some(stamp) = &pv_sample.stamp
+            && let Some(first) = stamp.take()
+        {
+            attach_cnx_lost_headers(&mut pv_sample.sample, first, stamp.secs);
         }
     }
 
@@ -6482,56 +6565,64 @@ mod connect_mark_tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
     }
 
-    async fn store(storage: &Arc<dyn StoragePlugin>, counters: &Arc<PvCounters>, at: SystemTime) {
-        let sample = PvSample::new(
-            "PV:Mark".to_string(),
-            ArchDbType::ScalarDouble,
-            ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
-            Some(1),
-            Some(counters.clone()),
-        );
+    fn plain_pb(dir: &tempfile::TempDir) -> Arc<dyn StoragePlugin> {
+        Arc::new(PlainPbStoragePlugin::new(
+            "STS",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Hour,
+        ))
+    }
+
+    async fn write(storage: &Arc<dyn StoragePlugin>, sample: PvSample) {
         let pending = Arc::new(PendingReports::new());
         shard_handle_sample(0, storage, &pending, sample, Duration::from_secs(5)).await;
     }
 
-    /// The connection fields of the sample stored at 3, a restart after
-    /// the store's tail at 2, once `arm` marked the connect and an update
-    /// stamped `came` came first.
-    async fn fields_after(arm: impl FnOnce(&ConnectMark), came: SystemTime) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
-            "STS",
-            dir.path().to_path_buf(),
-            PartitionGranularity::Hour,
-        ));
-        store(&storage, &Arc::new(PvCounters::default()), at(2)).await;
-        let counters = Arc::new(PvCounters::default());
-        arm(&counters.connect);
-        store(&storage, &counters, came).await;
-        store(&storage, &counters, at(3)).await;
+    /// The update stamped `ts` that `link` lets through now.
+    fn through(link: &Link, ts: SystemTime) -> PvSample {
+        let first = link.sample(SystemTime::now());
+        let update = Update {
+            sample: ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0)),
+            element_count: 1,
+        };
+        link.admit(update, first, |a| {
+            a.into_pv_sample("PV:Mark", ArchDbType::ScalarDouble, &link.counters)
+        })
+        .expect("a monitored link lets every update through")
+    }
+
+    async fn fields_at(storage: &Arc<dyn StoragePlugin>, ts: SystemTime) -> Vec<(String, String)> {
         storage.flush_writes().await.unwrap();
         let last = storage.get_last_stored_event("PV:Mark").await.unwrap();
         let last = last.expect("stored");
-        assert_eq!(last.timestamp, at(3));
+        assert_eq!(last.timestamp, ts);
         last.field_values
+    }
+
+    /// The connection fields of the sample stored at 3, a restart after
+    /// the store's tail at 2, once `arm` acted on the link and an update
+    /// stamped `came` went through it first.
+    async fn fields_after(arm: impl FnOnce(&Link), came: SystemTime) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = plain_pb(&dir);
+        let tail = PvSample::new(
+            "PV:Mark".to_string(),
+            ArchDbType::ScalarDouble,
+            ArchiverSample::new(at(2), ArchiverValue::ScalarDouble(1.0)),
+            Some(1),
+            Some(Arc::new(PvCounters::default())),
+        );
+        write(&storage, tail).await;
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        arm(&link);
+        write(&storage, through(&link, came)).await;
+        write(&storage, through(&link, at(3))).await;
+        fields_at(&storage, at(3))
+            .await
             .into_iter()
             .filter(|(k, _)| k != "cnxregainedepsecs")
             .map(|(k, v)| format!("{k}={v}"))
             .collect()
-    }
-
-    /// A loss regained within its second is not reported, as in Java; a
-    /// startup always is.
-    #[test]
-    fn a_loss_regained_within_its_second_is_not_reported() {
-        let fields = |first, now_secs| {
-            let mut sample = ArchiverSample::new(at(0), ArchiverValue::ScalarDouble(1.0));
-            attach_cnx_lost_headers(&mut sample, first, now_secs);
-            sample.field_values.len()
-        };
-        assert_eq!(fields(FirstAfterConnect::Regained { lost_secs: 5 }, 5), 0);
-        assert_eq!(fields(FirstAfterConnect::Regained { lost_secs: 5 }, 6), 2);
-        assert_eq!(fields(FirstAfterConnect::Startup { lost_secs: 5 }, 5), 3);
     }
 
     /// A value already stored that comes again leaves the connect to the
@@ -6540,14 +6631,14 @@ mod connect_mark_tests {
     #[tokio::test]
     async fn the_first_sample_stored_carries_the_connect() {
         let lost = unix_secs(at(1));
-        let startup = |m: &ConnectMark| {
-            m.start();
-            m.lost(lost);
+        let startup = |l: &Link| {
+            l.sample(at(0));
+            l.down(at(1));
         };
-        let regained = |m: &ConnectMark| {
-            m.start();
-            m.take(m.arrival(at(0)));
-            m.lost(lost);
+        let regained = |l: &Link| {
+            l.sample(at(0));
+            l.connect.stamp(0).take();
+            l.down(at(1));
         };
         assert_eq!(
             fields_after(startup, at(2)).await,
@@ -6564,64 +6655,179 @@ mod connect_mark_tests {
         );
     }
 
-    fn field(sample: &ArchiverSample, key: &str) -> Option<String> {
-        sample
-            .field_values
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
+    /// The first update after a start carries the startup though a loss
+    /// comes while it is queued; the first after the reconnect carries
+    /// the loss, stamped with when it went through.
+    #[tokio::test]
+    async fn a_loss_while_the_first_update_is_queued_goes_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = plain_pb(&dir);
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        let queued = through(&link, at(1));
+        link.down(at(2));
+        let after = through(&link, at(3));
+        let regained = after.stamp.as_ref().unwrap().secs;
+
+        write(&storage, queued).await;
+        let startup = fields_at(&storage, at(1)).await;
+        assert!(startup.contains(&("startup".into(), "true".into())));
+        assert!(startup.contains(&("cnxlostepsecs".into(), "0".into())));
+        write(&storage, after).await;
+        let lost = unix_secs(at(2)).to_string();
+        assert_eq!(
+            fields_at(&storage, at(3)).await,
+            [
+                ("cnxlostepsecs".to_string(), lost),
+                ("cnxregainedepsecs".to_string(), regained.to_string()),
+            ]
+        );
     }
 
-    /// An update that came before a loss but is stored after it does not
-    /// take the regain the loss armed: the first update after it does,
-    /// stamped with the time that update came.
-    #[tokio::test]
-    async fn an_update_from_before_a_loss_leaves_the_regain_to_the_next() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
-            "STS",
-            dir.path().to_path_buf(),
-            PartitionGranularity::Hour,
-        ));
-        let counters = Arc::new(PvCounters::default());
-        counters.connect.start();
-        store(&storage, &counters, at(1)).await;
-        let before = PvSample::new(
-            "PV:Mark".to_string(),
-            ArchDbType::ScalarDouble,
-            ArchiverSample::new(at(2), ArchiverValue::ScalarDouble(2.0)),
-            Some(1),
-            Some(counters.clone()),
-        );
-        let lost = unix_secs(at(2));
-        counters.connect.lost(lost);
-        let pending = Arc::new(PendingReports::new());
-        shard_handle_sample(0, &storage, &pending, before, Duration::from_secs(5)).await;
-        storage.flush_writes().await.unwrap();
-        let stored = storage.get_last_stored_event("PV:Mark").await.unwrap();
-        let stored = stored.expect("stored");
-        assert_eq!(stored.timestamp, at(2));
-        assert_eq!(field(&stored, "cnxlostepsecs"), None);
-
-        let came = counters.connect.arrival(at(9));
-        let after = PvSample::arrived(
-            "PV:Mark".to_string(),
-            ArchDbType::ScalarDouble,
-            ArchiverSample::new(at(3), ArchiverValue::ScalarDouble(3.0)),
-            Some(1),
-            Some(counters.clone()),
-            came,
-        );
-        shard_handle_sample(0, &storage, &pending, after, Duration::from_secs(5)).await;
-        storage.flush_writes().await.unwrap();
-        let stored = storage.get_last_stored_event("PV:Mark").await.unwrap();
-        let stored = stored.expect("stored");
-        assert_eq!(stored.timestamp, at(3));
-        assert_eq!(field(&stored, "cnxlostepsecs"), Some(lost.to_string()));
+    /// Losses with no update between them are one, the last (Java
+    /// overwrites `connectionLastLostEpochSeconds`).
+    #[test]
+    fn losses_with_no_update_between_are_one() {
+        let mark = Arc::new(ConnectMark::new());
+        mark.stamp(0).take();
+        for t in 1..=1000 {
+            mark.lost(t);
+        }
+        assert_eq!(mark.lock().losses.len(), 1);
+        let next = mark.stamp(2000);
         assert_eq!(
-            field(&stored, "cnxregainedepsecs"),
-            Some(unix_secs(at(9)).to_string())
+            next.take(),
+            Some(FirstAfterConnect::Regained { lost_secs: 1000 })
         );
+    }
+
+    /// A loss regained within its second is not reported, as in Java; a
+    /// startup always is.
+    #[test]
+    fn a_loss_regained_within_its_second_is_not_reported() {
+        let regained_at = |secs| {
+            let mark = Arc::new(ConnectMark::new());
+            mark.stamp(0).take();
+            mark.lost(5);
+            mark.stamp(secs).take()
+        };
+        assert_eq!(regained_at(5), None);
+        assert_eq!(
+            regained_at(6),
+            Some(FirstAfterConnect::Regained { lost_secs: 5 })
+        );
+        let mark = Arc::new(ConnectMark::new());
+        mark.lost(5);
+        assert_eq!(
+            mark.stamp(5).take(),
+            Some(FirstAfterConnect::Startup { lost_secs: 5 })
+        );
+    }
+
+    /// Java `PVMetrics`, deciding as each update comes.
+    struct Java {
+        startup: bool,
+        first_after_connect: bool,
+        lost_secs: i64,
+    }
+
+    impl Java {
+        fn lost(&mut self, secs: i64) {
+            self.lost_secs = secs;
+            self.first_after_connect = true;
+        }
+
+        fn stored(&mut self, now: i64) -> Option<FirstAfterConnect> {
+            if self.startup {
+                let first = FirstAfterConnect::Startup {
+                    lost_secs: self.lost_secs,
+                };
+                self.lost_secs = 0;
+                self.startup = false;
+                self.first_after_connect = false;
+                return Some(first);
+            }
+            if !self.first_after_connect {
+                return None;
+            }
+            self.first_after_connect = false;
+            if self.lost_secs == 0 || self.lost_secs == now {
+                return None;
+            }
+            let first = FirstAfterConnect::Regained {
+                lost_secs: self.lost_secs,
+            };
+            self.lost_secs = 0;
+            Some(first)
+        }
+    }
+
+    /// What the write pool does with an update; `Dropped` never reaches
+    /// it (a parked sample a newer one replaced).
+    #[derive(Clone, Copy)]
+    enum Fate {
+        Stored,
+        Resent,
+        Older,
+        Dropped,
+    }
+
+    /// Whatever the write pool's lag, each stored update carries what
+    /// Java would have given it as it came.
+    #[test]
+    fn the_fields_match_java_deciding_as_each_update_comes() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        for _ in 0..2000 {
+            let mut java = Java {
+                startup: true,
+                first_after_connect: false,
+                lost_secs: 0,
+            };
+            let mark = Arc::new(ConnectMark::new());
+            let mut queue: VecDeque<(Stamp, Fate)> = VecDeque::new();
+            let (mut expected, mut got) = (Vec::new(), Vec::new());
+            let mut clock = 0_i64;
+            let apply = |queue: &mut VecDeque<(Stamp, Fate)>, got: &mut Vec<_>| {
+                if let Some((stamp, fate)) = queue.pop_front() {
+                    match fate {
+                        Fate::Stored => got.push(stamp.take()),
+                        Fate::Resent => stamp.resent(),
+                        Fate::Older | Fate::Dropped => {}
+                    }
+                }
+            };
+            for _ in 0..next(40) {
+                clock += next(3) as i64;
+                if next(3) == 0 {
+                    java.lost(clock);
+                    mark.lost(clock);
+                } else {
+                    let fate =
+                        [Fate::Stored, Fate::Resent, Fate::Older, Fate::Dropped][next(4) as usize];
+                    match fate {
+                        Fate::Stored => expected.push(java.stored(clock)),
+                        Fate::Resent => java.lost_secs = 0,
+                        Fate::Older | Fate::Dropped => {}
+                    }
+                    let stamp = mark.stamp(clock);
+                    if !matches!(fate, Fate::Dropped) {
+                        queue.push_back((stamp, fate));
+                    }
+                }
+                while next(2) == 0 {
+                    apply(&mut queue, &mut got);
+                }
+            }
+            while !queue.is_empty() {
+                apply(&mut queue, &mut got);
+            }
+            assert_eq!(got, expected);
+        }
     }
 }
 
