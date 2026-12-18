@@ -1523,6 +1523,60 @@ async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
     s.finish().await;
 }
 
+/// A stored request made more than a day before this start is still
+/// tried: as in Java, a restart starts the request's day again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_request_gets_a_new_day() {
+    const PV: &str = "SMOKE:CA:OLDREQUEST";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.db");
+    let registry = Arc::new(PvRegistry::open(&path).unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let two_days_ago = chrono::Utc::now() - chrono::Duration::days(2);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE archive_requests SET requested_at = ?1",
+            [two_days_ago.to_rfc3339()],
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while registry.get_pv(PV).unwrap().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the resumed request was given up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    mgr.shutdown().await;
+    server_task.abort();
+}
+
 /// A re-archive of a PV the registry holds is not kept when the PV does
 /// not connect: Java's archive workflow is only for a PV it does not know.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

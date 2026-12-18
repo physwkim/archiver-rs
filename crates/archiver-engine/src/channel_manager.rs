@@ -1371,12 +1371,9 @@ impl ChannelManager {
             let _claim = claim;
             let pv = request.pv_name.as_str();
             let protocol = request.protocol.or_stored(None);
-            let give_up_at = request.requested_at + ARCHIVE_GIVE_UP;
-            let give_up = tokio::time::sleep(
-                give_up_at
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default(),
-            );
+            // From this start, not the stored request's: Java's workflow
+            // restarts its clock (`metaInfoRequestedSubmitted`) on a restart.
+            let give_up = tokio::time::sleep(ARCHIVE_GIVE_UP);
             tokio::pin!(give_up);
             let mut tried = false;
             loop {
