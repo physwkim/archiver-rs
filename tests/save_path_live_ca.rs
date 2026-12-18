@@ -567,8 +567,9 @@ async fn pause_returns_promptly_while_producers_wait_to_connect() {
     s.finish().await;
 }
 
-/// A second archive request for a PV still connecting is refused, not
-/// queued behind the first, so one abort ends every request for it.
+/// A second archive request for a PV still connecting is answered
+/// already submitted, not queued behind the first, so one abort ends
+/// every request for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_abort_ends_every_request_for_the_pv() {
     const PV: &str = "SMOKE:CA:ABORTQUEUED";
@@ -589,8 +590,7 @@ async fn an_abort_ends_every_request_for_the_pv() {
         r = &mut second => (r, first),
         _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("both requests queued"),
     };
-    let refused = refused.unwrap().unwrap_err().to_string();
-    assert!(refused.contains("already in progress"), "{refused}");
+    assert_eq!(refused.unwrap().unwrap(), Archived::AlreadySubmitted);
 
     assert!(s.mgr.abort_pending_archive(MISSING_PV));
     let ended = tokio::time::timeout(Duration::from_secs(2), &mut pending)
@@ -603,6 +603,28 @@ async fn an_abort_ends_every_request_for_the_pv() {
     assert!(s.registry.get_pv(MISSING_PV).unwrap().is_none());
 
     Arc::into_inner(s).expect("no other owner").finish().await;
+}
+
+/// A request for a PV already archived is answered already submitted, as
+/// Java's ArchivePVAction does, and leaves its channel running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_for_an_archived_pv_is_already_submitted() {
+    const PV: &str = "SMOKE:CA:TWICE";
+    let s = Stack::start(PV).await;
+    s.archive().await;
+    let again = s
+        .mgr
+        .archive_pv(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca,
+        )
+        .await;
+    assert_eq!(again.unwrap(), Archived::AlreadySubmitted);
+    assert!(s.mgr.get_connection_info(PV).is_some());
+
+    s.mgr.stop_pv(PV).await.unwrap();
+    s.finish().await;
 }
 
 /// A paused PV leaves the counters reports, as Java's pause takes it off
@@ -1528,13 +1550,8 @@ async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
             .get_never_connected_pvs()
             .contains(&MISSING_PV.to_string())
     );
-    let again = s
-        .mgr
-        .archive_pv(MISSING_PV, &monitor, Protocol::Ca)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(again.contains("already in progress"), "{again}");
+    let again = s.mgr.archive_pv(MISSING_PV, &monitor, Protocol::Ca).await;
+    assert_eq!(again.unwrap(), Archived::AlreadySubmitted);
 
     assert!(s.mgr.abort_pending_archive(MISSING_PV));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

@@ -22,5 +22,6 @@ pub async fn archive_pv(
         Archived::Kept => {
             format!("Archive request submitted for PV {pv}; it is archived once it connects")
         }
+        Archived::AlreadySubmitted => format!("Archive request for PV {pv} already submitted"),
     })
 }

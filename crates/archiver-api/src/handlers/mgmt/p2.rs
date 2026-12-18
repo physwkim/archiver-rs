@@ -88,6 +88,11 @@ pub async fn append_and_alias_pv(
             ))
             .into_response();
         }
+        // Not this request's PV to roll back if the alias fails.
+        Ok(archiver_core::registry::Archived::AlreadySubmitted) => {
+            return ApiError::Internal(format!("PV {pv_norm} is already archived or requested"))
+                .into_response();
+        }
         Err(e) => return ApiError::internal(e).into_response(),
     }
     if let Err(e) = state.pv_cmd.add_alias(&q.aliasname, pv_norm) {

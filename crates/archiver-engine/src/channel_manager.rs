@@ -953,6 +953,24 @@ impl std::fmt::Display for NotConnected {
 
 impl std::error::Error for NotConnected {}
 
+/// The PV already runs a channel here.
+#[derive(Debug)]
+struct AlreadyArchiving(String);
+
+impl AlreadyArchiving {
+    fn error(pv: &str) -> anyhow::Error {
+        Self(format!("PV {pv} is already being archived")).into()
+    }
+}
+
+impl std::fmt::Display for AlreadyArchiving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyArchiving {}
+
 /// How often a kept archive request tries its PV again (Java's
 /// `archivePVWorkflowTickSeconds`).
 const ARCHIVE_RETRY: Duration = Duration::from_secs(10);
@@ -1271,12 +1289,15 @@ impl ChannelManager {
         protocol: impl Into<RequestedProtocol>,
     ) -> anyhow::Result<Archived> {
         let protocol = protocol.into();
-        let (pending, claim) = self.claim_archive(pv_name)?;
+        let Some((pending, claim)) = self.claim_archive(pv_name) else {
+            return Ok(Archived::AlreadySubmitted);
+        };
         match self
             .attempt_archive(pv_name, requested, protocol, &pending)
             .await
         {
             Ok(()) => Ok(Archived::Started),
+            Err(e) if e.is::<AlreadyArchiving>() => Ok(Archived::AlreadySubmitted),
             // Java's archive workflow is for a PV it holds no record of; a
             // re-archive of a known one fails as it did.
             Err(e) if e.is::<NotConnected>() && self.registry.get_pv(pv_name)?.is_none() => {
@@ -1303,26 +1324,26 @@ impl ChannelManager {
     /// Resume the archive requests a previous run kept, as Java restarts
     /// its archive PV workflows. How many.
     pub fn resume_archive_requests(self: &Arc<Self>) -> anyhow::Result<usize> {
-        let requests = self.registry.archive_requests()?;
-        let count = requests.len();
-        for request in requests {
-            let (pending, claim) = self.claim_archive(&request.pv_name)?;
+        let mut count = 0;
+        for request in self.registry.archive_requests()? {
+            let Some((pending, claim)) = self.claim_archive(&request.pv_name) else {
+                continue;
+            };
             self.keep_archive_request(request, pending, claim);
+            count += 1;
         }
         Ok(count)
     }
 
-    /// Claim `pv_name` for an archive request: before the op lock, so a
-    /// second request for the PV is refused rather than queued where an
-    /// abort cannot reach it (Java ArchivePVAction answers it "Already
-    /// submitted"). The guard frees the claim even if its owner is
-    /// cancelled.
-    fn claim_archive(&self, pv_name: &str) -> anyhow::Result<(Arc<PendingArchive>, PendingGuard)> {
+    /// Claim `pv_name` for an archive request, `None` if another holds
+    /// it: before the op lock, so a second request for the PV is
+    /// answered rather than queued where an abort cannot reach it (Java
+    /// ArchivePVAction answers it "Already submitted"). The guard frees
+    /// the claim even if its owner is cancelled.
+    fn claim_archive(&self, pv_name: &str) -> Option<(Arc<PendingArchive>, PendingGuard)> {
         let pending = Arc::new(PendingArchive::new());
         match self.pending_archives.entry(pv_name.to_string()) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                anyhow::bail!("PV {pv_name} archive operation already in progress")
-            }
+            dashmap::mapref::entry::Entry::Occupied(_) => return None,
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 v.insert(pending.clone());
             }
@@ -1331,7 +1352,7 @@ impl ChannelManager {
             map: self.pending_archives.clone(),
             key: pv_name.to_string(),
         };
-        Ok((pending, claim))
+        Some((pending, claim))
     }
 
     /// One try at an archive request: connect, register, start.
@@ -1347,7 +1368,7 @@ impl ChannelManager {
             .until_aborted(pv_name, self.lock_op(pv_name))
             .await?;
         if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
+            return Err(AlreadyArchiving::error(pv_name));
         }
         let protocol = protocol.or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
 
@@ -1492,7 +1513,7 @@ impl ChannelManager {
     ) -> anyhow::Result<()> {
         // Re-check after acquiring the pending slot (another task may have completed).
         if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
+            return Err(AlreadyArchiving::error(pv_name));
         }
 
         let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;
@@ -1553,7 +1574,7 @@ impl ChannelManager {
         pending: &PendingArchive,
     ) -> anyhow::Result<()> {
         if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
+            return Err(AlreadyArchiving::error(pv_name));
         }
 
         let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;

@@ -252,11 +252,13 @@ pub enum RequestedSampling {
 }
 
 /// What an archive request did: started archiving its PV, or, the PV
-/// not connected, was kept to be tried again.
+/// not connected, was kept to be tried again, or found the PV already
+/// archived or requested (Java's "Already submitted").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Archived {
     Started,
     Kept,
+    AlreadySubmitted,
 }
 
 /// An archive request whose PV has not connected yet: Java's archive PV

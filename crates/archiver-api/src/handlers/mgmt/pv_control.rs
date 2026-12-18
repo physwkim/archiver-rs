@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use archiver_core::registry::RequestedSampling;
+use archiver_core::registry::{Archived, RequestedSampling};
 
 use crate::AppState;
 use crate::dto::mgmt::*;
@@ -199,7 +199,8 @@ async fn bulk_archive_requests(
             .archive_pv(pv, &requested, protocol)
             .await
         {
-            Ok(_) => "Archive request submitted".to_string(),
+            Ok(Archived::Started | Archived::Kept) => "Archive request submitted".to_string(),
+            Ok(Archived::AlreadySubmitted) => "Already submitted".to_string(),
             Err(e) => {
                 tracing::warn!(pv, "Failed to archive: {e}");
                 format!("Failed to archive: {e}")

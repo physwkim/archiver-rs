@@ -2874,6 +2874,34 @@ async fn test_archive_pv_reports_a_kept_request() {
     assert!(engine.is_kept("LATE:PV"));
 }
 
+/// A second archivePV for a PV with a request in flight is answered
+/// already submitted, single or bulk, as Java's ArchivePVAction does.
+#[tokio::test]
+async fn test_archive_pv_answers_a_second_request_already_submitted() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("LATE:PV");
+    for (i, body) in [
+        serde_json::json!({"pv": "LATE:PV"}),
+        serde_json::json!({"pv": "LATE:PV"}),
+        serde_json::json!([{"pv": "LATE:PV"}]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = app
+            .clone()
+            .oneshot(post_json("/mgmt/bpl/archivePV", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "request {i}");
+        let text = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&text).to_lowercase();
+        assert_eq!(text.contains("already submitted"), i > 0, "{i}: {text}");
+    }
+}
+
 /// getPVStatus answers "Initial sampling" for a PV whose archive request
 /// waits on its connect, as Java does; a peer probing it takes it as
 /// claimed.
