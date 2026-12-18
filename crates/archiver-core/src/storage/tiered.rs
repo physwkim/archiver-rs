@@ -302,9 +302,9 @@ impl StoragePlugin for TieredStorage {
         // drop a healthy ingest commit.
         //
         // MTS/LTS still accumulate loss markers when an ETL-side flush
-        // genuinely fails, but `move_file` aborts that move on the same
-        // failure (`flush_writes` bails) and keeps the source for a later
-        // retry, so those markers are redundant for correctness. Drain
+        // genuinely fails, but the move reads the dest's `loss_epoch`
+        // across its writes and aborts on a change, keeping the source for
+        // a later retry, so those markers are redundant for correctness. Drain
         // them here anyway (discarding the result) so a sustained
         // dest-tier I/O fault can't grow the queues without bound.
         // TieredStorage owns the drain of every tier's queue; only STS's
