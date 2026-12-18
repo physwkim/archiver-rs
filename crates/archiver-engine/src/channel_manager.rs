@@ -1186,18 +1186,10 @@ impl ChannelManager {
         requested: &RequestedSampling,
         protocol: impl Into<RequestedProtocol>,
     ) -> anyhow::Result<()> {
-        // Serialise with pause/resume/stop/destroy on the same PV.
-        let _g = self.lock_op(pv_name).await?;
-
-        if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
-        }
-        let protocol = protocol
-            .into()
-            .or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
-
-        // Atomically claim the PV to prevent concurrent archive_pv races.
-        // The guard ensures cleanup even if this future is cancelled.
+        // Claimed before the op lock, so a second request for the PV is
+        // refused rather than queued where an abort cannot reach it (Java
+        // ArchivePVAction answers it "Already submitted"). The guard
+        // ensures cleanup even if this future is cancelled.
         let pending = Arc::new(PendingArchive::new());
         match self.pending_archives.entry(pv_name.to_string()) {
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -1211,6 +1203,15 @@ impl ChannelManager {
             map: &self.pending_archives,
             key: pv_name.to_string(),
         };
+
+        // Serialise with pause/resume/stop/destroy on the same PV.
+        let _g = pending.connecting(pv_name, self.lock_op(pv_name)).await?;
+        if self.channels.contains_key(pv_name) {
+            anyhow::bail!("PV {pv_name} is already being archived");
+        }
+        let protocol = protocol
+            .into()
+            .or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
 
         match protocol {
             Protocol::Ca => self.archive_pv_inner(pv_name, requested, &pending).await,

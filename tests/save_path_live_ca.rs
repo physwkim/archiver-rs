@@ -569,6 +569,44 @@ async fn pause_returns_promptly_while_producers_wait_to_connect() {
     s.finish().await;
 }
 
+/// A second archive request for a PV still connecting is refused, not
+/// queued behind the first, so one abort ends every request for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_ends_every_request_for_the_pv() {
+    const PV: &str = "SMOKE:CA:ABORTQUEUED";
+    let s = Arc::new(Stack::start(PV).await);
+    let request = |s: Arc<Stack>| async move {
+        s.mgr
+            .archive_pv(
+                MISSING_PV,
+                &RequestedSampling::Explicit(SampleMode::Monitor),
+                Protocol::Ca,
+            )
+            .await
+    };
+    let mut first = tokio::spawn(request(s.clone()));
+    let mut second = tokio::spawn(request(s.clone()));
+    let (refused, mut pending) = tokio::select! {
+        r = &mut first => (r, second),
+        r = &mut second => (r, first),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("both requests queued"),
+    };
+    let refused = refused.unwrap().unwrap_err().to_string();
+    assert!(refused.contains("already in progress"), "{refused}");
+
+    assert!(s.mgr.abort_pending_archive(MISSING_PV));
+    let ended = tokio::time::timeout(Duration::from_secs(2), &mut pending)
+        .await
+        .expect("the pending request ends on the abort")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(ended.contains("aborted"), "{ended}");
+    assert!(s.registry.get_pv(MISSING_PV).unwrap().is_none());
+
+    Arc::into_inner(s).expect("no other owner").finish().await;
+}
+
 /// A paused PV keeps its process-lifetime counters in the reports: Java
 /// keeps the stopped channel in the engine's channel list, so the drop
 /// and event-rate reports still show it. `destroy_pv` is what removes it.
