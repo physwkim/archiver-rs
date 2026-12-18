@@ -136,6 +136,10 @@ impl ArchiverCommand for ChannelArchiverControl {
         self.inner.resume_pv_held(held, pv).await
     }
 
+    async fn restart_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.restart_pv_held(held, pv).await
+    }
+
     async fn destroy_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
         self.inner.destroy_pv_held(held, pv).await
     }

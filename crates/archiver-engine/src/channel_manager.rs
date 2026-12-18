@@ -2343,7 +2343,7 @@ impl ChannelManager {
     async fn stop_and_finalize(
         &self,
         pv_name: &str,
-        finalize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+        finalize: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<()> {
         let guard = Arc::new(self.lock_op(pv_name).await?);
         self.stop_and_finalize_under(pv_name, guard, finalize).await
@@ -2354,7 +2354,7 @@ impl ChannelManager {
         &self,
         pv_name: &str,
         guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
-        finalize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+        finalize: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<()> {
         // Nothing below awaits before the task owns the transition.
         let handle = self.channels.remove(pv_name).map(|(_key, handle)| handle);
@@ -2376,7 +2376,7 @@ impl ChannelManager {
             if let Some(counters) = counters {
                 counters.wait_in_flight().await;
             }
-            finalize()
+            finalize.await
         });
         match tokio::time::timeout(QUIESCE_TIMEOUT, transition).await {
             Ok(finished) => {
@@ -2384,7 +2384,7 @@ impl ChannelManager {
             }
             Err(_) => anyhow::bail!(
                 "{pv_name}: still quiescing after {QUIESCE_TIMEOUT:?}; \
-                 its status is set when the queue drains"
+                 the transition completes when the queue drains"
             ),
         }
     }
@@ -2403,14 +2403,39 @@ impl ChannelManager {
             .await
     }
 
-    fn paused(&self, pv_name: &str) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+    fn paused(&self, pv_name: &str) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
         let registry = self.registry.clone();
         let pv = pv_name.to_string();
-        move || {
+        async move {
             registry.set_status(&pv, PvStatus::Paused)?;
             info!(pv = %pv, "Paused archiving");
             Ok(())
         }
+    }
+
+    /// Stop `pv_name`'s tasks and start them again from its registry row
+    /// once nothing of the old ones is in flight. The transition owns the
+    /// start, so a caller that gives up after [`QUIESCE_TIMEOUT`] still
+    /// has the PV archiving when its queue drains, not left stopped.
+    pub async fn restart_pv_held(
+        self: &Arc<Self>,
+        held: &PvOpsHeld,
+        pv_name: &str,
+    ) -> anyhow::Result<()> {
+        let mgr = Arc::clone(self);
+        let pv = pv_name.to_string();
+        let restarted = async move {
+            let record = mgr
+                .registry
+                .get_pv(&pv)?
+                .ok_or_else(|| anyhow::anyhow!("PV {pv} not found in registry"))?;
+            mgr.start_archiving_internal(&record).await?;
+            metrics::gauge!("archiver_pvs_active").increment(1.0);
+            info!(pv = %pv, "Restarted archiving");
+            Ok(())
+        };
+        self.stop_and_finalize_under(pv_name, held.guard(pv_name)?, restarted)
+            .await
     }
 
     /// Resume a paused PV. Only paused or error PVs can be resumed;
@@ -2459,7 +2484,7 @@ impl ChannelManager {
         if let Err(e) = self.registry.set_status(pv_name, PvStatus::Active) {
             // Else the PV archives while the registry calls it paused.
             if let Err(stop) = self
-                .stop_and_finalize_under(pv_name, guard, || Ok(()))
+                .stop_and_finalize_under(pv_name, guard, async { Ok(()) })
                 .await
             {
                 warn!(
@@ -2478,7 +2503,7 @@ impl ChannelManager {
     pub async fn stop_pv(&self, pv_name: &str) -> anyhow::Result<()> {
         let registry = self.registry.clone();
         let pv = pv_name.to_string();
-        self.stop_and_finalize(pv_name, move || {
+        self.stop_and_finalize(pv_name, async move {
             registry.set_status(&pv, PvStatus::Inactive)?;
             info!(pv = %pv, "Stopped archiving (inactive)");
             Ok(())
@@ -2503,11 +2528,14 @@ impl ChannelManager {
             .await
     }
 
-    fn destroyed(&self, pv_name: &str) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+    fn destroyed(
+        &self,
+        pv_name: &str,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
         let registry = self.registry.clone();
         let counters = self.counters.clone();
         let pv = pv_name.to_string();
-        move || {
+        async move {
             // The next task under this name is a new PV: its high-water
             // and statistics must not carry over.
             counters.remove(&pv);
@@ -7305,6 +7333,34 @@ mod quiesce_bound_tests {
         assert!(err.to_string().contains("still in progress after"), "{err}");
         assert!(started.elapsed() >= QUIESCE_TIMEOUT);
         assert_eq!(status(&mgr), before);
+    }
+
+    /// A restart still quiescing after the bound starts the PV when its
+    /// queue drains: the caller's error does not leave it stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_still_quiescing_after_the_bound_starts_later() {
+        let mgr = manager().await;
+        let counters = Arc::new(PvCounters::default());
+        mgr.counters.insert(PV.to_string(), counters.clone());
+        let in_flight = InFlight::new(Some(counters));
+        let held = mgr.hold_ops(&[PV]).await.unwrap();
+
+        let err = mgr
+            .restart_pv_held(&held, PV)
+            .await
+            .expect_err("bounded quiesce");
+        assert!(err.to_string().contains("still quiescing after"), "{err}");
+        drop(held);
+        assert!(!mgr.channels.contains_key(PV));
+
+        drop(in_flight);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !mgr.channels.contains_key(PV) {
+            assert!(tokio::time::Instant::now() < deadline, "never restarted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status(&mgr), PvStatus::Active);
+        mgr.shutdown().await;
     }
 
     /// A stop transition still quiescing after the bound reports it,

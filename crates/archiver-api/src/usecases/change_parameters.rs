@@ -41,16 +41,9 @@ pub async fn change_parameters(
     }
 
     if record.status == PvStatus::Active {
-        // A stop that failed may still be draining the old task, which a
-        // restart would run beside.
-        archiver_cmd.pause_held_pv(&held, pv).await.map_err(|e| {
+        archiver_cmd.restart_held_pv(&held, pv).await.map_err(|e| {
             ApiError::Internal(format!(
-                "Updated parameters but could not stop {pv} to apply them: {e}"
-            ))
-        })?;
-        archiver_cmd.resume_held_pv(&held, pv).await.map_err(|e| {
-            ApiError::Internal(format!(
-                "Updated parameters but failed to restart {pv}: {e}"
+                "Updated parameters but could not restart {pv} with them yet: {e}"
             ))
         })?;
     }

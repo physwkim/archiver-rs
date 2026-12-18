@@ -201,6 +201,10 @@ impl ArchiverCommand for FakeArchiverControl {
         self.resume_pv(pv).await
     }
 
+    async fn restart_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.resume_pv(pv).await
+    }
+
     async fn destroy_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
         self.destroy_pv(pv).await
     }
