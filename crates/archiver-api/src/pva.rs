@@ -37,7 +37,7 @@ use epics_rs::pva::server_native::{
 use archiver_core::retrieval::query::{Leading, requested_post_processor, sample_at};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::StoragePlugin;
-use archiver_core::types::{ArchiverSample, ArchiverValue, epoch_parts};
+use archiver_core::types::{ArchiverSample, epoch_parts};
 
 use crate::FailoverState;
 use crate::pv_data::requested_pv;
@@ -285,7 +285,8 @@ fn build_table_value(samples: &[ArchiverSample]) -> PvField {
         let (s_secs, s_nanos) = epoch_parts(s.timestamp).unwrap_or_default();
         secs.push(ScalarValue::Long(s_secs));
         nanos.push(ScalarValue::Int(s_nanos as i32));
-        let v = sample_to_double(&s.value);
+        // A value column of doubles holds Java's number of a sample.
+        let v = s.value.java_number().unwrap_or(f64::NAN);
         values.push(ScalarValue::Double(v));
         severities.push(ScalarValue::Int(s.severity));
         statuses.push(ScalarValue::Int(s.status));
@@ -332,17 +333,6 @@ fn build_table_value(samples: &[ArchiverSample]) -> PvField {
 /// retrieval surface). Non-scalar / non-numeric types are emitted as NaN
 /// so the column stays uniform; clients that need string or array data
 /// should use the REST `getData.raw` endpoint instead.
-fn sample_to_double(v: &ArchiverValue) -> f64 {
-    match v {
-        ArchiverValue::ScalarDouble(d) => *d,
-        ArchiverValue::ScalarFloat(f) => *f as f64,
-        ArchiverValue::ScalarInt(i) => *i as f64,
-        ArchiverValue::ScalarShort(i) => *i as f64,
-        ArchiverValue::ScalarEnum(i) => *i as f64,
-        _ => f64::NAN,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,7 +340,7 @@ mod tests {
     use archiver_core::storage::partition::PartitionGranularity;
     use archiver_core::storage::plainpb::PlainPbStoragePlugin;
     use archiver_core::storage::traits::AppendMeta;
-    use archiver_core::types::ArchDbType;
+    use archiver_core::types::{ArchDbType, ArchiverValue};
     use std::sync::Arc;
 
     use crate::services::impls::RegistryRepository;
@@ -791,6 +781,9 @@ mod tests {
         };
         assert_eq!(values(&[("pv", "PV:Test.VAL")]), [1.5, 2.5]);
         assert_eq!(values(&[("pv", "mean_60(PV:Test.VAL)")]), [2.0]);
+        // A bin of optimized is Java's statistics waveform, whose number
+        // is its first element, the mean.
+        assert_eq!(values(&[("pv", "optimized_1(PV:Test)")]), [2.0]);
         // Older than two weeks, usereduced keeps a 15 minute bin's first.
         assert_eq!(values(&[("pv", "PV:Test"), ("usereduced", "true")]), [1.5]);
 

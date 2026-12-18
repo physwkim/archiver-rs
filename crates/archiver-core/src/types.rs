@@ -234,6 +234,26 @@ impl ArchiverValue {
             _ => None,
         }
     }
+
+    /// Java's `SampleValue.getValue()`: the number of a scalar, the first
+    /// element of a vector (NaN when empty); none for text and V4 bytes,
+    /// which Java refuses.
+    pub fn java_number(&self) -> Option<f64> {
+        fn first<T: Copy>(items: &[T], number: impl Fn(T) -> f64) -> f64 {
+            items.first().map_or(f64::NAN, |&x| number(x))
+        }
+        Some(match self {
+            Self::ScalarDouble(v) => *v,
+            Self::ScalarFloat(v) => f64::from(*v),
+            Self::ScalarInt(v) | Self::ScalarShort(v) | Self::ScalarEnum(v) => f64::from(*v),
+            Self::ScalarByte(v) => f64::from(*v.first()? as i8),
+            Self::VectorDouble(v) => first(v, |x| x),
+            Self::VectorFloat(v) => first(v, f64::from),
+            Self::VectorInt(v) | Self::VectorShort(v) | Self::VectorEnum(v) => first(v, f64::from),
+            Self::VectorChar(v) => first(v, |x| f64::from(x as i8)),
+            Self::ScalarString(_) | Self::VectorString(_) | Self::V4GenericBytes(_) => return None,
+        })
+    }
 }
 
 /// A single archived sample — the unified internal representation.

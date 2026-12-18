@@ -559,36 +559,10 @@ impl Collector {
 /// `getSampleValue().getValue().doubleValue()`. A value with no number
 /// fails the answer, as Java's `getValue` throws for it.
 fn number(value: &ArchiverValue) -> anyhow::Result<f64> {
-    match java_number(value) {
+    match value.java_number() {
         Some(x) => Ok(x),
         None => anyhow::bail!("a {:?} value has no number to summarize", value.db_type()),
     }
-}
-
-/// `SampleValue.getValue()`: the number of a scalar, the first element of
-/// a vector (NaN when empty); none for text and V4 bytes, which Java
-/// refuses.
-fn java_number(value: &ArchiverValue) -> Option<f64> {
-    fn first<T: Copy>(items: &[T], number: impl Fn(T) -> f64) -> f64 {
-        items.first().map_or(f64::NAN, |&x| number(x))
-    }
-    Some(match value {
-        ArchiverValue::ScalarDouble(v) => *v,
-        ArchiverValue::ScalarFloat(v) => f64::from(*v),
-        ArchiverValue::ScalarInt(v)
-        | ArchiverValue::ScalarShort(v)
-        | ArchiverValue::ScalarEnum(v) => f64::from(*v),
-        ArchiverValue::ScalarByte(v) => f64::from(*v.first()? as i8),
-        ArchiverValue::VectorDouble(v) => first(v, |x| x),
-        ArchiverValue::VectorFloat(v) => first(v, f64::from),
-        ArchiverValue::VectorInt(v)
-        | ArchiverValue::VectorShort(v)
-        | ArchiverValue::VectorEnum(v) => first(v, f64::from),
-        ArchiverValue::VectorChar(v) => first(v, |x| f64::from(x as i8)),
-        ArchiverValue::ScalarString(_)
-        | ArchiverValue::VectorString(_)
-        | ArchiverValue::V4GenericBytes(_) => return None,
-    })
 }
 
 #[cfg(test)]
