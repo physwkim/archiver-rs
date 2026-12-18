@@ -69,6 +69,16 @@ impl ClusterRouter for FakeClusterRouter {
         Ok(axum::Json(serde_json::json!({"status": "proxied"})).into_response())
     }
 
+    async fn proxy_mgmt_post_within(
+        &self,
+        mgmt_url: &str,
+        endpoint: &str,
+        body: Bytes,
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<Response> {
+        self.proxy_mgmt_post(mgmt_url, endpoint, body).await
+    }
+
     async fn aggregate_all_pvs(&self) -> Vec<String> {
         Vec::new()
     }

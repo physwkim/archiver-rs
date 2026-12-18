@@ -2699,6 +2699,49 @@ async fn test_receive_pv_migration_refuses_a_name_with_data_stored_here() {
     assert_eq!(info.status(), StatusCode::NOT_FOUND);
 }
 
+/// A migration sent again, its first answer lost, is answered ok when
+/// this appliance already holds exactly what it sends; anything else
+/// under the name is refused.
+#[tokio::test]
+async fn test_receive_pv_migration_answers_a_retry_of_what_it_holds() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let send = |samples: Vec<serde_json::Value>| {
+        let body = serde_json::json!({
+            "pvName": "MIGRATED:Retry",
+            "dbrType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "samples": samples,
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/receivePVMigration")
+            .header("content-type", "application/json")
+            .header("X-Archiver-Proxied", "1")
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let sent = || vec![bundled(1_700_000_000, 1.5), bundled(1_700_000_010, 2.5)];
+
+    for _ in 0..2 {
+        let resp = send(sent()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_to_json(resp.into_body()).await["samplesReceived"], 2);
+    }
+    let mut more = sent();
+    more.push(bundled(1_700_000_020, 3.5));
+    for samples in [more, vec![bundled(1_700_000_000, 1.5)]] {
+        assert_eq!(send(samples).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+    registry
+        .set_status("MIGRATED:Retry", archiver_core::registry::PvStatus::Active)
+        .unwrap();
+    assert_eq!(send(sent()).await.unwrap().status(), StatusCode::CONFLICT);
+}
+
 /// A migration bundle's sample: its year and its stored bytes, in hex.
 fn bundled(secs: u64, value: f64) -> serde_json::Value {
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};

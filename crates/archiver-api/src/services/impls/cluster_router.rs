@@ -79,6 +79,18 @@ impl ClusterRouter for ClusterClientRouter {
         self.inner.proxy_mgmt_post(mgmt_url, endpoint, body).await
     }
 
+    async fn proxy_mgmt_post_within(
+        &self,
+        mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<axum::response::Response> {
+        self.inner
+            .proxy_mgmt_post_within(mgmt_url, endpoint, body, timeout)
+            .await
+    }
+
     async fn aggregate_all_pvs(&self) -> Vec<String> {
         self.inner.aggregate_all_pvs().await
     }

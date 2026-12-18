@@ -261,14 +261,40 @@ impl ClusterClient {
         endpoint: &str,
         body: axum::body::Bytes,
     ) -> anyhow::Result<Response> {
+        self.post_mgmt(peer_mgmt_url, endpoint, body, None).await
+    }
+
+    /// [`Self::proxy_mgmt_post`] waiting at most `timeout`, in place of
+    /// the peer timeout, for the whole answer.
+    pub async fn proxy_mgmt_post_within(
+        &self,
+        peer_mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: Duration,
+    ) -> anyhow::Result<Response> {
+        self.post_mgmt(peer_mgmt_url, endpoint, body, Some(timeout))
+            .await
+    }
+
+    async fn post_mgmt(
+        &self,
+        peer_mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<Response> {
         let url = format!("{peer_mgmt_url}/{endpoint}");
 
-        let req = self
+        let mut req = self
             .http_client
             .post(&url)
             .header("X-Archiver-Proxied", "true")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
         let resp = self.apply_auth(req, peer_mgmt_url).send().await?;
 
         let status = axum::http::StatusCode::from_u16(resp.status().as_u16())

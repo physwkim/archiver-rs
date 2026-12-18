@@ -232,6 +232,13 @@ pub trait ClusterRouter: Send + Sync {
         endpoint: &str,
         body: axum::body::Bytes,
     ) -> anyhow::Result<axum::response::Response>;
+    async fn proxy_mgmt_post_within(
+        &self,
+        mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<axum::response::Response>;
     async fn aggregate_all_pvs(&self) -> Vec<String>;
     /// Java parity (5ebf1e1 + 9b78b21): forward `&limit=N` to peers so a
     /// `?cluster=true&limit=500` against a 100k-PV deployment doesn't

@@ -498,8 +498,11 @@ async fn migrate_held(
     });
     let body = axum::body::Bytes::from(bundle.to_string());
 
+    // The peer answers once every sample is durable: a wait cut short
+    // leaves it holding a copy the sender also keeps.
+    let wait = MIGRATION_ANSWER_BASE + MIGRATION_ANSWER_PER_SAMPLE * samples_json.len() as u32;
     let resp = match cluster
-        .proxy_mgmt_post(peer_url, "receivePVMigration", body)
+        .proxy_mgmt_post_within(peer_url, "receivePVMigration", body, wait)
         .await
     {
         Ok(r) => r,
@@ -537,6 +540,46 @@ async fn migrate_held(
     Ok(count)
 }
 
+/// Whether the PV `row` holds, paused, exactly the samples `decoded` of
+/// type `dbr_type`, as a migration it received stored them.
+async fn holds_hand_over(
+    storage: &dyn StoragePlugin,
+    row: &PvRecord,
+    dbr_type: archiver_core::types::ArchDbType,
+    decoded: &[archiver_core::types::ArchiverSample],
+) -> Result<bool, ApiError> {
+    if row.alias_for.is_some() || row.status != PvStatus::Paused || row.dbr_type != dbr_type {
+        return Ok(false);
+    }
+    let encoded = move |s: &archiver_core::types::ArchiverSample| {
+        archiver_core::storage::plainpb::writer::encode_sample(dbr_type, s)
+            .map(|pb| (s.timestamp, pb))
+    };
+    let want = decoded
+        .iter()
+        .map(encoded)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(ApiError::internal)?;
+    let streams = storage
+        .read_all_pv_data(&row.pv_name)
+        .await
+        .map_err(ApiError::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let mut want = want.into_iter();
+        if let Some(mut stored) = merged(streams) {
+            while let Some(sample) = stored.next_event()? {
+                if want.next() != Some(encoded(&sample)?) {
+                    return Ok(false);
+                }
+            }
+        }
+        anyhow::Ok(want.next().is_none())
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)
+}
+
 /// Hands each of `pv`'s samples to `each`, failing past `cap` samples:
 /// a migration hands over all of a PV's samples or none, as the source's
 /// are deleted after.
@@ -564,6 +607,10 @@ fn walk_capped(
 }
 
 const MAX_MIGRATION_SAMPLES: usize = 500_000;
+/// How long a migration waits on the peer's answer: this, and
+/// [`MIGRATION_ANSWER_PER_SAMPLE`] for each sample it sends.
+const MIGRATION_ANSWER_BASE: std::time::Duration = std::time::Duration::from_secs(60);
+const MIGRATION_ANSWER_PER_SAMPLE: std::time::Duration = std::time::Duration::from_millis(1);
 /// Wall-clock cap for the reassign preflight scan. The sample-count
 /// cap above bounds memory; this bounds the time spent on a slow tier.
 const PREFLIGHT_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(60);
@@ -659,7 +706,13 @@ pub async fn receive_pv_migration(
     let (st, pv) = (state.clone(), pv_name.clone());
     let received = state
         .with_pvs_held(&[&pv_name], move |held| async move {
-            if let Ok(Some(_)) = st.pv_query.get_pv(&pv) {
+            if let Some(row) = st.pv_query.get_pv(&pv).map_err(ApiError::internal)? {
+                // The sender, whose answer was lost, sends again what this
+                // appliance already holds; it deletes its copy on an ok.
+                let dbr_type = dbr_type.with_element_count(element_count);
+                if holds_hand_over(st.storage.as_ref(), &row, dbr_type, &decoded).await? {
+                    return Ok(decoded.len());
+                }
                 return Err(ApiError::Conflict(format!(
                     "'{pv}' already exists on this appliance"
                 )));
