@@ -2048,7 +2048,9 @@ fn list_key_files(root: &Path, key: &str, ext: &str) -> anyhow::Result<Vec<PathB
         Err(e) => return Err(anyhow::Error::from(e).context(format!("listing {dir:?}"))),
     };
     let mut files = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| anyhow::Error::from(e).context(format!("listing {dir:?}")))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
