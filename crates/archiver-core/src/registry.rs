@@ -495,12 +495,12 @@ impl PvRegistry {
         if let Some((_, Some(target))) = &existing {
             anyhow::bail!("'{pv_name}' is an alias for '{target}'; archive the target PV instead");
         }
+        refuse_shared_storage_key(&conn, pv_name)?;
         // Only changeTypeForPV (retype_pv, after converting the stored
         // partitions) may change a PV's type. A re-archive that finds
         // another native type at the IOC would flip the registry while
         // the current partition keeps its header type, and every append
         // would be refused until that partition rolls.
-        refuse_shared_storage_key(&conn, pv_name)?;
         if let Some((existing_type, None)) = existing
             && existing_type != dbr_type as i32
         {
