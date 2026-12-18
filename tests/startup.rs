@@ -115,7 +115,10 @@ fn startup_moves_a_dashed_pvs_partitions_to_its_java_key() {
 fn startup_refuses_two_pvs_with_one_storage_key() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("archiver.db");
-    register_paused(&PvRegistry::open(&db).unwrap(), "RING:DCCT");
+    let registry = PvRegistry::open(&db).unwrap();
+    register_paused(&registry, "RING:DCCT");
+    register_paused(&registry, "BL-CAM");
+    drop(registry);
     // Registered before the registry refused shared keys.
     rusqlite::Connection::open(&db)
         .unwrap()
@@ -129,6 +132,7 @@ fn startup_refuses_two_pvs_with_one_storage_key() {
     let lts = dir.path().join("lts");
     std::fs::create_dir_all(&lts).unwrap();
     std::fs::write(lts.join("RING-DCCT:2026.pb"), b"partition").unwrap();
+    std::fs::write(lts.join("BL-CAM:2026.pb"), b"partition").unwrap();
 
     let (mut child, rx, reader) = start(dir.path(), "");
     let (listening, log) = run_until_exit_or_listening(&mut child, &rx);
@@ -141,6 +145,8 @@ fn startup_refuses_two_pvs_with_one_storage_key() {
         log.join("\n")
     );
     assert!(lts.join("RING-DCCT:2026.pb").exists());
+    // The release the operator goes back to reads only the old keys.
+    assert!(lts.join("BL-CAM:2026.pb").exists());
 }
 
 #[test]

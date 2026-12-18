@@ -2086,7 +2086,7 @@ pub struct KeyMigration {
     /// destination.
     pub refused: Vec<PathBuf>,
     /// Registered PVs whose current key another registered PV shares;
-    /// their legacy files were left in place.
+    /// while there is one, no file moves.
     pub colliding: Vec<String>,
 }
 
@@ -2100,29 +2100,36 @@ impl PlainPbStoragePlugin {
     /// rename, so a crash leaves every file at its old or its new name
     /// and a rerun finishes the job; a second run moves nothing. A file
     /// whose destination exists is never overwritten: it stays, and is
-    /// logged and reported in `refused`. A PV whose current key another
-    /// PV in `pvs` shares is not migrated and is reported in `colliding`.
+    /// logged and reported in `refused`. While a PV in `pvs` shares its
+    /// current key with another, no file moves and those PVs are reported
+    /// in `colliding`: startup refuses them, and the previous release the
+    /// operator returns to reads only the legacy keys.
     pub fn migrate_legacy_keys(&self, pvs: &[String]) -> anyhow::Result<KeyMigration> {
         let mut report = KeyMigration::default();
         let mut by_key: HashMap<String, usize> = HashMap::new();
         for pv in pvs {
             *by_key.entry(pv_name_to_key(pv)).or_default() += 1;
         }
+        report.colliding = pvs
+            .iter()
+            .filter(|pv| {
+                let key = pv_name_to_key(pv);
+                legacy_pv_key(pv) != key && by_key[&key] > 1
+            })
+            .cloned()
+            .collect();
+        if !report.colliding.is_empty() {
+            tracing::error!(
+                tier = self.plugin_name,
+                colliding = ?report.colliding,
+                "registered PVs share a storage key with another; moving no file"
+            );
+            return Ok(report);
+        }
         for pv in pvs {
             let key = pv_name_to_key(pv);
             let legacy = legacy_pv_key(pv);
             if legacy == key {
-                continue;
-            }
-            if by_key[&key] > 1 {
-                tracing::error!(
-                    tier = self.plugin_name,
-                    pv,
-                    key,
-                    "another registered PV has the same storage key; \
-                     leaving this PV's files under its legacy key {legacy:?}"
-                );
-                report.colliding.push(pv.clone());
                 continue;
             }
             self.migrate_key(&legacy, &key, &mut report)
@@ -2897,10 +2904,9 @@ mod tests {
     }
 
     /// A legacy file whose destination is taken stays put and is
-    /// reported; a PV sharing its key with another registered PV is not
-    /// migrated at all.
+    /// reported.
     #[test]
-    fn migrate_legacy_keys_never_overwrites_and_skips_colliding_pvs() {
+    fn migrate_legacy_keys_never_overwrites() {
         use crate::types::ArchiverValue;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2915,20 +2921,19 @@ mod tests {
         PlainPbStoragePlugin::write_partition_for_test(&current, "BL:CAM-2", &[sample(2.0)]);
         let legacy_ckpt = dir.path().join("BL/CAM-2:2024_06_15_10.pb.etl_ckpt");
         std::fs::write(&legacy_ckpt, "0\n0\nCAM-2:2024_06_15_09.pb\n").unwrap();
-        let colliding = dir.path().join("X/Y-Z:2024_06_15_10.pb");
-        PlainPbStoragePlugin::write_partition_for_test(&colliding, "X:Y-Z", &[sample(3.0)]);
-        let before: Vec<Vec<u8>> = [&legacy, &current, &colliding]
+        let before: Vec<Vec<u8>> = [&legacy, &current]
             .iter()
             .map(|p| std::fs::read(p).unwrap())
             .collect();
 
-        let pvs = ["BL:CAM-2", "X:Y-Z", "X:Y:Z"].map(String::from);
         assert_eq!(
-            plugin.migrate_legacy_keys(&pvs).unwrap(),
+            plugin
+                .migrate_legacy_keys(&["BL:CAM-2".to_string()])
+                .unwrap(),
             KeyMigration {
                 moved: 0,
                 refused: vec![legacy.clone(), legacy_ckpt.clone()],
-                colliding: vec!["X:Y-Z".to_string()],
+                colliding: Vec::new(),
             }
         );
         assert!(legacy_ckpt.exists());
@@ -2937,11 +2942,43 @@ mod tests {
                 .join("BL/CAM/2:2024_06_15_10.pb.etl_ckpt")
                 .exists()
         );
-        let after: Vec<Vec<u8>> = [&legacy, &current, &colliding]
+        let after: Vec<Vec<u8>> = [&legacy, &current]
             .iter()
             .map(|p| std::fs::read(p).unwrap())
             .collect();
         assert_eq!(after, before, "no file was moved or overwritten");
+    }
+
+    /// While two registered PVs share a key, no PV's files move, so the
+    /// previous release still finds them all.
+    #[test]
+    fn migrate_legacy_keys_moves_nothing_while_two_pvs_share_a_key() {
+        use crate::types::ArchiverValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("STS", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_718_445_600);
+        let sample = ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0));
+        let unshared = dir.path().join("BL/CAM-2:2024_06_15_10.pb");
+        PlainPbStoragePlugin::write_partition_for_test(
+            &unshared,
+            "BL:CAM-2",
+            std::slice::from_ref(&sample),
+        );
+        let shared = dir.path().join("X/Y-Z:2024_06_15_10.pb");
+        PlainPbStoragePlugin::write_partition_for_test(&shared, "X:Y-Z", &[sample]);
+
+        let pvs = ["BL:CAM-2", "X:Y-Z", "X:Y:Z"].map(String::from);
+        assert_eq!(
+            plugin.migrate_legacy_keys(&pvs).unwrap(),
+            KeyMigration {
+                moved: 0,
+                refused: Vec::new(),
+                colliding: vec!["X:Y-Z".to_string()],
+            }
+        );
+        assert!(unshared.exists() && shared.exists());
     }
 
     #[tokio::test]
