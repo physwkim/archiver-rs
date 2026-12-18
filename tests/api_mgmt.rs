@@ -2431,6 +2431,22 @@ async fn test_archive_pv_honours_java_sampling_parameters() {
             period_secs: 1.0
         }))
     );
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/archivePV?pv=JAVA:EmptyPeriod&samplingmethod=SCAN&samplingperiod=",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        mode("JAVA:EmptyPeriod"),
+        Some(RequestedSampling::Fallback(SampleMode::Scan {
+            period_secs: 1.0
+        })),
+        "an empty period is not given"
+    );
 }
 
 #[tokio::test]

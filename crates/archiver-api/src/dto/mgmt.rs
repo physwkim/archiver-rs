@@ -100,10 +100,12 @@ pub struct ArchivePvRequest {
 
 impl ArchivePvRequest {
     /// The sampling asked for; the period a number or a string that reads
-    /// as one.
+    /// as one, an empty one not given, as Java reads it
+    /// (ArchivePVAction.java:103).
     pub fn requested_sampling(&self) -> Result<RequestedSampling, String> {
         let period = match &self.sampling_period {
             None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if s.is_empty() => None,
             Some(serde_json::Value::Number(n)) => n.as_f64(),
             Some(serde_json::Value::String(s)) => Some(
                 s.trim()
