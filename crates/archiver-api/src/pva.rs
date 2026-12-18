@@ -245,7 +245,17 @@ fn collect_samples(
             let mut stream = query_data(storage.as_ref(), &pv, start, end, post).await?;
             let mut out = Vec::new();
             let mut leading = Leading::before(start);
-            'stream: while let Some(sample) = stream.next_event()? {
+            // A stream that fails ends the answer with what it gave, as
+            // Java's PvaGetPVData and the HTTP drain end it.
+            'stream: loop {
+                let sample = match stream.next_event() {
+                    Ok(Some(sample)) => sample,
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(pv, "Retrieval stopped: {e:#}");
+                        break;
+                    }
+                };
                 for sample in leading.admit(sample).into_iter().flatten() {
                     out.push(sample);
                     if out.len() >= PVA_RPC_LIMIT {
@@ -512,6 +522,76 @@ mod tests {
         query.fields[2].1 = from;
         let refused = run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(backwards));
         assert!(refused.is_err());
+    }
+
+    /// A summary of a text PV answers no bins, as the HTTP one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_summary_of_text_answers_no_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("T:Text", ArchDbType::ScalarString, &SampleMode::Monitor, 1)
+            .unwrap();
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for offset in [10i64, 20] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let sample =
+                ArchiverSample::new(ts.into(), ArchiverValue::ScalarString(format!("s{offset}")));
+            storage
+                .append_event_with_meta(
+                    "T:Text",
+                    ArchDbType::ScalarString,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let pv_query: Arc<dyn PvQueryRepository> =
+            Arc::new(RegistryRepository::new(registry.clone()));
+
+        let mut q = PvStructure::new("");
+        for (name, value) in [
+            ("pv", "mean_60(T:Text)".to_string()),
+            ("from", year_start.to_rfc3339()),
+            (
+                "to",
+                (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+            ),
+        ] {
+            q.fields.push((
+                name.into(),
+                PvField::Scalar(ScalarValue::String(value.into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        let (_, value) = run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(root))
+            .expect("rpc ok");
+        let PvField::Structure(resp) = value else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(table))) =
+            resp.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let Some((_, PvField::ScalarArray(column))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value column");
+        };
+        assert!(column.is_empty(), "{column:?}");
     }
 
     /// `getData` reads its PV and post-processor as Java's PvaGetPVData
