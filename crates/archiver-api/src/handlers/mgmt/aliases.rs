@@ -1,5 +1,6 @@
 use axum::extract::{Query, State};
-use axum::response::IntoResponse;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -13,16 +14,46 @@ pub struct AliasParams {
     pub aliasname: String,
 }
 
+/// The request `endpoint` for `params`, sent to the appliance that
+/// archives the alias's PV, as Java's Add/RemoveAliasAction route it.
+async fn to_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+    endpoint: &str,
+    params: &AliasParams,
+) -> Option<Response> {
+    let qs = format!(
+        "pv={}&aliasname={}",
+        urlencoding::encode(&params.pv),
+        urlencoding::encode(&params.aliasname),
+    );
+    super::try_mgmt_dispatch(state, &params.pv, endpoint, &qs, headers).await
+}
+
 /// `GET /mgmt/bpl/addAlias?pv=<target>&aliasname=<alias>`
 /// Java-compatible: `pv` is the real PV, `aliasname` is the alias.
 pub async fn add_alias(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AliasParams>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     if params.pv.is_empty() || params.aliasname.is_empty() {
         return Err(ApiError::BadRequest(
             "pv and aliasname are required".to_string(),
         ));
+    }
+    if let Some(resp) = to_owner(&state, &headers, "addAlias", &params).await {
+        return Ok(resp);
+    }
+    // Java refuses an alias name any appliance has a PV of.
+    if state
+        .pv_query
+        .get_pv(&params.aliasname)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        super::pv_control::refuse_claimed_elsewhere(&state, &params.aliasname).await?;
     }
     state
         .pv_cmd
@@ -33,7 +64,7 @@ pub async fn add_alias(
         "pv": params.pv,
         "aliasname": params.aliasname,
     });
-    Ok(axum::Json(resp))
+    Ok(axum::Json(resp).into_response())
 }
 
 /// `GET /mgmt/bpl/removeAlias?pv=<target>&aliasname=<alias>`
@@ -43,12 +74,16 @@ pub async fn add_alias(
 /// an unrelated alias and getting back a misleading "ok" response.
 pub async fn remove_alias(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AliasParams>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     if params.pv.is_empty() || params.aliasname.is_empty() {
         return Err(ApiError::BadRequest(
             "pv and aliasname are required".to_string(),
         ));
+    }
+    if let Some(resp) = to_owner(&state, &headers, "removeAlias", &params).await {
+        return Ok(resp);
     }
     // Validate the alias actually targets `pv` BEFORE deleting. If the row
     // doesn't exist at all, fall through to the existing idempotent
@@ -85,7 +120,7 @@ pub async fn remove_alias(
         "pv": params.pv,
         "aliasname": params.aliasname,
     });
-    Ok(axum::Json(resp))
+    Ok(axum::Json(resp).into_response())
 }
 
 /// `GET /mgmt/bpl/getAllAliases`

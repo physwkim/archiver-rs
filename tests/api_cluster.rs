@@ -984,6 +984,74 @@ async fn test_a_name_a_peer_claims_gets_no_row_here() {
     }
 }
 
+/// An alias change for a PV a peer archives is made by that peer, and an
+/// alias name a peer has a PV of is refused, as in Java.
+#[tokio::test]
+async fn test_alias_changes_go_to_the_pvs_owner() {
+    let taken: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = taken.clone();
+    let peer = axum::Router::new()
+        .route(
+            "/mgmt/bpl/getPVStatus",
+            axum::routing::get(|uri: axum::http::Uri| async move {
+                let owned = uri.query().unwrap_or_default().contains("OWNED");
+                let status = if owned {
+                    "Being archived"
+                } else {
+                    "Not being archived"
+                };
+                axum::Json(serde_json::json!({ "status": status }))
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(uri.to_string());
+                axum::Json(serde_json::json!({"status": "ok"}))
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv(
+            "HERE:Target",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    for endpoint in ["addAlias", "removeAlias"] {
+        let uri = format!("/mgmt/bpl/{endpoint}?pv=OWNED:PV&aliasname=OWNED:Alias");
+        let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    }
+    assert!(local_reg.get_pv("OWNED:Alias").unwrap().is_none());
+    let taken = taken.lock().unwrap().clone();
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    assert!(
+        taken[0].starts_with("/mgmt/bpl/addAlias?pv=OWNED%3APV"),
+        "{taken:?}"
+    );
+    assert!(
+        taken[1].starts_with("/mgmt/bpl/removeAlias?pv=OWNED%3APV"),
+        "{taken:?}"
+    );
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/addAlias?pv=HERE:Target&aliasname=OWNED:Elsewhere",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(local_reg.get_pv("OWNED:Elsewhere").unwrap().is_none());
+}
+
 /// A peer that says it archives every PV and drops every other request.
 async fn start_owner_that_drops_requests() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
