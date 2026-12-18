@@ -91,7 +91,7 @@ pub trait ArchiverQuery: Send + Sync {
     fn archive_requested(&self, pv: &str) -> bool;
     fn get_currently_disconnected_pvs(&self) -> Vec<String>;
     /// Per-PV counter snapshots for the BPL drop / rate / connection
-    /// reports. Returns one entry per actively-archived PV.
+    /// reports: one entry per PV being archived, none for a paused one.
     fn all_pv_counters(&self) -> Vec<(String, PvCountersDto)>;
     /// One-shot live CA fetch for `pv`. Returns `None` if the PV is
     /// not actively archived; otherwise `Some(Ok(json_value))` on a

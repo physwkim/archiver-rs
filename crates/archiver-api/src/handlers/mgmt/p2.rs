@@ -1030,24 +1030,16 @@ pub async fn pvs_by_dropped_events_timestamp(
     )
 }
 
-/// `GET /mgmt/bpl/getPVsByDroppedEventsTypeChange?limit=<n>`: paused PVs
-/// left out, as Java's report does.
+/// `GET /mgmt/bpl/getPVsByDroppedEventsTypeChange?limit=<n>`
 pub async fn pvs_by_dropped_events_type_change(
     State(state): State<AppState>,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    let counters = state
-        .archiver_query
-        .all_pv_counters()
-        .into_iter()
-        .filter(|(pv, _)| {
-            !matches!(
-                state.pv_query.get_pv(pv),
-                Ok(Some(r)) if r.status == PvStatus::Paused
-            )
-        })
-        .collect();
-    pvs_by_dropped_events(counters, |c| c.type_change_drops, q.limit)
+    pvs_by_dropped_events(
+        state.archiver_query.all_pv_counters(),
+        |c| c.type_change_drops,
+        q.limit,
+    )
 }
 
 /// `GET /mgmt/bpl/getPVsByWriteErrors?limit=<n>`: PVs whose samples the

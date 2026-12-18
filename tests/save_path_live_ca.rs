@@ -46,11 +46,7 @@ fn loopback(port: u16) -> Vec<SocketAddr> {
 }
 
 fn counters(mgr: &ChannelManager, pv: &str) -> PvCountersSnapshot {
-    mgr.all_pv_counters()
-        .into_iter()
-        .find(|(n, _)| n == pv)
-        .map(|(_, c)| c)
-        .expect("counters for PV")
+    PvCountersSnapshot::from(&*mgr.pv_counters(pv).expect("counters for PV"))
 }
 
 /// In-process CA server, archiver manager, write pool, and a writer
@@ -609,11 +605,11 @@ async fn an_abort_ends_every_request_for_the_pv() {
     Arc::into_inner(s).expect("no other owner").finish().await;
 }
 
-/// A paused PV keeps its process-lifetime counters in the reports: Java
-/// keeps the stopped channel in the engine's channel list, so the drop
-/// and event-rate reports still show it. `destroy_pv` is what removes it.
+/// A paused PV leaves the counters reports, as Java's pause takes it off
+/// the engine's channel list, but keeps its process-lifetime counters
+/// for its resume; `destroy_pv` is what removes those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn paused_pv_stays_in_the_counters_reports() {
+async fn a_paused_pv_leaves_the_counters_reports() {
     const PV: &str = "SMOKE:CA:COUNTERS";
     let s = Stack::start(PV).await;
     let t0 = SystemTime::now();
@@ -625,12 +621,14 @@ async fn paused_pv_stays_in_the_counters_reports() {
     wait_on_disk(&s, t0, &first).await;
     let before = counters(&s.mgr, PV);
 
+    assert!(s.mgr.all_pv_counters().iter().any(|(n, _)| n == PV));
+
     s.mgr.pause_pv(PV).await.unwrap();
+    assert!(s.mgr.all_pv_counters().iter().all(|(n, _)| n != PV));
     let after = counters(&s.mgr, PV);
     assert_eq!(after.events_received, before.events_received, "{after:?}");
     assert!(before.last_event_unix_secs.is_some(), "{before:?}");
     assert_eq!(after.last_event_unix_secs, before.last_event_unix_secs);
-    assert!(s.mgr.pv_counters(PV).is_some());
 
     s.mgr.destroy_pv(PV).await.unwrap();
     assert!(s.mgr.pv_counters(PV).is_none());

@@ -2920,8 +2920,8 @@ async fn test_archive_pv_plain_list_keeps_the_protocol_prefix() {
 }
 
 /// Java's getPVsByDroppedEvents* reports: `eventsDropped` as a string,
-/// most first and by name on a tie, `limit` of them; the type-change one
-/// leaves paused PVs out.
+/// most first and by name on a tie, `limit` of them; a paused PV is in
+/// none, as Java's pause takes it off the engine's channel list.
 #[tokio::test]
 async fn test_pvs_by_dropped_events_reports() {
     use archiver_api::services::traits::PvCountersDto;
@@ -2946,6 +2946,9 @@ async fn test_pvs_by_dropped_events_reports() {
             .unwrap();
     }
     registry.set_status("PV:C", PvStatus::Paused).unwrap();
+    archiver_api::services::traits::ArchiverCommand::pause_pv(engine.as_ref(), "PV:C")
+        .await
+        .unwrap();
     let report = |path: &str| {
         let app = app.clone();
         let uri = format!("/mgmt/bpl/{path}");
@@ -2954,7 +2957,6 @@ async fn test_pvs_by_dropped_events_reports() {
     let all = serde_json::json!([
         {"pvName": "PV:B", "eventsDropped": "7"},
         {"pvName": "PV:A", "eventsDropped": "3"},
-        {"pvName": "PV:C", "eventsDropped": "3"},
     ]);
     assert_eq!(report("getPVsByDroppedEventsBuffer").await, all);
     assert_eq!(report("getPVsByDroppedEventsTimestamp").await, all);
@@ -2965,13 +2967,7 @@ async fn test_pvs_by_dropped_events_reports() {
             {"pvName": "PV:A", "eventsDropped": "3"},
         ])
     );
-    assert_eq!(
-        report("getPVsByDroppedEventsTypeChange").await,
-        serde_json::json!([
-            {"pvName": "PV:B", "eventsDropped": "7"},
-            {"pvName": "PV:A", "eventsDropped": "3"},
-        ])
-    );
+    assert_eq!(report("getPVsByDroppedEventsTypeChange").await, all);
 }
 
 /// getPVsByWriteErrors lists the PVs whose samples the write path lost or

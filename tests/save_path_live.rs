@@ -205,12 +205,7 @@ impl Live {
     }
 
     fn counters(&self) -> PvCountersSnapshot {
-        self.mgr
-            .all_pv_counters()
-            .into_iter()
-            .find(|(n, _)| n == self.name)
-            .map(|(_, c)| c)
-            .expect("counters for PV")
+        PvCountersSnapshot::from(&*self.mgr.pv_counters(self.name).expect("counters for PV"))
     }
 
     async fn wait_connected(&self, want: bool, budget: Duration) {

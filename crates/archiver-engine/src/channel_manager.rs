@@ -2140,15 +2140,19 @@ impl ChannelManager {
         self.counters.get(pv_name).map(|c| c.value().clone())
     }
 
-    /// Snapshot the counters of every PV this process has started,
-    /// paused included: Java keeps a stopped channel in the engine's
-    /// channel list, so the drop and event-rate reports still cover it.
-    /// Returns `(pv_name, PvCountersSnapshot)` so callers don't have to
-    /// handle Arc.
+    /// Snapshot the counters of every PV with a running channel: Java's
+    /// engine reports walk its channel list, which a pause leaves
+    /// (`ArchiveEngine.pauseArchivingPV`). Returns
+    /// `(pv_name, PvCountersSnapshot)` so callers don't have to handle Arc.
     pub fn all_pv_counters(&self) -> Vec<(String, PvCountersSnapshot)> {
-        self.counters
+        self.channels
             .iter()
-            .map(|e| (e.key().clone(), PvCountersSnapshot::from(&**e.value())))
+            .map(|e| {
+                (
+                    e.key().clone(),
+                    PvCountersSnapshot::from(&*e.value().counters),
+                )
+            })
             .collect()
     }
 

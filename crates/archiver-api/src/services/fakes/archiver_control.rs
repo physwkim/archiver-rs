@@ -125,6 +125,7 @@ impl ArchiverQuery for FakeArchiverControl {
         state
             .archived
             .iter()
+            .filter(|pv| !state.paused.contains(*pv))
             .map(|pv| {
                 let counters = state.counters.get(pv).cloned().unwrap_or_default();
                 (pv.clone(), counters)

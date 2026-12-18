@@ -84,9 +84,8 @@ pub async fn get_recently_modified_pvs(
 }
 
 /// `GET /mgmt/bpl/getSilentPVsReport?limit=<n>`: Java's engine
-/// `SilentPVReport`, every PV this process archives, paused included,
-/// the one heard from longest ago first and one never heard from as
-/// `Never`.
+/// `SilentPVReport`, every PV whose channel this process runs, the one
+/// heard from longest ago first and one never heard from as `Never`.
 pub async fn get_silent_pvs_report(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<super::p2::LimitQuery>,
