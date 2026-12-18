@@ -2634,9 +2634,20 @@ impl StoragePlugin for PlainPbStoragePlugin {
     }
 
     async fn sync_pv_durable(&self, pv: &str, since: u64) -> anyhow::Result<()> {
-        for path in list_pv_pb_files(&self.root_folder, pv)? {
-            self.sync_partition(pv, &path)
+        let files = list_pv_pb_files(&self.root_folder, pv)?;
+        for path in &files {
+            self.sync_partition(pv, path)
                 .with_context(|| format!("syncing {path:?}"))?;
+        }
+        // Appends make a PV's directories without syncing them: each
+        // level's entry is made durable in the one above, up to the root.
+        let mut level = files.first().and_then(|path| path.parent());
+        while let Some(dir) = level.filter(|dir| *dir != self.root_folder) {
+            let parent = dir.parent();
+            if let Some(parent) = parent {
+                Self::sync_dir(parent).with_context(|| format!("syncing {parent:?}"))?;
+            }
+            level = parent;
         }
         if PlainPbStoragePlugin::loss_epoch(self, pv) != since {
             anyhow::bail!("{pv}'s writer lost bytes since its appends began");
@@ -3431,6 +3442,44 @@ mod tests {
             let left = list_key_files(dir.path(), &key, ext).unwrap();
             assert!(left.is_empty(), "{left:?}");
         }
+    }
+
+    /// `sync_pv_durable` syncs every directory level of a PV up to the
+    /// root, as appends made them unsynced: a level it cannot open fails
+    /// it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_pv_durable_syncs_every_level_up_to_the_root() {
+        use crate::types::ArchiverValue;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("STS", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+        let pv = "BL01:ID:Gain";
+        plugin
+            .append_event(pv, sample.value.db_type(), &sample)
+            .await
+            .unwrap();
+        let since = StoragePlugin::loss_epoch(&plugin, pv);
+        StoragePlugin::sync_pv_durable(&plugin, pv, since)
+            .await
+            .unwrap();
+
+        // Searchable, so the PV's files are reached, but not readable.
+        let top = dir.path().join("BL01");
+        assert!(plugin.file_path_for(pv, at).starts_with(top.join("ID")));
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o311)).unwrap();
+        if std::fs::File::open(&top).is_ok() {
+            eprintln!("skipped: root opens a mode-311 directory");
+            return;
+        }
+        let synced = StoragePlugin::sync_pv_durable(&plugin, pv, since).await;
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(synced.is_err());
     }
 
     /// `sync_pv_durable` puts a PV's buffered bytes in its files and fails
