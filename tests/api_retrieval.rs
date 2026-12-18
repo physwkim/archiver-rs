@@ -1280,6 +1280,52 @@ async fn get_data_reads_the_store_only_as_far_ahead_as_the_client() {
     }
 }
 
+/// A raw answer, what a peer fetches to fill a failover gap, is not cut
+/// at the JSON and CSV default cap of a million samples.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_data_raw_sends_past_the_default_cap() {
+    const LEN: usize = 1_000_010;
+    let from = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage: Arc::new(PlentyStorage {
+            from,
+            len: LEN,
+            read: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let uri = format!(
+        "/retrieval/data/getData.raw?pv=PLENTY:PV&from={}&to={}",
+        to_rfc3339(from),
+        to_rfc3339(from + Duration::from_secs(3600)),
+    );
+    let resp = app.oneshot(get_request(&uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    // One header line, then a line per sample.
+    let lines = body.iter().filter(|&&b| b == b'\n').count();
+    assert_eq!(lines - 1, LEN);
+}
+
 /// A summary of a text PV sends no bins: Java's `getValue` throws for text,
 /// so a summary of it has no value, not a NaN.
 #[tokio::test]
