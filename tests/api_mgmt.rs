@@ -91,7 +91,11 @@ async fn test_archive_pv_answers_a_held_pv_without_its_op_lock() {
     let app = build_router(state, &SecurityConfig::default());
     let _held = archiver.hold_pvs(&["HELD:PV"]).await.unwrap();
 
-    for body in [r#"{"pv":"HELD:PV"}"#, r#"[{"pv":"HELD:PV"}]"#] {
+    for body in [
+        r#"{"pv":"HELD:PV"}"#,
+        r#"[{"pv":"HELD:PV"}]"#,
+        r#"[{"pv":"HELD:PV","appliance":"any"}]"#,
+    ] {
         let req = Request::builder()
             .method("POST")
             .uri("/mgmt/bpl/archivePV")

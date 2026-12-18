@@ -944,7 +944,12 @@ async fn test_archive_pv_batch_asks_a_peer_once() {
     let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
     let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
 
-    let body = serde_json::json!([{"pv": "BATCH:A"}, {"pv": "BATCH:B"}, {"pv": "BATCH:C"}]);
+    let body = serde_json::json!([
+        {"pv": "BATCH:A"},
+        {"pv": "BATCH:B"},
+        {"pv": "BATCH:C"},
+        {"pv": "BATCH:D", "appliance": "local"},
+    ]);
     let req = Request::builder()
         .method("POST")
         .uri("/mgmt/bpl/archivePV")
@@ -954,7 +959,7 @@ async fn test_archive_pv_batch_asks_a_peer_once() {
     let resp = app.oneshot(req).await.unwrap();
     let text = body_to_string(resp.into_body()).await;
     let results: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
-    assert_eq!(results.len(), 3, "{text}");
+    assert_eq!(results.len(), 4, "{text}");
     for r in &results {
         assert_eq!(r["status"], "Already archived on peer", "{text}");
     }

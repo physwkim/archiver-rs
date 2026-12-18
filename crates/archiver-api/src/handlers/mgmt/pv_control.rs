@@ -139,10 +139,17 @@ async fn bulk_archive_requests(
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
     let mut results = Vec::with_capacity(reqs.len());
 
-    let here = |req: &ArchivePvRequest| is_proxied || req.appliance.is_none();
+    // The other appliance an entry is aimed at; an entry aimed at none is
+    // answered here, as archive_single_pv answers it.
+    let aimed_at = |req: &ArchivePvRequest| -> Option<String> {
+        let cluster = state.cluster.as_ref().filter(|_| !is_proxied)?;
+        req.appliance
+            .clone()
+            .filter(|name| name != cluster.identity_name())
+    };
     let names: Vec<&str> = reqs
         .iter()
-        .filter(|req| here(req))
+        .filter(|req| aimed_at(req).is_none())
         .filter_map(|req| req.pv.as_deref())
         .map(|raw| archiver_core::registry::parse_pv_with_protocol(raw).1)
         .collect();
@@ -172,7 +179,8 @@ async fn bulk_archive_requests(
             continue;
         };
         let (protocol, pv) = archiver_core::registry::parse_pv_with_protocol(pv_raw);
-        if here(req) && held.contains(pv) {
+        let target = aimed_at(req);
+        if target.is_none() && held.contains(pv) {
             results.push(BulkResult {
                 pv_name: pv.to_string(),
                 status: "Already submitted".to_string(),
@@ -190,19 +198,9 @@ async fn bulk_archive_requests(
             }
         };
 
-        let target = if is_proxied {
-            None
-        } else if let Some(ref target_name) = req.appliance {
-            if let Some(ref cluster) = state.cluster {
-                if target_name != cluster.identity_name() {
-                    Some(target_name.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else if let Some(outcome) = elsewhere.get(pv) {
+        if target.is_none()
+            && let Some(outcome) = elsewhere.get(pv)
+        {
             let refusal = match outcome {
                 RemoteStatusOutcomeDto::NotArchived => None,
                 RemoteStatusOutcomeDto::Found(_) => Some("Already archived on peer".to_string()),
@@ -215,10 +213,7 @@ async fn bulk_archive_requests(
                 });
                 continue;
             }
-            None
-        } else {
-            None
-        };
+        }
 
         match target {
             Some(peer_name) => {
