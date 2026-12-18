@@ -91,6 +91,31 @@ fn accept_ioc_timestamp(
 }
 
 #[cfg(test)]
+mod timestamp_drop_count_tests {
+    use super::*;
+
+    /// A drop is counted as Java counts one: the first at any timestamp,
+    /// the epoch included, then not again for the same timestamp until
+    /// a sample is stored, and never for the stored high-water.
+    #[test]
+    fn a_drop_counts_once_for_its_timestamp() {
+        let c = PvCounters::default();
+        let drops = || c.timestamp_drops.load(Ordering::Relaxed);
+        let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        c.timestamp_dropped(at(0));
+        c.timestamp_dropped(at(0));
+        assert_eq!(drops(), 1);
+        c.timestamp_dropped(at(5));
+        assert_eq!(drops(), 2);
+        c.sample_stored(unix_nanos(at(10)));
+        c.timestamp_dropped(at(10));
+        assert_eq!(drops(), 2);
+        c.timestamp_dropped(at(5));
+        assert_eq!(drops(), 3);
+    }
+}
+
+#[cfg(test)]
 mod ioc_timestamp_gate_tests {
     use super::*;
 
@@ -938,8 +963,8 @@ pub struct PvCounters {
     /// shard); not part of the reported snapshot.
     pub ordering_last_ts_nanos: AtomicU64,
     /// The timestamp of the last sample counted in `timestamp_drops`
-    /// since one was stored; 0 when none.
-    last_dropped_ts_nanos: AtomicU64,
+    /// since one was stored.
+    last_dropped: Mutex<Option<SystemTime>>,
     /// `true` once the owning shard seeded `ordering_last_ts_nanos`
     /// from the store (`seed_ordering_gate`): once per life of the
     /// counters, so a resume does not read the store again.
@@ -977,7 +1002,7 @@ impl Default for PvCounters {
             shutdown_abandoned_drops: AtomicU64::new(0),
             flush_losses: AtomicU64::new(0),
             ordering_last_ts_nanos: AtomicU64::new(0),
-            last_dropped_ts_nanos: AtomicU64::new(0),
+            last_dropped: Mutex::new(None),
             gate_seeded: AtomicBool::new(false),
             in_flight: AtomicU64::new(0),
             settled: tokio::sync::Notify::new(),
@@ -991,13 +1016,21 @@ impl PvCounters {
     /// stored high-water (the same event again), nor again for the
     /// timestamp of the last drop counted.
     fn timestamp_dropped(&self, ts: SystemTime) {
-        let nanos = unix_nanos(ts);
-        if nanos == self.ordering_last_ts_nanos.load(Ordering::Relaxed) {
+        let stored = self.ordering_last_ts_nanos.load(Ordering::Relaxed);
+        if stored != 0 && unix_nanos(ts) == stored {
             return;
         }
-        if self.last_dropped_ts_nanos.swap(nanos, Ordering::Relaxed) != nanos {
+        let mut last = self.last_dropped.lock().unwrap_or_else(|e| e.into_inner());
+        if last.replace(ts) != Some(ts) {
             self.timestamp_drops.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// A sample of this PV went to the store.
+    fn sample_stored(&self, ts_nanos: u64) {
+        self.ordering_last_ts_nanos
+            .fetch_max(ts_nanos, Ordering::Relaxed);
+        *self.last_dropped.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// An event of this PV arrived at `now`; only [`Link::sample`] says so.
@@ -6035,9 +6068,7 @@ async fn shard_handle_sample(
     // so this bump only ever sets the high-water to a ts the
     // shard explicitly accepted into the storage layer.
     if let Some(ref c) = counters_for_post {
-        c.ordering_last_ts_nanos
-            .fetch_max(ts_nanos, Ordering::Relaxed);
-        c.last_dropped_ts_nanos.store(0, Ordering::Relaxed);
+        c.sample_stored(ts_nanos);
     }
     match res {
         Ok(Ok(Ok(()))) => {
