@@ -1314,6 +1314,38 @@ async fn a_lost_circuit_is_a_disconnect() {
     s.finish().await;
 }
 
+/// An update dropped for its timestamp was still heard from the IOC:
+/// Java stamps the last event before its timestamp check
+/// (ArchiveChannel.addValueToBuffer), so the PV is not silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_dropped_for_its_timestamp_is_heard() {
+    const PV: &str = "SMOKE:CA:STALE";
+    let ioc_t0 = SystemTime::now() - Duration::from_secs(2 * 3600);
+    let s = Ioc::start(&[(PV, reading(1.0, ioc_t0, 0, 0))]).await;
+    s.archive(PV, SampleMode::Monitor).await;
+    s.wait_stored(PV, 1.0).await;
+    assert_eq!(counters(&s.mgr, PV).events_received, 1);
+
+    s.post(
+        PV,
+        reading(2.0, ioc_t0 + Duration::from_secs(10), 0, 0),
+        EventMask::LOG,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while counters(&s.mgr, PV).timestamp_drops == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stale update was never dropped: {:?}",
+            counters(&s.mgr, PV)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let c = counters(&s.mgr, PV);
+    assert_eq!(c.events_received, 2, "{c:?}");
+
+    s.finish().await;
+}
+
 /// An archived field whose circuit drops is not a monitor error either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_archived_field_losing_its_circuit_is_not_an_error() {

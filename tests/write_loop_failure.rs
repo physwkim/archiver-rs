@@ -1794,50 +1794,6 @@ async fn type_gate_accepts_new_registry_type_from_a_new_task() {
     shutdown(sd_tx, join).await;
 }
 
-/// The real type-change signal is the value the IOC now sends
-/// disagreeing with the archived type — the exact pair the PB codec
-/// refuses. That must be dropped at the shard with the observed type
-/// recorded, not surface as a storage write error.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn type_gate_drops_value_that_disagrees_with_registry_type() {
-    let storage = InjectingStorage::new();
-    let registry = Arc::new(PvRegistry::in_memory().unwrap());
-    registry
-        .register_pv("A", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
-        .unwrap();
-    let (tx, sd_tx, join) = spawn_loop(storage.clone(), registry.clone(), fast_cfg());
-
-    let counters = Arc::new(PvCounters::default());
-    tx.send(pv_sample("A", ts(100), 1.0, &counters))
-        .await
-        .unwrap();
-    tx.send(PvSample::new(
-        "A".to_string(),
-        ArchDbType::ScalarDouble,
-        ArchiverSample::new(ts(200), ArchiverValue::ScalarInt(7)),
-        Some(1),
-        Some(counters.clone()),
-    ))
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let a: Vec<_> = storage
-        .appends_snapshot()
-        .into_iter()
-        .filter(|r| r.pv == "A")
-        .collect();
-    assert_eq!(a.len(), 1, "mismatched value must not reach storage: {a:?}");
-    assert_eq!(counters.type_change_drops.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        counters.latest_observed_dbr.load(Ordering::Relaxed),
-        ArchDbType::ScalarInt as i32,
-        "latest_observed_dbr must name the type the IOC now sends"
-    );
-    assert_eq!(counters.storage_write_errors.load(Ordering::Relaxed), 0);
-    shutdown(sd_tx, join).await;
-}
-
 /// Ordering state belongs to the archiving task. After deletePV +
 /// re-archive the new task must not inherit the dead task's last
 /// timestamp and drop its (legitimately older) first samples.

@@ -334,12 +334,13 @@ impl Link {
         info.state = PvConnectionState::Connected;
     }
 
-    /// An update arrived at `now`. `Some` for the first one since the
-    /// channel (re)connected.
+    /// An update of the archived type arrived at `now`. `Some` for the
+    /// first one since the channel (re)connected.
     fn sample(&self, now: SystemTime) -> Option<FirstAfterConnect> {
         let mut s = self.lock();
         Self::mark_up(&mut s.info, now);
         s.info.last_event_time = Some(now);
+        self.counters.received(now);
         s.pending.take()
     }
 
@@ -604,8 +605,8 @@ mod scan_gate_tests {
 /// disconnects and are read lock-free from the report endpoints.
 #[derive(Debug)]
 pub struct PvCounters {
-    /// Total events produced by monitor/scan, including those that
-    /// later got dropped before write.
+    /// Total events of the archived type, including those that later
+    /// got dropped before write.
     pub events_received: AtomicU64,
     /// Total events successfully written to storage.
     pub events_stored: AtomicU64,
@@ -733,7 +734,7 @@ impl Default for PvCounters {
 }
 
 impl PvCounters {
-    /// An event of this PV arrived at `now`.
+    /// An event of this PV arrived at `now`; only [`Link::sample`] says so.
     fn received(&self, now: SystemTime) {
         let secs = unix_secs(now);
         self.events_received.fetch_add(1, Ordering::Relaxed);
@@ -1024,9 +1025,9 @@ pub struct PvSample {
     pub dbr_type: ArchDbType,
     pub sample: ArchiverSample,
     pub element_count: Option<i32>,
-    /// Counter handle used by the write loop to record timestamp /
-    /// type-change drops. None on samples produced before counter
-    /// support was wired up — write_loop tolerates the absence.
+    /// Counter handle used by the write loop to record timestamp
+    /// drops. None on samples produced before counter support was
+    /// wired up — write_loop tolerates the absence.
     pub counters: Option<Arc<PvCounters>>,
     /// Released when the sample is dropped, on whichever path.
     _in_flight: InFlight,
@@ -2360,14 +2361,15 @@ fn pva_handle_event(
     drift_secs: u64,
 ) {
     let now = SystemTime::now();
-    let first = link.sample(now);
-    counters.received(now);
-
     let Some(value) = pv_field_scalar_to_archiver(field, canonical_desc) else {
         counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
         debug!(pv = pv_name, "PVA event has no archiver mapping; dropping");
         return;
     };
+    if !of_archived_type(&value, dbr_type, pv_name, counters) {
+        return;
+    }
+    let first = link.sample(now);
 
     let reading = Reading::from_pva(value, field);
     if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first.is_some()) {
@@ -2402,6 +2404,28 @@ fn pva_handle_event(
 /// space. A sample the queue will not take is parked for
 /// `drain_overflow_slot`; only the parked sample it replaces is lost. A
 /// closed channel means the write pool is gone (shutdown).
+/// Whether `value` is of the type `pv` is archived as. Java drops a
+/// value of another type before the event counts as heard
+/// (EPICS_V3_PV.fireDroppedSampleTypeChange), and `encode_sample`
+/// refuses one; the operator must changeTypeForPV to accept it.
+fn of_archived_type(
+    value: &ArchiverValue,
+    dbr_type: ArchDbType,
+    pv: &str,
+    counters: &PvCounters,
+) -> bool {
+    let observed = value.db_type();
+    if observed == dbr_type {
+        return true;
+    }
+    counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
+    counters
+        .latest_observed_dbr
+        .store(observed as i32, Ordering::Relaxed);
+    debug!(pv, archived = ?dbr_type, ?observed, "Dropping type-changed sample");
+    false
+}
+
 fn offer_pva_update(
     update: Update,
     pv_name: &str,
@@ -2884,6 +2908,10 @@ async fn monitor_loop(
                     match result {
                         Some(Ok(snapshot)) => {
                             let now = SystemTime::now();
+                            let reading = Reading::from_ca(dbr_type, &snapshot);
+                            if !of_archived_type(&reading.value, dbr_type, &pv_name, &counters) {
+                                continue;
+                            }
                             // Java parity (11e554d0): use the IOC-reported
                             // timestamp, not receive-time, so latency
                             // doesn't smear sample times. The first
@@ -2892,7 +2920,6 @@ async fn monitor_loop(
                             // floor and the future bound apply to every
                             // sample — see `accept_ioc_timestamp`.
                             let first = link.sample(now);
-                            let reading = Reading::from_ca(dbr_type, &snapshot);
                             if !accept_ioc_timestamp(
                                 reading.timestamp,
                                 now,
@@ -2907,7 +2934,6 @@ async fn monitor_loop(
                                 );
                                 continue;
                             }
-                            counters.received(now);
                             let update = Update {
                                 sample: reading.into_sample(&extras, first, now),
                                 element_count,
@@ -3194,7 +3220,10 @@ mod overflow_slot_tests {
 
         /// One monitor event carrying `v`, `age` seconds old.
         fn event(&self, v: f64, age: i64) {
-            let field = nt_double(v, self.now - age);
+            self.send(nt_double(v, self.now - age));
+        }
+
+        fn send(&self, field: PvField) {
             pva_handle_event(
                 &field,
                 &field.descriptor(),
@@ -3248,6 +3277,44 @@ mod overflow_slot_tests {
         cancel.cancel();
         drainer.await.unwrap();
         assert_eq!(p.overflow_drops(), 1);
+    }
+
+    /// An event of another type than the archived one is dropped before
+    /// it counts as heard, and the next event is still the first since
+    /// the connect (Java drops it in EPICS_V3_PV, ahead of
+    /// ArchiveChannel.addValueToBuffer).
+    #[tokio::test]
+    async fn an_event_of_another_type_is_dropped_before_it_is_heard() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let p = Producer::new(tx);
+        let mut ts = PvStructure::new("time_t");
+        ts.fields.push((
+            "secondsPastEpoch".into(),
+            PvField::Scalar(ScalarValue::Long(p.now)),
+        ));
+        let mut nt = PvStructure::new("epics:nt/NTScalar:1.0");
+        nt.fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Int(7))));
+        nt.fields.push(("timeStamp".into(), PvField::Structure(ts)));
+        p.send(PvField::Structure(nt));
+
+        assert!(rx.try_recv().is_err());
+        let c = PvCountersSnapshot::from(&*p.counters);
+        assert_eq!(
+            (c.type_change_drops, c.latest_observed_dbr),
+            (1, Some(ArchDbType::ScalarInt as i32))
+        );
+        assert_eq!((c.events_received, c.last_event_unix_secs), (0, None));
+        assert_eq!(p.link.info().last_event_time, None);
+
+        p.event(1.0, 0);
+        let first = rx.recv().await.unwrap().sample;
+        assert!(
+            first.field_values.iter().any(|(k, _)| k == "startup"),
+            "{:?}",
+            first.field_values
+        );
+        assert_eq!(p.counters.events_received.load(Ordering::Relaxed), 1);
     }
 
     /// A sample that arrives while an older one is parked must not
@@ -4111,8 +4178,9 @@ fn dbr_field_to_arch_type(field_type: DbFieldType) -> ArchDbType {
 /// CA delivers a waveform whose current element count (NORD) is 1 as
 /// the scalar variant — autosize subscriptions and gets carry count 1,
 /// which decodes as a scalar — so a scalar arriving for a waveform PV
-/// is promoted to its one-element vector here. The shard type gate
-/// then compares the registered type against itself. An array arriving
+/// is promoted to its one-element vector here. The type gate
+/// ([`of_archived_type`]) then compares the registered type against
+/// itself. An array arriving
 /// for a scalar PV is left alone: that is a real type change.
 fn epics_value_to_archiver(dbr_type: ArchDbType, val: &EpicsValue) -> ArchiverValue {
     let value = match val {
@@ -5242,36 +5310,6 @@ async fn shard_handle_sample(
             );
             return;
         }
-    }
-
-    // Type-change drop, stateless. `pv_sample.dbr_type` is the
-    // registry type captured once per archiving task, so it cannot
-    // change within a task; a remembered first-seen type therefore
-    // only ever differed for a NEW task started with a different
-    // registry type (changeTypeForPV + resume, deletePV + re-archive)
-    // and then dropped every sample for the rest of the process.
-    // The real signal is the value the IOC now sends disagreeing
-    // with the archived type — the exact pair `writer::encode_sample`
-    // refuses — so compare the value's own type. The operator must
-    // changeTypeForPV to accept the new type.
-    let observed = pv_sample.sample.value.db_type();
-    if observed != pv_sample.dbr_type {
-        if let Some(ref c) = pv_sample.counters {
-            c.type_change_drops.fetch_add(1, Ordering::Relaxed);
-            // Java parity (9f2234f): record the latest observed
-            // DBR so the dropped-events report can show what the
-            // IOC is now sending vs the archived type.
-            c.latest_observed_dbr
-                .store(observed as i32, Ordering::Relaxed);
-        }
-        debug!(
-            shard = shard_idx,
-            pv = pv_sample.pv_name,
-            archived = ?pv_sample.dbr_type,
-            ?observed,
-            "Dropping type-changed sample"
-        );
-        return;
     }
 
     let meta = AppendMeta {
