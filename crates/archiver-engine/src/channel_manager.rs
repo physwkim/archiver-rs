@@ -999,8 +999,8 @@ pub struct ChannelManager {
     policy: Option<PolicyConfig>,
     /// Per-site IOC drift bound (Java parity 6538631).
     server_ioc_drift_secs: u64,
-    /// Every sample producer (monitor loops, PVA refresh tasks)
-    /// is spawned through this tracker so
+    /// Every sample producer (monitor loops, PVA refresh tasks) and
+    /// kept archive request is spawned through this tracker so
     /// [`Self::shutdown`] can wait for all of them to exit.
     tasks: TaskTracker,
     /// `true` once [`Self::shutdown`] ran. A start holds the read side
@@ -1367,7 +1367,7 @@ impl ChannelManager {
         claim: PendingGuard,
     ) {
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let _claim = claim;
             let pv = request.pv_name.as_str();
             let protocol = request.protocol.or_stored(None);
