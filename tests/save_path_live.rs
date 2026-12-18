@@ -617,3 +617,54 @@ async fn a_pva_scan_stores_each_update_once_at_its_time() {
 
     live.shutdown().await;
 }
+
+/// A field added to a running PVA PV is read from the PV's own
+/// structure on the next update, as at a fresh archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_field_added_to_a_running_pva_pv_is_read_from_its_structure() {
+    const PV: &str = "SMOKE:PVA:ADDFIELD";
+    let t0 = SystemTime::now();
+    let with_units = |v: f64, ts: SystemTime| {
+        let mut f = nt_double(v, ts);
+        set_scalar(
+            &mut f,
+            &["display", "units"],
+            ScalarValue::String("mm".into()),
+        );
+        f
+    };
+    let live = Live::start(PV, with_units(1.0, t0)).await;
+    live.archive(&SampleMode::Monitor, &[]).await;
+    let from = t0 - Duration::from_secs(60);
+    let to = SystemTime::now() + Duration::from_secs(60);
+    live.wait_stored(from, to, &[1.0], Duration::from_secs(20))
+        .await;
+
+    live.mgr
+        .update_archive_fields(PV, &["EGU".to_string()])
+        .await
+        .unwrap();
+    live.wait_connected(true, Duration::from_secs(10)).await;
+    let t1 = t0 + Duration::from_secs(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while live.stored(from, to).await.iter().all(|(_, v)| *v != 2.0) {
+        assert!(tokio::time::Instant::now() < deadline, "2.0 never stored");
+        live.pv.try_post(with_units(2.0, t1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let back = live
+        .samples(from, to)
+        .await
+        .into_iter()
+        .find(|e| e.value == ArchiverValue::ScalarDouble(2.0))
+        .unwrap();
+    assert_eq!(
+        field_value(&back, "EGU").as_deref(),
+        Some("mm"),
+        "{:?}",
+        back.field_values
+    );
+
+    live.shutdown().await;
+}

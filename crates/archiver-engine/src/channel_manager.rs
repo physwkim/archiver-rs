@@ -1324,7 +1324,9 @@ impl ChannelManager {
     /// monitor tasks for fields that left the set, spawns fresh ones for
     /// fields that joined, and leaves unchanged fields running. Serialised
     /// per-PV by an async mutex so concurrent callers can't double-spawn.
-    /// The main PV keeps running.
+    /// The main PV keeps running. A PVA PV reads its fields from its own
+    /// structure through the subscription's pvRequest, so it is
+    /// resubscribed with the new set instead.
     pub async fn update_archive_fields(
         &self,
         pv_name: &str,
@@ -1333,6 +1335,14 @@ impl ChannelManager {
         // Persist first so a restart sees the new set even if the engine
         // half of the update fails partway through.
         self.registry.update_archive_fields(pv_name, fields)?;
+
+        if self
+            .registry
+            .get_pv(pv_name)?
+            .is_some_and(|r| r.protocol == Protocol::Pva)
+        {
+            return self.resubscribe_pva(pv_name).await;
+        }
 
         // If the PV isn't currently active there's nothing more to do —
         // start_archiving_internal will pick up the new fields on resume.
@@ -1395,6 +1405,22 @@ impl ChannelManager {
             metrics::gauge!("archiver_extra_field_tasks").increment(net as f64);
         }
         Ok(())
+    }
+
+    /// Replace a running PVA PV's generation with one built from its
+    /// registry record.
+    async fn resubscribe_pva(&self, pv_name: &str) -> anyhow::Result<()> {
+        let _g = self.lock_op(pv_name).await?;
+        let Some((_key, old)) = self.channels.remove(pv_name) else {
+            return Ok(());
+        };
+        old.cancel_token.cancel();
+        old.tasks.close();
+        let record = self
+            .registry
+            .get_pv(pv_name)?
+            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
+        self.start_archiving_internal(&record).await
     }
 
     /// Stop the PV's tasks and, once nothing of it is in flight, run
