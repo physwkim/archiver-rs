@@ -284,10 +284,14 @@ impl SampleMode {
     }
 
     /// A scan every `period_secs`, raised to [`MIN_SCAN_PERIOD_SECS`] as
-    /// Java does. A period that is not finite has no timer and is refused.
+    /// Java does. A period no timer can run, not finite or past what a
+    /// `Duration` holds, is refused.
     pub fn scan(period_secs: f64) -> anyhow::Result<Self> {
-        if !period_secs.is_finite() {
-            anyhow::bail!("sampling period {period_secs} is not a finite number of seconds");
+        let period = period_secs.max(MIN_SCAN_PERIOD_SECS);
+        if !period_secs.is_finite() || std::time::Duration::try_from_secs_f64(period).is_err() {
+            anyhow::bail!(
+                "sampling period {period_secs} is not a number of seconds a timer can run"
+            );
         }
         Ok(Self::Scan {
             period_secs: period_secs.max(MIN_SCAN_PERIOD_SECS),
@@ -1318,7 +1322,7 @@ mod tests {
     #[test]
     fn a_scan_period_without_a_timer_is_never_stored() {
         let reg = PvRegistry::in_memory().unwrap();
-        for period_secs in [f64::INFINITY, f64::NAN, 0.0, -1.0, 0.05] {
+        for period_secs in [f64::INFINITY, f64::NAN, 0.0, -1.0, 0.05, 2e19] {
             let mode = SampleMode::Scan { period_secs };
             assert!(
                 reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &mode, 1)
@@ -1329,6 +1333,7 @@ mod tests {
         assert!(reg.get_pv("PV:Scan").unwrap().is_none());
         assert!(SampleMode::scan(f64::INFINITY).is_err());
         assert!(SampleMode::scan(f64::NAN).is_err());
+        assert!(SampleMode::scan(2e19).is_err());
         assert_eq!(
             SampleMode::scan(-1.0).unwrap(),
             SampleMode::Scan {
@@ -1464,6 +1469,7 @@ mod tests {
             (0.0, SampleMode::scan(MIN_SCAN_PERIOD_SECS).unwrap()),
             (-1.0, SampleMode::scan(MIN_SCAN_PERIOD_SECS).unwrap()),
             (f64::INFINITY, SampleMode::Monitor),
+            (2e19, SampleMode::Monitor),
         ] {
             reg.lock_conn()
                 .unwrap()
