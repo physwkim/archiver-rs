@@ -203,15 +203,24 @@ impl EtlExecutor {
         if let Err(e) = self.reap_orphan_checkpoints(pv).await {
             warn!(pv, "ETL checkpoint reap failed: {e:#}");
         }
-        let files = list_pv_pb_files_pub(self.source.root_folder(), pv)?;
-        let movable = select_movable(
-            &files,
-            first_event_time,
-            now,
-            self.source.partition_granularity(),
-            self.hold,
-            self.gather,
-        );
+        // Off the worker: this opens every held partition, and a hung
+        // mount would otherwise stall the runtime.
+        let (root, owned_pv) = (self.source.root_folder().to_path_buf(), pv.to_string());
+        let (granularity, hold, gather) =
+            (self.source.partition_granularity(), self.hold, self.gather);
+        let movable = tokio::task::spawn_blocking(move || {
+            let files = list_pv_pb_files_pub(&root, &owned_pv)?;
+            anyhow::Ok(select_movable(
+                &files,
+                first_event_time,
+                now,
+                granularity,
+                hold,
+                gather,
+            ))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ETL partition selection panicked: {e}"))??;
         for file in &movable {
             info!(pv, ?file, dest = self.dest.name(), "ETL moving file");
             if let Err(e) = self.move_file(pv, file).await {
@@ -1386,6 +1395,49 @@ mod tests {
             most = most.max(held);
         }
         assert!(most <= 7, "STS held up to {most} partitions of one PV");
+    }
+
+    /// Choosing what to move opens held partitions; one whose open hangs,
+    /// as on a dead mount, does not stall the runtime. A named pipe opens
+    /// only once something writes it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_partition_whose_open_hangs_does_not_stall_the_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Hung"]));
+        let old = write_source_partition(&src, "ETL:Hung", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:Hung", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        std::fs::remove_file(&old).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&old).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no mkfifo");
+            return;
+        }
+        let pipe = old.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            // A header that does not decode: the partition is skipped.
+            let mut w = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap();
+            std::io::Write::write_all(&mut w, b"\xff\n").unwrap();
+        });
+
+        let run = tokio::spawn(async move {
+            exec.run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400))
+                .await
+        });
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let woke = started.elapsed();
+        release.join().unwrap();
+        run.await.unwrap().unwrap();
+        assert!(woke < Duration::from_secs(1), "woke after {woke:?}");
     }
 
     /// ETL walks the registry, not the tier: each registered PV's files
