@@ -295,18 +295,24 @@ impl Link {
         Some(interval)
     }
 
-    /// The update to store now, if any, of one that passed the drift
-    /// check; `first` as [`Self::sample`] answered for it.
-    fn admit(&self, update: Update, first: bool) -> Option<Update> {
-        match self.lock().scan.as_mut() {
-            Some(gate) => gate.offer(update, first, std::time::Instant::now()),
-            None => Some(update),
-        }
+    /// `emit` the update to store now, if any, of one that passed the
+    /// drift check; `first` as [`Self::sample`] answered for it. `emit`
+    /// runs under the lock, so two producers' updates leave in the order
+    /// the gate passed them (Java's `synchronized` scan channel).
+    fn admit<R>(&self, update: Update, first: bool, emit: impl FnOnce(Update) -> R) -> Option<R> {
+        let mut state = self.lock();
+        let update = match state.scan.as_mut() {
+            Some(gate) => gate.offer(update, first, std::time::Instant::now())?,
+            None => update,
+        };
+        Some(emit(update))
     }
 
-    /// A held update whose period has passed.
-    fn due(&self) -> Option<Update> {
-        self.lock().scan.as_mut()?.due(std::time::Instant::now())
+    /// `emit` a held update whose period has passed, as [`Self::admit`].
+    fn due<R>(&self, emit: impl FnOnce(Update) -> R) -> Option<R> {
+        let mut state = self.lock();
+        let update = state.scan.as_mut()?.due(std::time::Instant::now())?;
+        Some(emit(update))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
@@ -540,18 +546,51 @@ mod scan_gate_tests {
             Some(Duration::from_millis(1)),
         );
         link.sample(SystemTime::now());
-        assert!(link.admit(update(0.0), true).is_some());
-        assert!(link.admit(update(0.0005), false).is_none());
+        assert!(link.admit(update(0.0), true, drop).is_some());
+        assert!(link.admit(update(0.0005), false, drop).is_none());
         link.down(SystemTime::now());
         std::thread::sleep(Duration::from_millis(5));
-        assert!(link.due().is_none());
+        assert!(link.due(drop).is_none());
+    }
+
+    /// A held update released on a tick leaves before an update the gate
+    /// passes after it, whichever producer reaches the queue first.
+    #[test]
+    fn a_released_update_leaves_before_a_later_one() {
+        let link = Arc::new(Link::new(
+            Arc::new(PvCounters::default()),
+            Some(Duration::from_millis(20)),
+        ));
+        link.admit(update(0.0), true, drop);
+        assert!(link.admit(update(0.001), false, drop).is_none());
+        std::thread::sleep(Duration::from_millis(25));
+
+        let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (released, wait_released) = std::sync::mpsc::channel();
+        let tick = {
+            let (link, queue) = (link.clone(), queue.clone());
+            std::thread::spawn(move || {
+                link.due(|u| {
+                    released.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    queue.lock().unwrap().push(u.sample.timestamp);
+                })
+            })
+        };
+        wait_released.recv().unwrap();
+        link.admit(update(1.0), false, |u| {
+            queue.lock().unwrap().push(u.sample.timestamp)
+        })
+        .expect("a period after the released one");
+        assert!(tick.join().unwrap().is_some());
+        assert_eq!(*queue.lock().unwrap(), vec![ioc(0.001), ioc(1.0)]);
     }
 
     #[test]
     fn a_monitored_pv_stores_every_update() {
         let link = Link::new(Arc::new(PvCounters::default()), None);
-        assert!(link.admit(update(0.0), true).is_some());
-        assert!(link.admit(update(0.0), false).is_some());
+        assert!(link.admit(update(0.0), true, drop).is_some());
+        assert!(link.admit(update(0.0), false, drop).is_some());
         assert!(link.scan_ticks().is_none());
     }
 }
@@ -1537,25 +1576,30 @@ impl ChannelManager {
         let drift = self.server_ioc_drift_secs;
 
         let slot = OverflowSlot::new();
+        let release_due = {
+            let (link, pv_name, tx, slot, counters) = (
+                link.clone(),
+                pv_name.clone(),
+                tx.clone(),
+                slot.clone(),
+                counters.clone(),
+            );
+            move || {
+                link.due(|update| {
+                    offer_pva_update(update, &pv_name, dbr_type, &tx, &slot, &counters)
+                });
+            }
+        };
         self.spawn_pv_task(
             &pv_tasks,
-            drain_overflow_slot(slot.clone(), tx.clone(), token.clone()),
+            drain_overflow_slot(
+                slot.clone(),
+                tx.clone(),
+                token.clone(),
+                link.scan_ticks(),
+                release_due,
+            ),
         );
-        if let Some(ticks) = link.scan_ticks() {
-            self.spawn_pv_task(
-                &pv_tasks,
-                offer_due_updates(
-                    ticks,
-                    link.clone(),
-                    pv_name.clone(),
-                    dbr_type,
-                    tx.clone(),
-                    slot.clone(),
-                    counters.clone(),
-                    token.clone(),
-                ),
-            );
-        }
         let pv_name_loop = pv_name.clone();
         let archive_fields_loop = record.archive_fields.clone();
         let extras_for_loop = extras.clone();
@@ -2134,9 +2178,9 @@ fn pva_handle_event(
         sample: reading.into_sample(extras, first, now),
         element_count: elem_count,
     };
-    if let Some(update) = link.admit(update, first.is_some()) {
-        offer_pva_update(update, pv_name, dbr_type, tx, slot, counters);
-    }
+    link.admit(update, first.is_some(), |update| {
+        offer_pva_update(update, pv_name, dbr_type, tx, slot, counters)
+    });
 }
 
 /// This runs on the epics-rs reactor task and cannot wait for queue
@@ -2164,29 +2208,6 @@ fn offer_pva_update(
         }
         Offered::Closed => {
             debug!(pv = pv_name, "write channel closed; PVA sample dropped");
-        }
-    }
-}
-
-/// A scanned PVA PV's scan ticks: store the update its monitor held.
-#[allow(clippy::too_many_arguments)]
-async fn offer_due_updates(
-    mut ticks: tokio::time::Interval,
-    link: Arc<Link>,
-    pv_name: String,
-    dbr_type: ArchDbType,
-    tx: mpsc::Sender<PvSample>,
-    slot: Arc<OverflowSlot>,
-    counters: Arc<PvCounters>,
-    cancel_token: CancellationToken,
-) {
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = ticks.tick() => {}
-        }
-        if let Some(update) = link.due() {
-            offer_pva_update(update, &pv_name, dbr_type, &tx, &slot, &counters);
         }
     }
 }
@@ -2637,7 +2658,7 @@ async fn monitor_loop(
             tokio::select! {
                 _ = cancel_token.cancelled() => return,
                 _ = scan_tick(&mut scan_ticks) => {
-                    if let Some(update) = link.due() {
+                    if let Some(update) = link.due(|update| update) {
                         let pv_sample = update.into_pv_sample(&pv_name, dbr_type, &counters);
                         if send_with_backpressure(&tx, pv_sample).await.is_err() {
                             return;
@@ -2676,7 +2697,7 @@ async fn monitor_loop(
                                 sample: reading.into_sample(&extras, first, now),
                                 element_count,
                             };
-                            let Some(update) = link.admit(update, first.is_some()) else {
+                            let Some(update) = link.admit(update, first.is_some(), |u| u) else {
                                 continue;
                             };
                             let pv_sample = update.into_pv_sample(&pv_name, dbr_type, &counters);
@@ -2886,12 +2907,16 @@ impl OverflowSlot {
 }
 
 /// Deliver parked samples with backpressure, as the CA producer does
-/// for its own. Ends when the write pool is gone or, after a final
+/// for its own, and on each of `scan_ticks` call `release_due` to offer a
+/// scanned PV's held update; both in this task, so no offer comes after
+/// the final pass. Ends when the write pool is gone or, after a final
 /// pass over the slot, on cancel.
 async fn drain_overflow_slot(
     slot: Arc<OverflowSlot>,
     tx: mpsc::Sender<PvSample>,
     cancel: CancellationToken,
+    mut scan_ticks: Option<tokio::time::Interval>,
+    release_due: impl Fn(),
 ) {
     loop {
         while let Some(sample) = slot.take() {
@@ -2907,6 +2932,7 @@ async fn drain_overflow_slot(
                 return;
             }
             _ = slot.ready.notified() => {}
+            _ = scan_tick(&mut scan_ticks) => release_due(),
         }
     }
 }
@@ -2989,7 +3015,13 @@ mod overflow_slot_tests {
         assert_eq!(p.counters.events_received.load(Ordering::Relaxed), 3);
 
         let cancel = CancellationToken::new();
-        let drainer = tokio::spawn(drain_overflow_slot(p.slot.clone(), tx, cancel.clone()));
+        let drainer = tokio::spawn(drain_overflow_slot(
+            p.slot.clone(),
+            tx,
+            cancel.clone(),
+            None,
+            || {},
+        ));
         assert_eq!(
             value(rx.recv().await.unwrap()),
             ArchiverValue::ScalarDouble(1.0)
@@ -3020,7 +3052,13 @@ mod overflow_slot_tests {
         assert_eq!(p.overflow_drops(), 1);
 
         let cancel = CancellationToken::new();
-        let drainer = tokio::spawn(drain_overflow_slot(p.slot.clone(), tx, cancel.clone()));
+        let drainer = tokio::spawn(drain_overflow_slot(
+            p.slot.clone(),
+            tx,
+            cancel.clone(),
+            None,
+            || {},
+        ));
         assert_eq!(
             value(rx.recv().await.unwrap()),
             ArchiverValue::ScalarDouble(3.0)
@@ -3036,7 +3074,13 @@ mod overflow_slot_tests {
         let (tx, mut rx) = mpsc::channel(1);
         let p = Producer::new(tx.clone());
         let cancel = CancellationToken::new();
-        let drainer = tokio::spawn(drain_overflow_slot(p.slot.clone(), tx, cancel.clone()));
+        let drainer = tokio::spawn(drain_overflow_slot(
+            p.slot.clone(),
+            tx,
+            cancel.clone(),
+            None,
+            || {},
+        ));
         tokio::task::yield_now().await;
         p.event(1.0, 2);
         p.event(2.0, 1);
