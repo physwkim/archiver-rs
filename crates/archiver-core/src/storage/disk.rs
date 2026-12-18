@@ -10,12 +10,18 @@ pub struct DiskSpace {
     pub available: u64,
 }
 
-/// The space of the filesystem holding `path`, or its nearest existing
-/// ancestor while `path` is not created yet (Java
-/// `PVPath.getParentPathForCreation`). Blocks on a hung mount.
+/// The space of the filesystem holding `path`, or, while `path` is not
+/// created yet, of its nearest existing ancestor, where it will be
+/// (Java reads the root itself and fails then). A path that cannot be
+/// looked up, as on a stale mount, is an error, not an absent one.
+/// Blocks on a hung mount.
 pub fn disk_space(path: &Path) -> std::io::Result<DiskSpace> {
-    let existing = path.ancestors().find(|p| p.exists()).unwrap_or(path);
-    statvfs(existing)
+    for ancestor in path.ancestors() {
+        if ancestor.try_exists()? {
+            return statvfs(ancestor);
+        }
+    }
+    statvfs(path)
 }
 
 #[cfg(unix)]
@@ -59,5 +65,19 @@ mod tests {
         assert!(here.total >= here.available && here.total > 0, "{here:?}");
         let later = disk_space(&dir.path().join("sts/not/yet")).unwrap();
         assert_eq!(later.total, here.total);
+    }
+
+    /// A path that cannot be looked up is an error: the filesystem above
+    /// it is not the store's.
+    #[test]
+    fn a_path_that_cannot_be_looked_up_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shut = dir.path().join("shut");
+        std::fs::create_dir_all(shut.join("lts")).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = disk_space(&shut.join("lts"));
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read.is_err(), "{read:?}");
     }
 }
