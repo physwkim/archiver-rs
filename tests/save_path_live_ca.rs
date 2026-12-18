@@ -1213,6 +1213,12 @@ async fn a_lost_circuit_is_a_disconnect() {
         "{:?}",
         back.field_values
     );
+    assert_eq!(
+        field_value(back, "startup"),
+        None,
+        "{:?}",
+        back.field_values
+    );
     s.wait_connected(PV, true).await;
     let c = counters(&s.mgr, PV);
     assert_eq!(c.disconnect_count, 1, "{c:?}");

@@ -347,6 +347,7 @@ async fn reconnect_case(name: &'static str, mode: SampleMode, fields: &[&str]) {
         "{:?}",
         first.field_values
     );
+    assert_eq!(field_value(&first, "startup").as_deref(), Some("true"));
 
     live.pv.close();
     live.wait_connected(false, Duration::from_secs(15)).await;
@@ -377,6 +378,12 @@ async fn reconnect_case(name: &'static str, mode: SampleMode, fields: &[&str]) {
         back.field_values
     );
     assert!(field_value(&back, "cnxregainedepsecs").is_some());
+    assert_eq!(
+        field_value(&back, "startup"),
+        None,
+        "{:?}",
+        back.field_values
+    );
     let c = live.counters();
     assert_eq!(c.timestamp_drops, 0, "{c:?}");
     assert_eq!(c.disconnect_count, 1, "{c:?}");

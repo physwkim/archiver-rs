@@ -189,14 +189,16 @@ struct Link {
 
 struct LinkState {
     info: ConnectionInfo,
-    first_pending: bool,
+    pending: Option<FirstAfterConnect>,
 }
 
-/// The first update since the channel (re)connected; `lost_secs` is when
-/// the connection before it was lost, 0 if none was.
-#[derive(Debug, Clone, Copy)]
-struct FirstAfterConnect {
-    lost_secs: i64,
+/// The first update of this generation (Java `firstDataAfterStartUp`) or
+/// the first after a loss; `lost_secs` is when the connection before it
+/// was lost, 0 if none was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstAfterConnect {
+    Startup { lost_secs: i64 },
+    Regained { lost_secs: i64 },
 }
 
 impl Link {
@@ -204,7 +206,7 @@ impl Link {
         Self {
             state: Mutex::new(LinkState {
                 info: ConnectionInfo::default(),
-                first_pending: true,
+                pending: Some(FirstAfterConnect::Startup { lost_secs: 0 }),
             }),
             counters,
         }
@@ -234,19 +236,18 @@ impl Link {
         let mut s = self.lock();
         Self::mark_up(&mut s.info, now);
         s.info.last_event_time = Some(now);
-        std::mem::take(&mut s.first_pending).then(|| FirstAfterConnect {
-            lost_secs: self
-                .counters
-                .last_disconnect_unix_secs
-                .load(Ordering::Relaxed),
-        })
+        s.pending.take()
     }
 
     /// The channel is not connected at `now`: lost, or not found yet.
     fn down(&self, now: SystemTime) {
         let mut s = self.lock();
-        s.first_pending = true;
         if s.info.is_connected {
+            let lost_secs = unix_secs(now);
+            s.pending = Some(match s.pending {
+                Some(FirstAfterConnect::Startup { .. }) => FirstAfterConnect::Startup { lost_secs },
+                _ => FirstAfterConnect::Regained { lost_secs },
+            });
             s.info.is_connected = false;
             s.info.state = PvConnectionState::Disconnected;
             self.counters
@@ -254,7 +255,7 @@ impl Link {
                 .fetch_add(1, Ordering::Relaxed);
             self.counters
                 .last_disconnect_unix_secs
-                .store(unix_secs(now), Ordering::Relaxed);
+                .store(lost_secs, Ordering::Relaxed);
         } else if s.info.state == PvConnectionState::Idle {
             s.info.state = PvConnectionState::Connecting;
         }
@@ -296,14 +297,50 @@ mod link_tests {
     }
 
     #[test]
-    fn the_first_sample_after_each_connect_is_first() {
+    fn the_first_sample_is_startup_and_the_first_after_a_loss_is_regained() {
         let l = link();
-        assert_eq!(l.sample(at(1)).map(|f| f.lost_secs), Some(0));
+        assert_eq!(
+            l.sample(at(1)),
+            Some(FirstAfterConnect::Startup { lost_secs: 0 })
+        );
         assert!(l.sample(at(2)).is_none());
         l.down(at(3));
         l.up(at(4));
-        assert_eq!(l.sample(at(5)).map(|f| f.lost_secs), Some(unix_secs(at(3))));
+        assert_eq!(
+            l.sample(at(5)),
+            Some(FirstAfterConnect::Regained {
+                lost_secs: unix_secs(at(3))
+            })
+        );
         assert!(l.sample(at(6)).is_none());
+    }
+
+    #[test]
+    fn a_loss_before_the_first_sample_is_still_startup() {
+        let l = link();
+        l.up(at(1));
+        l.down(at(3));
+        l.down(at(4));
+        assert_eq!(
+            l.sample(at(5)),
+            Some(FirstAfterConnect::Startup {
+                lost_secs: unix_secs(at(3))
+            })
+        );
+    }
+
+    #[test]
+    fn a_retry_while_down_keeps_the_time_of_the_loss() {
+        let l = link();
+        l.sample(at(1));
+        l.down(at(4));
+        l.down(at(5));
+        assert_eq!(
+            l.sample(at(6)),
+            Some(FirstAfterConnect::Regained {
+                lost_secs: unix_secs(at(4))
+            })
+        );
     }
 
     #[test]
@@ -2926,21 +2963,22 @@ async fn scan_loop(
     }
 }
 
-/// Java parity (ed07feb): tag the first sample after (re)connect with
-/// `cnxlostepsecs` / `cnxregainedepsecs` / `startup` so consumers can
-/// detect archiver restarts and PV resumes. Unconditional emission —
-/// on a clean startup `lost_secs` is 0, which is itself a valid value
-/// for downstream gap detection.
-fn attach_cnx_lost_headers(sample: &mut ArchiverSample, lost_secs: i64, now_secs: i64) {
+/// Java `PVMetrics.addConnectionLostRegainedFields`: only the first
+/// sample of a generation carries `startup`.
+fn attach_cnx_lost_headers(sample: &mut ArchiverSample, first: FirstAfterConnect, now_secs: i64) {
+    let (FirstAfterConnect::Startup { lost_secs } | FirstAfterConnect::Regained { lost_secs }) =
+        first;
     sample
         .field_values
         .push(("cnxlostepsecs".to_string(), lost_secs.to_string()));
     sample
         .field_values
         .push(("cnxregainedepsecs".to_string(), now_secs.to_string()));
-    sample
-        .field_values
-        .push(("startup".to_string(), "true".to_string()));
+    if let FirstAfterConnect::Startup { .. } = first {
+        sample
+            .field_values
+            .push(("startup".to_string(), "true".to_string()));
+    }
 }
 
 /// Snapshot the extras cache into `sample.field_values`. We sort for stable
@@ -3673,7 +3711,7 @@ impl Reading {
         };
         attach_extras(extras, &mut sample);
         if let Some(first) = first {
-            attach_cnx_lost_headers(&mut sample, first.lost_secs, unix_secs(now));
+            attach_cnx_lost_headers(&mut sample, first, unix_secs(now));
         }
         sample
     }
