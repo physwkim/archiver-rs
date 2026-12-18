@@ -304,6 +304,19 @@ pub fn routes() -> Router<AppState> {
             post(p2::receive_pv_migration)
                 .layer(axum::extract::DefaultBodyLimit::max(MIGRATION_BODY_LIMIT)),
         )
+        .layer(axum::middleware::from_fn(run_whole))
+}
+
+/// Runs a mgmt request as its own task: a client that goes away, or a
+/// forward that times out, would otherwise stop a change between its
+/// steps (its files, then its registry row). A Java servlet likewise
+/// runs on after a disconnect.
+async fn run_whole(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    tokio::spawn(next.run(request)).await.unwrap_or_else(|e| {
+        axum::response::IntoResponse::into_response(crate::errors::ApiError::internal(format!(
+            "mgmt request failed: {e}"
+        )))
+    })
 }
 
 /// Cap for the migration bundle body — generous enough to hold

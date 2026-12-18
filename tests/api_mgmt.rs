@@ -1941,6 +1941,38 @@ async fn dropped_during_the_move(app: &axum::Router, locks: &PvFileLocks, pv: &s
         .expect("PV's files freed");
 }
 
+/// A change whose client goes away runs whole: changeTypeForPV, dropped
+/// while it waits on the PV's files, still flips the registry's type
+/// after converting them.
+#[tokio::test]
+async fn test_a_dropped_change_type_still_retypes_the_pv() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    dropped_during_the_move(
+        &app,
+        &locks,
+        "SIM:Sine",
+        &format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+    )
+    .await;
+    // The registry flips just after the files are freed.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let resp = app
+                .clone()
+                .oneshot(get_request("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine"))
+                .await
+                .unwrap();
+            if body_to_json(resp.into_body()).await["DBRType"] == newtype {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the registry's type flipped");
+}
+
 /// A rename or a delete with data whose client goes away still runs its
 /// file work whole: it never frees the PV's files while that work goes on.
 #[tokio::test]
