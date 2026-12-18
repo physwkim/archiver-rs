@@ -1581,6 +1581,65 @@ async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
     s.finish().await;
 }
 
+/// A kept request whose attempt registered its PV as the manager shut
+/// down is still kept for the next start, and leaves no row: the start
+/// it could not make gives the request back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_request_shut_down_mid_attempt_stays_for_the_next_start() {
+    const PV: &str = "SMOKE:CA:KEPTSHUTDOWN";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    server
+        .database()
+        .add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+
+    // The attempt waits on the PV's op lock until the shutdown began.
+    let held = mgr.hold_ops(&[PV]).await.unwrap();
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let shutdown = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(30), shutdown)
+        .await
+        .expect("shutdown ends")
+        .unwrap();
+
+    assert!(registry.get_pv(PV).unwrap().is_none(), "row left");
+    let kept: Vec<String> = registry
+        .archive_requests()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.pv_name)
+        .collect();
+    assert_eq!(kept, [PV]);
+    server_task.abort();
+}
+
 /// A PV registered and deleted while a request for it is kept is not
 /// archived again when it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

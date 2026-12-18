@@ -179,6 +179,33 @@ fn end_archive_request(conn: &Connection, pv: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keep `pv`'s archive request, made at `requested_at`, unless one is
+/// kept already.
+fn insert_archive_request(
+    conn: &Connection,
+    pv: &str,
+    sampling: &RequestedSampling,
+    protocol: RequestedProtocol,
+    requested_at: &str,
+) -> anyhow::Result<()> {
+    let (mode, explicit) = match sampling {
+        RequestedSampling::Explicit(mode) => (mode, true),
+        RequestedSampling::Fallback(mode) => (mode, false),
+    };
+    let (mode_str, period) = mode.to_db()?;
+    let protocol = match protocol {
+        RequestedProtocol::Named(p) => Some(p.as_str()),
+        RequestedProtocol::Unnamed => None,
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO archive_requests
+         (pv_name, sample_mode, sample_period, explicit, protocol, requested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![pv, mode_str, period, explicit, protocol, requested_at],
+    )?;
+    Ok(())
+}
+
 /// Two PVs with one storage key would write the same partition files.
 /// Equal keys imply equal names once the separators are removed, which
 /// is what `idx_pv_key_chars` indexes.
@@ -1033,29 +1060,8 @@ impl PvRegistry {
         sampling: &RequestedSampling,
         protocol: RequestedProtocol,
     ) -> anyhow::Result<SystemTime> {
-        let (mode, explicit) = match sampling {
-            RequestedSampling::Explicit(mode) => (mode, true),
-            RequestedSampling::Fallback(mode) => (mode, false),
-        };
-        let (mode_str, period) = mode.to_db()?;
-        let protocol = match protocol {
-            RequestedProtocol::Named(p) => Some(p.as_str()),
-            RequestedProtocol::Unnamed => None,
-        };
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO archive_requests
-             (pv_name, sample_mode, sample_period, explicit, protocol, requested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                pv,
-                mode_str,
-                period,
-                explicit,
-                protocol,
-                Utc::now().to_rfc3339()
-            ],
-        )?;
+        insert_archive_request(&conn, pv, sampling, protocol, &Utc::now().to_rfc3339())?;
         let request = conn.query_row(
             "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
              FROM archive_requests WHERE pv_name = ?1",
@@ -1076,6 +1082,20 @@ impl PvRegistry {
             )
             .optional()?;
         Ok(kept.is_some())
+    }
+
+    /// Undo the registration of `pv` that ended `request`: the row goes
+    /// and the request is kept again as it was.
+    pub fn unregister_pv(&self, pv: &str, request: Option<&ArchiveRequest>) -> anyhow::Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM pv_info WHERE pv_name = ?1", params![pv])?;
+        if let Some(r) = request {
+            let requested_at = DateTime::<Utc>::from(r.requested_at).to_rfc3339();
+            insert_archive_request(&tx, pv, &r.sampling, r.protocol, &requested_at)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Forget `pv`'s archive request: its PV was archived, or the request
