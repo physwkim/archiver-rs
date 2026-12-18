@@ -471,6 +471,8 @@ pub async fn reassign_appliance(
 /// How a hand-over that did not finish left the PV: `Kept` when the
 /// peer took none of it, so it is only here still and archives again as
 /// it did; `Unsettled` when the peer may hold it, so it stays paused here.
+/// The receiver refuses with a 4xx only when it holds nothing of the PV;
+/// a 5xx, its own or a proxy's, may come with a part of it kept there.
 enum HandOverFailed {
     Kept(ApiError),
     Unsettled(ApiError),
@@ -545,9 +547,13 @@ async fn migrate_held(
         .unwrap_or_default();
     if !status.is_success() {
         let body_str = String::from_utf8_lossy(&body_bytes);
-        return Err(kept(ApiError::bad_gateway(anyhow::anyhow!(
+        let e = ApiError::bad_gateway(anyhow::anyhow!(
             "peer rejected migration ({status}): {body_str}"
-        ))));
+        ));
+        return Err(match status.is_client_error() {
+            true => kept(e),
+            false => unsettled(e),
+        });
     }
     // The delete below leaves the peer's copy the only one: it must hold
     // every sample, which an older peer, skipping what it could not
