@@ -2575,6 +2575,14 @@ impl StoragePlugin for PlainPbStoragePlugin {
             self.drop_writer_file_gone(pv, cached);
         });
 
+        // ETL sidecars first: one left behind with no partition holds up
+        // the moves of whatever is archived under the name next.
+        let key = pv_name_to_key(pv);
+        for ext in [".pb.etl_ckpt", ".pb.etl_done"] {
+            for path in list_key_files(&self.root_folder, &key, ext)? {
+                tokio::fs::remove_file(&path).await?;
+            }
+        }
         let entries = list_pv_pb_files(&self.root_folder, pv)?;
         let mut deleted = 0u64;
         for path in entries {
@@ -3389,6 +3397,35 @@ mod tests {
         .await;
         assert!(!removed.unwrap());
         assert_eq!(stamps.len(), 2, "{stamps:?}");
+    }
+
+    /// Deleting a PV's data takes its ETL sidecars with it.
+    #[tokio::test]
+    async fn delete_pv_data_leaves_nothing_under_the_key() {
+        use crate::types::ArchiverValue;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("MTS", dir.path().to_path_buf(), PartitionGranularity::Day);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+        let pv = "PV:Deleted";
+        plugin
+            .append_event(pv, sample.value.db_type(), &sample)
+            .await
+            .unwrap();
+        plugin.flush_writes().await.unwrap();
+        let path = plugin.file_path_for(pv, at);
+        std::fs::write(path.with_extension("pb.etl_ckpt"), "copying").unwrap();
+        std::fs::write(path.with_extension("pb.etl_done"), "").unwrap();
+
+        assert_eq!(plugin.delete_pv_data(pv).await.unwrap(), 1);
+        let key = pv_name_to_key(pv);
+        for ext in [".pb", ".pb.etl_ckpt", ".pb.etl_done"] {
+            let left = list_key_files(dir.path(), &key, ext).unwrap();
+            assert!(left.is_empty(), "{left:?}");
+        }
     }
 
     /// `sync_pv_durable` puts a PV's buffered bytes in its files and fails
