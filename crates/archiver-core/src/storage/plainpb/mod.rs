@@ -2140,19 +2140,24 @@ impl PlainPbStoragePlugin {
         let (dir, leaf) = key_file_parts(key);
         let (legacy_dir, dir) = (root.join(legacy_dir), root.join(dir));
         let mut moved_any = false;
+        // A sidecar describes the partition beside it: it stays with a
+        // partition that stays.
+        let mut kept_partitions = HashSet::new();
         for ext in [".pb", ".pb.etl_done", ".pb.etl_ckpt"] {
             for old in list_key_files(root, legacy, ext)? {
                 let Some(name) = old.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
+                let partition = &name[legacy_leaf.len()..name.len() - ext.len()];
                 let new = dir.join(format!("{leaf}{}", &name[legacy_leaf.len()..]));
-                if new.try_exists()? {
+                if kept_partitions.contains(partition) || new.try_exists()? {
                     tracing::error!(
                         tier = self.plugin_name,
                         ?old,
                         ?new,
-                        "legacy-key file not migrated: destination exists"
+                        "legacy-key file not migrated: its or its partition's destination exists"
                     );
+                    kept_partitions.insert(partition.to_string());
                     report.refused.push(old);
                     continue;
                 }
@@ -2900,6 +2905,8 @@ mod tests {
         let current = plugin.file_path_for("BL:CAM-2", ts);
         PlainPbStoragePlugin::write_partition_for_test(&legacy, "BL:CAM-2", &[sample(1.0)]);
         PlainPbStoragePlugin::write_partition_for_test(&current, "BL:CAM-2", &[sample(2.0)]);
+        let legacy_ckpt = dir.path().join("BL/CAM-2:2024_06_15_10.pb.etl_ckpt");
+        std::fs::write(&legacy_ckpt, "0\n0\nCAM-2:2024_06_15_09.pb\n").unwrap();
         let colliding = dir.path().join("X/Y-Z:2024_06_15_10.pb");
         PlainPbStoragePlugin::write_partition_for_test(&colliding, "X:Y-Z", &[sample(3.0)]);
         let before: Vec<Vec<u8>> = [&legacy, &current, &colliding]
@@ -2912,9 +2919,15 @@ mod tests {
             plugin.migrate_legacy_keys(&pvs).unwrap(),
             KeyMigration {
                 moved: 0,
-                refused: vec![legacy.clone()],
+                refused: vec![legacy.clone(), legacy_ckpt.clone()],
                 colliding: vec!["X:Y-Z".to_string()],
             }
+        );
+        assert!(legacy_ckpt.exists());
+        assert!(
+            !dir.path()
+                .join("BL/CAM/2:2024_06_15_10.pb.etl_ckpt")
+                .exists()
         );
         let after: Vec<Vec<u8>> = [&legacy, &current, &colliding]
             .iter()
