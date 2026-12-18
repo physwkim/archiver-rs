@@ -2388,6 +2388,31 @@ async fn test_archive_pv_refuses_sampling_parameters_it_cannot_honour() {
         "{body}"
     );
     assert!(engine.archive_request("BAD:Three").is_none());
+
+    // In a batch an unreadable period fails its own entry alone, as an
+    // unknown method does; Java skips the entry and archives the rest.
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!([
+                {"pv": "BAD:Four", "samplingmethod": "SCAN", "samplingperiod": "fast"},
+                {"pv": "GOOD:Five"},
+            ]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert!(
+        body[0]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to archive"),
+        "{body}"
+    );
+    assert!(engine.archive_request("BAD:Four").is_none());
+    assert!(engine.archive_request("GOOD:Five").is_some());
 }
 
 #[tokio::test]

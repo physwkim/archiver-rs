@@ -87,34 +87,32 @@ pub struct PvStatusResponse {
 #[derive(Deserialize, Clone)]
 pub struct ArchivePvRequest {
     pub pv: Option<String>,
-    #[serde(
-        default,
-        alias = "samplingperiod",
-        deserialize_with = "number_or_numeric_string"
-    )]
-    pub sampling_period: Option<f64>,
+    /// As the client wrote it, read with the method by
+    /// [`ArchivePvRequest::requested_sampling`], so a bad one fails only
+    /// its own entry of a batch.
+    #[serde(default, alias = "samplingperiod")]
+    pub sampling_period: Option<serde_json::Value>,
     #[serde(default, alias = "samplingmethod")]
     pub sampling_method: Option<String>,
     #[serde(default)]
     pub appliance: Option<String>,
 }
 
-fn number_or_numeric_string<'de, D>(d: D) -> Result<Option<f64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum NumberOrString {
-        Number(f64),
-        String(String),
-    }
-    match Option::<NumberOrString>::deserialize(d)? {
-        None => Ok(None),
-        Some(NumberOrString::Number(n)) => Ok(Some(n)),
-        Some(NumberOrString::String(s)) => s.trim().parse().map(Some).map_err(|_| {
-            serde::de::Error::custom(format!("sampling period {s:?} is not a number"))
-        }),
+impl ArchivePvRequest {
+    /// The sampling asked for; the period a number or a string that reads
+    /// as one.
+    pub fn requested_sampling(&self) -> Result<RequestedSampling, String> {
+        let period = match &self.sampling_period {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Number(n)) => n.as_f64(),
+            Some(serde_json::Value::String(s)) => Some(
+                s.trim()
+                    .parse()
+                    .map_err(|_| format!("sampling period {s:?} is not a number"))?,
+            ),
+            Some(other) => return Err(format!("sampling period {other} is not a number")),
+        };
+        requested_sampling(self.sampling_method.as_deref(), period)
     }
 }
 

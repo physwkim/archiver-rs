@@ -56,11 +56,10 @@ pub async fn archive_pv(
             let Some(pv) = req.pv.as_deref() else {
                 return ApiError::BadRequest("pv is required".to_string()).into_response();
             };
-            let requested =
-                match requested_sampling(req.sampling_method.as_deref(), req.sampling_period) {
-                    Ok(r) => r,
-                    Err(e) => return ApiError::BadRequest(e).into_response(),
-                };
+            let requested = match req.requested_sampling() {
+                Ok(r) => r,
+                Err(e) => return ApiError::BadRequest(e).into_response(),
+            };
             let (protocol, pv) = archiver_core::registry::parse_pv_with_protocol(pv);
             return archive_single_pv(&state, pv, &req, &requested, protocol, &headers).await;
         }
@@ -145,17 +144,16 @@ async fn bulk_archive_requests(
             continue;
         };
         let (protocol, pv) = archiver_core::registry::parse_pv_with_protocol(pv_raw);
-        let requested =
-            match requested_sampling(req.sampling_method.as_deref(), req.sampling_period) {
-                Ok(r) => r,
-                Err(e) => {
-                    results.push(BulkResult {
-                        pv_name: pv.to_string(),
-                        status: format!("Failed to archive: {e}"),
-                    });
-                    continue;
-                }
-            };
+        let requested = match req.requested_sampling() {
+            Ok(r) => r,
+            Err(e) => {
+                results.push(BulkResult {
+                    pv_name: pv.to_string(),
+                    status: format!("Failed to archive: {e}"),
+                });
+                continue;
+            }
+        };
 
         let target = if is_proxied {
             None
