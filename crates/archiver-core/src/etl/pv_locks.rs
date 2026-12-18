@@ -1,10 +1,10 @@
 //! The locks on PVs' stored files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{Notify, OwnedMutexGuard};
 
 use crate::storage::plainpb::pv_name_to_key;
 
@@ -20,9 +20,21 @@ pub struct PvFileLocks(Arc<Mutex<Locks>>);
 
 #[derive(Default)]
 struct Locks {
-    by_key: HashMap<String, PvLock>,
-    /// Keys whose holder was left running, its work hung.
-    left_running: HashSet<String>,
+    by_key: HashMap<String, Key>,
+    holds: u64,
+}
+
+#[derive(Default)]
+struct Key {
+    lock: PvLock,
+    /// Wakes the bounded waits on the key when its holder is left running.
+    left: Arc<Notify>,
+    holder: Option<Holder>,
+}
+
+struct Holder {
+    hold: u64,
+    left_running: bool,
 }
 
 /// A PV's files, held until this drops.
@@ -30,7 +42,16 @@ pub struct PvFilesHeld {
     locks: PvFileLocks,
     key: String,
     lock: PvLock,
+    hold: u64,
     guard: Option<OwnedMutexGuard<()>>,
+}
+
+/// Names one hold of a PV's files, to record that its work was left
+/// running.
+pub struct HoldMark {
+    locks: PvFileLocks,
+    key: String,
+    hold: u64,
 }
 
 impl PvFileLocks {
@@ -42,16 +63,20 @@ impl PvFileLocks {
     }
 
     /// `pv`'s files, waiting up to `wait` for whatever works on them now;
-    /// `None` once that passes, or at once when that work was left
-    /// running.
+    /// `None` once that passes, or as soon as that work is left running.
     pub async fn lock_within(&self, pv: &str, wait: Duration) -> Option<PvFilesHeld> {
-        let (key, lock, left_running) = self.entry(pv);
+        let (key, lock, left) = self.entry(pv);
+        let left_marked = left.notified();
+        tokio::pin!(left_marked);
+        // Before the holder is read, so a mark after it wakes this wait.
+        left_marked.as_mut().enable();
         let guard = match lock.clone().try_lock_owned() {
             Ok(guard) => Some(guard),
-            Err(_) if left_running => None,
-            Err(_) => tokio::time::timeout(wait, lock.clone().lock_owned())
-                .await
-                .ok(),
+            Err(_) if self.left_running(&key) => None,
+            Err(_) => tokio::select! {
+                got = tokio::time::timeout(wait, lock.clone().lock_owned()) => got.ok(),
+                () = &mut left_marked => None,
+            },
         };
         match guard {
             Some(guard) => Some(self.held(key, lock, guard)),
@@ -59,20 +84,6 @@ impl PvFileLocks {
                 self.forget_unused(&key, lock);
                 None
             }
-        }
-    }
-
-    /// Records that the work now holding `pv`'s files was left running,
-    /// until that hold ends. A free lock records nothing: the work ended.
-    pub fn mark_left_running(&self, pv: &str) {
-        let key = pv_name_to_key(pv);
-        let mut locks = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if locks
-            .by_key
-            .get(&key)
-            .is_some_and(|lock| lock.try_lock().is_err())
-        {
-            locks.left_running.insert(key);
         }
     }
 
@@ -95,12 +106,21 @@ impl PvFileLocks {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    fn entry(&self, pv: &str) -> (String, PvLock, bool) {
+    fn entry(&self, pv: &str) -> (String, PvLock, Arc<Notify>) {
         let key = pv_name_to_key(pv);
         let mut locks = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let lock = locks.by_key.entry(key.clone()).or_default().clone();
-        let left_running = locks.left_running.contains(&key);
-        (key, lock, left_running)
+        let entry = locks.by_key.entry(key.clone()).or_default();
+        let (lock, left) = (entry.lock.clone(), entry.left.clone());
+        (key, lock, left)
+    }
+
+    fn left_running(&self, key: &str) -> bool {
+        let locks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .by_key
+            .get(key)
+            .and_then(|entry| entry.holder.as_ref())
+            .is_some_and(|holder| holder.left_running)
     }
 
     /// Drops a caller's share of a lock it did not get, and the key with
@@ -111,17 +131,28 @@ impl PvFileLocks {
         if locks
             .by_key
             .get(key)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            .is_some_and(|entry| Arc::strong_count(&entry.lock) == 1)
         {
             locks.by_key.remove(key);
         }
     }
 
     fn held(&self, key: String, lock: PvLock, guard: OwnedMutexGuard<()>) -> PvFilesHeld {
+        let mut locks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        locks.holds += 1;
+        let hold = locks.holds;
+        // The caller's share of the lock keeps the key in the map.
+        if let Some(entry) = locks.by_key.get_mut(&key) {
+            entry.holder = Some(Holder {
+                hold,
+                left_running: false,
+            });
+        }
         PvFilesHeld {
             locks: self.clone(),
             key,
             lock,
+            hold,
             guard: Some(guard),
         }
     }
@@ -132,15 +163,53 @@ impl PvFileLocks {
     }
 }
 
+impl PvFilesHeld {
+    /// A name for this hold, which outlives it.
+    pub fn mark(&self) -> HoldMark {
+        HoldMark {
+            locks: self.locks.clone(),
+            key: self.key.clone(),
+            hold: self.hold,
+        }
+    }
+}
+
+impl HoldMark {
+    /// Records that this hold's work was left running, until the hold
+    /// ends: the bounded waits on its files give up, now and until then.
+    /// A hold that has ended records nothing.
+    pub fn left_running(&self) {
+        let mut locks = self.locks.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = locks.by_key.get_mut(&self.key) else {
+            return;
+        };
+        if let Some(holder) = entry.holder.as_mut()
+            && holder.hold == self.hold
+        {
+            holder.left_running = true;
+            entry.left.notify_waiters();
+        }
+    }
+}
+
 impl Drop for PvFilesHeld {
     fn drop(&mut self) {
         let mut locks = self.locks.0.lock().unwrap_or_else(|e| e.into_inner());
         drop(self.guard.take());
-        locks.left_running.remove(&self.key);
-        // Only the map's and this one: nobody holds or waits on it. A new
-        // caller clones from the map under the map's lock, held here.
-        if Arc::strong_count(&self.lock) == 2 {
-            locks.by_key.remove(&self.key);
+        if let Some(entry) = locks.by_key.get_mut(&self.key) {
+            if entry
+                .holder
+                .as_ref()
+                .is_some_and(|holder| holder.hold == self.hold)
+            {
+                entry.holder = None;
+            }
+            // Only the map's and this one: nobody holds or waits on it. A
+            // new caller clones from the map under the map's lock, held
+            // here.
+            if Arc::strong_count(&self.lock) == 2 {
+                locks.by_key.remove(&self.key);
+            }
         }
     }
 }
@@ -196,7 +265,7 @@ mod tests {
 
         let gave_up = locks.lock_within("SIM:A", Duration::from_millis(50)).await;
         assert!(gave_up.is_none());
-        locks.mark_left_running("SIM:A");
+        held.mark().left_running();
         let at_once = tokio::time::timeout(
             Duration::from_secs(1),
             locks.lock_within("SIM:A", Duration::from_secs(3600)),
@@ -217,11 +286,45 @@ mod tests {
         drop(next);
         let again = waiter.await.unwrap();
         assert!(again.is_some(), "waited for the next holder");
-        drop(again);
-        locks.mark_left_running("SIM:A");
+    }
+
+    /// A wait already on a PV's files gives up once their holder is left
+    /// running, not at the end of its bound.
+    #[tokio::test]
+    async fn a_wait_gives_up_when_the_holder_is_left_running() {
+        let locks = PvFileLocks::default();
+        let held = locks.lock("SIM:A").await;
+        let waiter = tokio::spawn({
+            let locks = locks.clone();
+            async move { locks.lock_within("SIM:A", Duration::from_secs(3600)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        held.mark().left_running();
+        let gave_up = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("woken by the mark")
+            .unwrap();
+        assert!(gave_up.is_none());
+    }
+
+    /// A mark of a hold that has ended records nothing on the next one.
+    #[tokio::test]
+    async fn a_mark_names_its_own_hold() {
+        let locks = PvFileLocks::default();
+        let held = locks.lock("SIM:A").await;
+        let mark = held.mark();
+        drop(held);
+        let next = locks.lock("SIM:A").await;
+        mark.left_running();
+        let waiter = tokio::spawn({
+            let locks = locks.clone();
+            async move { locks.lock_within("SIM:A", Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(next);
         assert!(
-            locks.lock_within("SIM:A", Duration::ZERO).await.is_some(),
-            "a free PV is never marked"
+            waiter.await.unwrap().is_some(),
+            "waited for the next holder"
         );
     }
 

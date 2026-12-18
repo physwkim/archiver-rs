@@ -266,6 +266,7 @@ impl EtlExecutor {
     async fn run_pv(&self, pv: &str, now: SystemTime) -> Option<anyhow::Result<()>> {
         let wait = Duration::from_secs(self.period_secs);
         let held = self.pv_locks.lock_within(pv, wait).await?;
+        let hold = held.mark();
         let (this, owned) = (self.mover(), pv.to_string());
         let mut work =
             tokio::spawn(async move { Self::run_pv_owned(&this, &held, &owned, now).await });
@@ -273,7 +274,7 @@ impl EtlExecutor {
             Ok(done) => done,
             Err(_) => match self.left_running.clone().try_acquire_owned() {
                 Ok(slot) => {
-                    self.pv_locks.mark_left_running(pv);
+                    hold.left_running();
                     let pv = pv.to_string();
                     tokio::spawn(async move {
                         match work.await {
