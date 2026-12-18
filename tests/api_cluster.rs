@@ -1485,6 +1485,136 @@ async fn test_reassign_appliance_reads_and_deletes_while_no_move_of_the_pv_runs(
     assert!(!local_storage.file_path_for("MOVE:Held", at).exists());
 }
 
+/// The bundle carries samples as storage writes them: a NaN, an infinity
+/// and a sample's field values reach the peer, which the source then
+/// deletes its copy for.
+#[tokio::test]
+async fn test_reassign_appliance_hands_over_every_value() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage.clone()).await;
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    let mut sent = Vec::new();
+    for (i, v) in [1.0, f64::NAN, f64::INFINITY].into_iter().enumerate() {
+        let mut sample = ArchiverSample::new(
+            t0 + std::time::Duration::from_secs(i as u64),
+            ArchiverValue::ScalarDouble(v),
+        );
+        if i == 1 {
+            sample.field_values = vec![("HIHI".to_string(), "5".to_string())];
+        }
+        local_storage
+            .append_event("MOVE:Values", ArchDbType::ScalarDouble, &sample)
+            .await
+            .unwrap();
+        sent.push(sample);
+    }
+    local_storage.flush_writes().await.unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Values",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app = build_cluster_test_app_with(local_reg, local_storage.clone(), &peer_url, true).await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Values&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    let mut got = Vec::new();
+    for mut s in peer_storage
+        .get_data(
+            "MOVE:Values",
+            std::time::UNIX_EPOCH,
+            std::time::SystemTime::now(),
+        )
+        .await
+        .unwrap()
+    {
+        while let Some(sample) = s.next_event().unwrap() {
+            got.push(sample);
+        }
+    }
+    let shape = |s: &ArchiverSample| {
+        let ArchiverValue::ScalarDouble(v) = s.value else {
+            panic!("{:?}", s.value)
+        };
+        (s.timestamp, v.to_bits(), s.field_values.clone())
+    };
+    assert_eq!(
+        got.iter().map(shape).collect::<Vec<_>>(),
+        sent.iter().map(shape).collect::<Vec<_>>()
+    );
+    assert!(!local_storage.file_path_for("MOVE:Values", t0).exists());
+}
+
+/// A peer that stores fewer samples than it was sent, as an older one
+/// skipping those it cannot decode does, leaves the source its data.
+#[tokio::test]
+async fn test_reassign_appliance_keeps_the_data_a_peer_did_not_store() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let peer = axum::Router::new().route(
+        "/mgmt/bpl/receivePVMigration",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({"status": "ok", "samplesReceived": 0}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let _peer = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    local_storage
+        .append_event(
+            "MOVE:Kept",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
+        )
+        .await
+        .unwrap();
+    local_storage.flush_writes().await.unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Kept",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app =
+        build_cluster_test_app_with(local_reg.clone(), local_storage.clone(), &peer_url, true)
+            .await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Kept&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(local_storage.file_path_for("MOVE:Kept", at).exists());
+    assert!(local_reg.get_pv("MOVE:Kept").unwrap().is_some());
+}
+
 #[tokio::test]
 async fn test_reassign_appliance_keeps_the_protocol() {
     use archiver_core::registry::Protocol;

@@ -447,27 +447,11 @@ async fn migrate_held(
         .await
         .map_err(ApiError::internal)?;
 
-    let owned_pv = pv.to_string();
+    let (owned_pv, dbr_type) = (pv.to_string(), record.dbr_type);
     let read = tokio::task::spawn_blocking(move || {
         let mut samples_json: Vec<serde_json::Value> = Vec::new();
         walk_capped(&owned_pv, streams, MAX_MIGRATION_SAMPLES, |sample| {
-            let secs = sample
-                .timestamp
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let nanos = sample
-                .timestamp
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0);
-            samples_json.push(serde_json::json!({
-                "secs": secs,
-                "nanos": nanos,
-                "value": archiver_value_to_json_v4(&sample.value),
-                "severity": sample.severity,
-                "status": sample.status,
-            }));
+            samples_json.push(bundle_sample(dbr_type, &sample)?);
             Ok(())
         })?;
         Ok(samples_json)
@@ -506,18 +490,28 @@ async fn migrate_held(
         Ok(r) => r,
         Err(e) => return Err(ApiError::bad_gateway(e)),
     };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap_or_default();
+    let status = resp.status();
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    if !status.is_success() {
         let body_str = String::from_utf8_lossy(&body_bytes);
         return Err(ApiError::bad_gateway(anyhow::anyhow!(
             "peer rejected migration ({status}): {body_str}"
         )));
     }
-
+    // The delete below leaves the peer's copy the only one: it must hold
+    // every sample, which an older peer, skipping what it could not
+    // decode, did not.
     let count = samples_json.len();
+    let stored = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        .ok()
+        .and_then(|b| b["samplesReceived"].as_u64());
+    if stored != Some(count as u64) {
+        return Err(ApiError::bad_gateway(anyhow::anyhow!(
+            "peer stored {stored:?} of {count} samples; the source keeps its data"
+        )));
+    }
     if let Err(e) = storage.delete_pv_data(pv).await {
         tracing::warn!(pv, "failed to delete migrated source data: {e}");
     }
@@ -633,6 +627,17 @@ pub async fn receive_pv_migration(
         return ApiError::Conflict(format!("'{pv_name}' already exists on this appliance"))
             .into_response();
     }
+    // All or none: the sender deletes its copy on our answer.
+    let mut decoded = Vec::with_capacity(samples.len());
+    for (i, s) in samples.iter().enumerate() {
+        match unbundle_sample(dbr_type, s) {
+            Ok(sample) => decoded.push(sample),
+            Err(e) => {
+                return ApiError::BadRequest(format!("sample {i} does not decode: {e}"))
+                    .into_response();
+            }
+        }
+    }
 
     if let Err(e) = state.pv_cmd.import_pv(
         &pv_name,
@@ -651,45 +656,21 @@ pub async fn receive_pv_migration(
         return ApiError::internal(e).into_response();
     }
 
-    let mut written = 0usize;
     let mut newest: Option<std::time::SystemTime> = None;
-    for s in samples {
-        let secs_i = s["secs"].as_i64().unwrap_or(0);
-        if secs_i < 0 {
-            return ApiError::BadRequest(format!("sample has negative secs: {secs_i}"))
-                .into_response();
-        }
-        let nanos_i = s["nanos"].as_i64().unwrap_or(0);
-        if !(0..1_000_000_000).contains(&nanos_i) {
-            return ApiError::BadRequest(format!("sample nanos out of range [0, 1e9): {nanos_i}"))
-                .into_response();
-        }
-        let secs = secs_i as u64;
-        let nanos = nanos_i as u32;
-        let ts = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
-        let value = match json_to_archiver_value(&s["value"], dbr_type) {
-            Some(v) => v,
-            None => {
-                tracing::warn!(pv = pv_name, "skipping sample with bad value");
-                continue;
-            }
-        };
-        let mut sample = archiver_core::types::ArchiverSample::new(ts, value);
-        sample.severity = s["severity"].as_i64().unwrap_or(0) as i32;
-        sample.status = s["status"].as_i64().unwrap_or(0) as i32;
+    for sample in &decoded {
+        let ts = sample.timestamp;
         let meta = archiver_core::storage::traits::AppendMeta {
             element_count: Some(element_count),
             ..Default::default()
         };
         if let Err(e) = state
             .storage
-            .append_event_with_meta(&pv_name, dbr_type, &sample, &meta)
+            .append_event_with_meta(&pv_name, dbr_type, sample, &meta)
             .await
         {
             tracing::error!(pv = pv_name, "failed to append migrated sample: {e}");
             return ApiError::internal(e).into_response();
         }
-        written += 1;
         newest = Some(newest.map_or(ts, |n| n.max(ts)));
     }
     match state.storage.flush_writes().await {
@@ -703,103 +684,57 @@ pub async fn receive_pv_migration(
                 return ApiError::internal(e).into_response();
             }
         }
-        Err(e) => tracing::warn!(pv = pv_name, "flush after migration failed: {e}"),
+        Err(e) => {
+            return ApiError::internal(e.context("flushing the migrated samples")).into_response();
+        }
     }
 
     axum::Json(serde_json::json!({
         "status": "ok",
         "pv": pv_name,
-        "samplesReceived": written,
+        "samplesReceived": decoded.len(),
     }))
     .into_response()
 }
 
-use crate::value_json::archiver_value_to_json_v4;
-
-/// Dest-side: JSON → ArchiverValue. Uses `dbr_type` to choose the
-/// right variant, since the JSON shape (number / string / array)
-/// alone can't distinguish e.g. `ScalarFloat` from `ScalarDouble`.
-fn json_to_archiver_value(
-    v: &serde_json::Value,
+/// One sample of a migration bundle: its bytes as storage writes them,
+/// which hold every value (NaN and field values too), and its year, which
+/// a stored sample takes from its file's header.
+fn bundle_sample(
     dbr_type: archiver_core::types::ArchDbType,
-) -> Option<archiver_core::types::ArchiverValue> {
-    use archiver_core::types::{ArchDbType, ArchiverValue};
-    Some(match dbr_type {
-        ArchDbType::ScalarString => ArchiverValue::ScalarString(v.as_str()?.to_string()),
-        ArchDbType::ScalarShort => ArchiverValue::ScalarShort(v.as_i64()? as i32),
-        ArchDbType::ScalarInt => ArchiverValue::ScalarInt(v.as_i64()? as i32),
-        ArchDbType::ScalarEnum => ArchiverValue::ScalarEnum(v.as_i64()? as i32),
-        ArchDbType::ScalarFloat => ArchiverValue::ScalarFloat(v.as_f64()? as f32),
-        ArchDbType::ScalarDouble => ArchiverValue::ScalarDouble(v.as_f64()?),
-        ArchDbType::ScalarByte => {
-            let arr = v.as_array()?;
-            ArchiverValue::ScalarByte(
-                arr.iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as u8))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformString => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorString(
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformByte => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorChar(
-                arr.iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as u8))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformShort => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorShort(
-                arr.iter()
-                    .filter_map(|x| x.as_i64().map(|n| n as i32))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformInt => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorInt(
-                arr.iter()
-                    .filter_map(|x| x.as_i64().map(|n| n as i32))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformEnum => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorEnum(
-                arr.iter()
-                    .filter_map(|x| x.as_i64().map(|n| n as i32))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformFloat => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorFloat(
-                arr.iter()
-                    .filter_map(|x| x.as_f64().map(|n| n as f32))
-                    .collect(),
-            )
-        }
-        ArchDbType::WaveformDouble => {
-            let arr = v.as_array()?;
-            ArchiverValue::VectorDouble(arr.iter().filter_map(|x| x.as_f64()).collect())
-        }
-        ArchDbType::V4GenericBytes => {
-            let arr = v.as_array()?;
-            ArchiverValue::V4GenericBytes(
-                arr.iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as u8))
-                    .collect(),
-            )
-        }
-    })
+    sample: &archiver_core::types::ArchiverSample,
+) -> Result<serde_json::Value, ApiError> {
+    let (year, _, _) = sample.decompose_timestamp().map_err(ApiError::internal)?;
+    let pb = archiver_core::storage::plainpb::writer::encode_sample(dbr_type, sample)
+        .map_err(ApiError::internal)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hex: String = pb
+        .iter()
+        .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
+        .map(char::from)
+        .collect();
+    Ok(serde_json::json!({ "year": year, "pb": hex }))
+}
+
+fn unbundle_sample(
+    dbr_type: archiver_core::types::ArchDbType,
+    s: &serde_json::Value,
+) -> anyhow::Result<archiver_core::types::ArchiverSample> {
+    let year = s["year"]
+        .as_i64()
+        .and_then(|y| i32::try_from(y).ok())
+        .ok_or_else(|| anyhow::anyhow!("no year"))?;
+    let hex = s["pb"].as_str().ok_or_else(|| anyhow::anyhow!("no pb"))?;
+    let pb = (0..hex.len())
+        .step_by(2)
+        .map(|i| {
+            hex.get(i..i + 2)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .filter(|_| hex.len() % 2 == 0)
+        .ok_or_else(|| anyhow::anyhow!("pb is not hex"))?;
+    archiver_core::storage::plainpb::reader::decode_sample(dbr_type, year, &pb)
 }
 
 // ─── CleanUpAnyImmortalChannels ───────────────────────────────────────

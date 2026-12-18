@@ -2281,6 +2281,21 @@ async fn test_receive_pv_migration_requires_proxied_header() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A migration bundle's sample: its year and its stored bytes, in hex.
+fn bundled(secs: u64, value: f64) -> serde_json::Value {
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+    let sample = ArchiverSample::new(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+        ArchiverValue::ScalarDouble(value),
+    );
+    let (year, _, _) = sample.decompose_timestamp().unwrap();
+    let pb =
+        archiver_core::storage::plainpb::writer::encode_sample(ArchDbType::ScalarDouble, &sample)
+            .unwrap();
+    let hex: String = pb.iter().map(|b| format!("{b:02x}")).collect();
+    serde_json::json!({ "year": year, "pb": hex })
+}
+
 #[tokio::test]
 async fn test_receive_pv_migration_imports_with_proxied_header() {
     let (app, registry, _dir) = build_test_app_with_pvs().await;
@@ -2291,10 +2306,7 @@ async fn test_receive_pv_migration_imports_with_proxied_header() {
         "samplingPeriod": 0.0,
         "elementCount": 1,
         "archiveFields": ["HIHI"],
-        "samples": [
-            {"secs": 1700000000, "nanos": 0, "value": 1.5, "severity": 0, "status": 0},
-            {"secs": 1700000010, "nanos": 0, "value": 2.5, "severity": 0, "status": 0},
-        ],
+        "samples": [bundled(1_700_000_000, 1.5), bundled(1_700_000_010, 2.5)],
     })
     .to_string();
     let req = Request::builder()
@@ -2317,6 +2329,33 @@ async fn test_receive_pv_migration_imports_with_proxied_header() {
         r.last_timestamp,
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_010))
     );
+}
+
+/// The sender deletes its copy on the answer, so a bundle with one
+/// sample that does not decode is refused whole: nothing is registered
+/// or stored.
+#[tokio::test]
+async fn test_receive_pv_migration_refuses_a_bundle_with_a_sample_it_cannot_decode() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Bad",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5), {"year": 2023, "pb": "zz"}],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(registry.get_pv("MIGRATED:Bad").unwrap().is_none());
 }
 
 /// Java clients name the sampling parameters `samplingmethod` and
