@@ -72,14 +72,17 @@ pub struct ApplianceQuery {
 
 /// `GET /mgmt/bpl/getStorageMetricsForAppliance?appliance=<id>`: Java's
 /// `StorageReportDetails`, the space of the filesystem each store lives
-/// on, in GB. Another appliance's request goes to it. Java's ETL copy
-/// times are not tracked here and are left out.
+/// on, in GB. Another appliance's request goes to it, and is `[]` when
+/// that appliance does not answer, as in Java. Java's ETL copy times are
+/// not tracked here and are left out.
 pub async fn storage_metrics_for_appliance(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ApplianceQuery>,
 ) -> Response {
     if let (Some(cluster), Some(appliance)) = (state.cluster.as_ref(), q.appliance.as_deref())
         && appliance != cluster.identity_name()
+        && headers.get("X-Archiver-Proxied").is_none()
     {
         let Some(peer) = cluster.find_peer_by_name(appliance) else {
             return ApiError::NotFound(format!("appliance '{appliance}' is not in the cluster"))
@@ -90,8 +93,15 @@ pub async fn storage_metrics_for_appliance(
             .proxy_mgmt_get(&peer.mgmt_url, "getStorageMetricsForAppliance", &qs)
             .await
         {
-            Ok(resp) => resp,
-            Err(e) => ApiError::internal(e).into_response(),
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                tracing::warn!(appliance, status = %resp.status(), "No storage metrics from the appliance");
+                axum::Json(serde_json::json!([])).into_response()
+            }
+            Err(e) => {
+                tracing::warn!(appliance, "No storage metrics from the appliance: {e:#}");
+                axum::Json(serde_json::json!([])).into_response()
+            }
         };
     }
     let roots = state.storage.store_roots();

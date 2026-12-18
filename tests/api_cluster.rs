@@ -1453,4 +1453,30 @@ async fn test_storage_metrics_for_a_peer_come_from_the_peer() {
     assert_eq!(local[0]["name"], "LOCAL_STS");
     let (status, _) = names("nowhere").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A forwarded request is answered where it lands.
+    let req = Request::builder()
+        .uri("/mgmt/bpl/getStorageMetricsForAppliance?appliance=peer0")
+        .header("X-Archiver-Proxied", "true")
+        .body(Body::empty())
+        .unwrap();
+    let json = body_to_json(app.oneshot(req).await.unwrap().into_body()).await;
+    assert_eq!(json[0]["name"], "LOCAL_STS", "{json}");
+}
+
+/// A peer that does not answer the storage report gives `[]`, as Java's
+/// StorageReportDetails does.
+#[tokio::test]
+async fn test_storage_metrics_of_a_peer_that_does_not_answer_are_empty() {
+    let peer_url = start_refusing_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/getStorageMetricsForAppliance?appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await, serde_json::json!([]));
 }
