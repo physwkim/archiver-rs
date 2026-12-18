@@ -298,8 +298,8 @@ impl ArchiverSample {
             .and_hms_opt(0, 0, 0)?
             .and_utc();
         let ts = year_start
-            + chrono::Duration::seconds(seconds_into_year as i64)
-            + chrono::Duration::nanoseconds(nanos as i64);
+            .checked_add_signed(chrono::Duration::seconds(seconds_into_year as i64))?
+            .checked_add_signed(chrono::Duration::nanoseconds(nanos as i64))?;
         Some(ts.into())
     }
 
@@ -342,23 +342,28 @@ impl Elem {
 /// timestamp that reaches storage or retrieval goes through here (or
 /// the clamping variant in `partition`) instead.
 pub fn utc_datetime_checked(ts: SystemTime) -> Option<chrono::DateTime<Utc>> {
-    let (secs, nanos) = match ts.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => (i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
+    let (secs, nanos) = epoch_parts(ts)?;
+    chrono::DateTime::<Utc>::from_timestamp(secs, nanos)
+}
+
+/// Epoch seconds of `ts` and the nanoseconds past them, as Java's
+/// `Instant` splits it: before the epoch the seconds round down.
+pub fn epoch_parts(ts: SystemTime) -> Option<(i64, u32)> {
+    match ts.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
         Err(e) => {
-            // Before the epoch: borrow one second so nanos stay positive.
             let d = e.duration();
             let s = i64::try_from(d.as_secs()).ok()?;
-            if d.subsec_nanos() == 0 {
+            Some(if d.subsec_nanos() == 0 {
                 (s.checked_neg()?, 0)
             } else {
                 (
                     s.checked_neg()?.checked_sub(1)?,
                     1_000_000_000 - d.subsec_nanos(),
                 )
-            }
+            })
         }
-    };
-    chrono::DateTime::<Utc>::from_timestamp(secs, nanos)
+    }
 }
 
 /// Description of an event stream (used in reader).
@@ -558,6 +563,16 @@ mod tests {
         let err = s.decompose_timestamp().unwrap_err();
         assert!(err.to_string().contains("outside the representable"));
         assert!(utc_datetime_checked(ts).is_none());
+    }
+
+    /// A stored year at chrono's end whose seconds run past it is no
+    /// time, not a panic.
+    #[test]
+    fn epoch_parts_past_the_calendar_are_none() {
+        assert_eq!(
+            ArchiverSample::timestamp_from_epoch_parts(chrono::NaiveDate::MAX.year(), u32::MAX, 0),
+            None
+        );
     }
 
     #[test]

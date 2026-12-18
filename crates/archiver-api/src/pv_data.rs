@@ -5,7 +5,6 @@ use axum::extract::{OriginalUri, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -13,7 +12,7 @@ use archiver_core::retrieval::postprocessors::statistics::{Stat, Summary};
 use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::EventStream;
-use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc};
+use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
 
 use crate::AppState;
 use crate::errors::ApiError;
@@ -494,10 +493,10 @@ fn resolve_post_processor(
 }
 
 fn sample_to_json(s: &ArchiverSample) -> JsonSample {
-    let dt = DateTime::<Utc>::from(s.timestamp);
+    let (secs, nanos) = epoch_parts(s.timestamp).unwrap_or_default();
     JsonSample {
-        secs: dt.timestamp(),
-        nanos: dt.timestamp_subsec_nanos() as i32,
+        secs,
+        nanos: nanos as i32,
         val: archiver_value_to_json_v4(&s.value),
         severity: s.severity,
         status: s.status,
@@ -507,14 +506,12 @@ fn sample_to_json(s: &ArchiverSample) -> JsonSample {
 /// A CSV row as Java's `SinglePVCSVResponse.consumeEvent` writes it
 /// (l.32-38): epoch seconds, value, severity, status, nanoseconds.
 fn sample_to_csv_row(s: &ArchiverSample) -> String {
-    let dt = DateTime::<Utc>::from(s.timestamp);
+    let (secs, nanos) = epoch_parts(s.timestamp).unwrap_or_default();
     format!(
-        "{},{},{},{},{}\n",
-        dt.timestamp(),
+        "{secs},{},{},{},{nanos}\n",
         java_text(&s.value),
         s.severity,
         s.status,
-        dt.timestamp_subsec_nanos(),
     )
 }
 
@@ -999,6 +996,28 @@ async fn get_data_raw(
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         .into_response()
+}
+
+#[cfg(test)]
+mod sample_text_tests {
+    use super::*;
+
+    /// A time past chrono's calendar is written as its epoch seconds,
+    /// not a panic in the encoder; one before the epoch rounds down.
+    #[test]
+    fn a_sample_time_is_written_as_epoch_seconds_and_nanos() {
+        let far = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 62);
+        let before = SystemTime::UNIX_EPOCH - std::time::Duration::new(1, 250_000_000);
+        for (at, secs, nanos) in [(far, 1i64 << 62, 0), (before, -2, 750_000_000)] {
+            let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+            let json = sample_to_json(&sample);
+            assert_eq!((json.secs, json.nanos), (secs, nanos));
+            assert_eq!(
+                sample_to_csv_row(&sample),
+                format!("{secs},1.0,0,0,{nanos}\n")
+            );
+        }
+    }
 }
 
 #[cfg(test)]
