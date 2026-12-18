@@ -240,14 +240,22 @@ impl EtlExecutor {
         let dest_root = self.dest.root_folder();
         for ckpt_path in list_pv_ckpt_files(dest_root, pv)? {
             let ck = match read_ckpt(&ckpt_path) {
-                Some(ck) => ck,
-                None => {
+                Ok(CkptRead::Valid(ck)) => ck,
+                Ok(CkptRead::Absent) => continue,
+                Ok(CkptRead::Torn) => {
                     // Torn (crashed mid-create, so it predates any append —
                     // D is at its committed length). Remove it: a torn
                     // checkpoint on a terminal partition wedges the next tier
                     // just as an orphan does.
                     warn!(?ckpt_path, "ETL reaping torn dest checkpoint");
                     Self::remove_ckpt_off_worker(&self.dest, &ckpt_path).await?;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        ?ckpt_path,
+                        "ETL leaving a dest checkpoint it cannot read: {e}"
+                    );
                     continue;
                 }
             };
@@ -484,7 +492,7 @@ impl EtlExecutor {
         // moves the partition out cleanly. No-op for the finest tier (nothing
         // feeds it via ETL, so it never carries an inbound checkpoint).
         let inbound_ckpt = source_path.with_extension("pb.etl_ckpt");
-        if inbound_ckpt.exists() {
+        if inbound_ckpt.try_exists()? {
             debug!(
                 ?source_path,
                 ?inbound_ckpt,
@@ -607,6 +615,7 @@ impl EtlExecutor {
         // loss, unlike v0.4.0's unconditional marker-found delete). HEAD never
         // writes this marker, so it is absent in steady state.
         let done_marker = source_path.with_extension("pb.etl_done");
+        let holds_v040_copy = done_marker.try_exists()?;
 
         // Establish or resume this source's checkpoint on D and settle on the
         // `anchor` this copy appends from. A retry rolls D back to `anchor` and
@@ -628,8 +637,10 @@ impl EtlExecutor {
         // (a detached `truncate_partition` could `set_len` D after the gate is
         // released and roll a later move's bytes off D — silent loss).
         let mut rollback_to: Option<u64> = None;
-        let anchor = match read_ckpt(&ckpt) {
-            Some(ck) if ck.owner == s_filename => {
+        let found = read_ckpt(&ckpt)
+            .map_err(|e| anyhow::anyhow!("reading ETL dest checkpoint {}: {e}", ckpt.display()))?;
+        let anchor = match found {
+            CkptRead::Valid(ck) if ck.owner == s_filename => {
                 if ck.state == CkptState::Copying {
                     // `Copying`: `[anchor..]` is a PARTIAL copy of THIS instance.
                     // A source is deleted only AFTER its `Committed` transition, so
@@ -693,7 +704,7 @@ impl EtlExecutor {
                     len_before
                 }
             }
-            Some(ck) => {
+            CkptRead::Valid(ck) => {
                 // A DIFFERENT source owns an in-flight append to D.
                 let owner_src = source_path
                     .parent()
@@ -731,7 +742,7 @@ impl EtlExecutor {
                 // than blind-append it after the orphan's tail — else it
                 // duplicates. The orphan owner's tail is in a disjoint range, so
                 // the bounded dedup read never touches it.
-                if done_marker.exists() {
+                if holds_v040_copy {
                     dedup_against_dest = true;
                 }
                 Self::remove_ckpt_off_worker(&dest, &ckpt).await?;
@@ -748,12 +759,12 @@ impl EtlExecutor {
                 .await?;
                 len_before
             }
-            None => {
+            found @ (CkptRead::Torn | CkptRead::Absent) => {
                 // Torn (present-but-unparseable) or absent HEAD checkpoint. A
                 // torn checkpoint is fsync'd before any append byte, so it always
                 // predates an append → D is at its true committed length; discard
                 // it and re-anchor from len_before.
-                if ckpt.exists() {
+                if let CkptRead::Torn = found {
                     warn!(?ckpt, "ETL discarding torn dest checkpoint");
                     Self::remove_ckpt_off_worker(&dest, &ckpt).await?;
                 }
@@ -761,7 +772,7 @@ impl EtlExecutor {
                 // `.etl_done` marker means D already holds this source's copy —
                 // dedup the re-copy instead of blind-appending (see the
                 // `done_marker` note above).
-                if done_marker.exists() {
+                if holds_v040_copy {
                     dedup_against_dest = true;
                 }
                 Self::create_ckpt_off_worker(
@@ -1035,14 +1046,29 @@ fn ckpt_contents(state: CkptState, anchor: u64, owner: &str, dedup: bool) -> Vec
     format!("{}\n{anchor}\n{owner}\n{dedup}\n", state.as_str()).into_bytes()
 }
 
-/// Parse an ETL checkpoint sidecar into a [`Ckpt`]. Returns `None` for a
-/// missing, torn, or otherwise unparseable file (including an unrecognized
-/// state token) — the caller treats that uniformly as "no valid checkpoint".
-/// Because the checkpoint's establishment is fsync'd before any append byte, a
-/// torn file always predates an append, so discarding it and re-anchoring from
-/// D's current length is safe.
-fn read_ckpt(path: &Path) -> Option<Ckpt> {
-    let content = std::fs::read_to_string(path).ok()?;
+/// What an ETL checkpoint sidecar's path holds.
+enum CkptRead {
+    Absent,
+    /// A file that does not parse (an unrecognized state token included).
+    /// Its establishment is fsync'd before any append byte, so a torn file
+    /// predates an append: discarding it and re-anchoring from D's current
+    /// length is safe.
+    Torn,
+    Valid(Ckpt),
+}
+
+/// Read an ETL checkpoint sidecar. A file that cannot be read (EACCES,
+/// EIO) is an error, not [`CkptRead::Torn`]: it may hold a live checkpoint.
+fn read_ckpt(path: &Path) -> std::io::Result<CkptRead> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(parse_ckpt(&bytes).map_or(CkptRead::Torn, CkptRead::Valid)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CkptRead::Absent),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_ckpt(bytes: &[u8]) -> Option<Ckpt> {
+    let content = std::str::from_utf8(bytes).ok()?;
     let mut lines = content.lines();
     let state = CkptState::parse(lines.next()?.trim())?;
     let anchor: u64 = lines.next()?.trim().parse().ok()?;
@@ -1667,8 +1693,74 @@ mod tests {
 
         assert!(s_path.exists(), "source kept when deferring");
         assert!(!d_path.exists(), "dest partition untouched when deferring");
-        let ck = read_ckpt(&ckpt).expect("owner checkpoint intact");
+        let Ok(CkptRead::Valid(ck)) = read_ckpt(&ckpt) else {
+            panic!("owner checkpoint intact");
+        };
         assert_eq!(ck.owner, owner_name);
+    }
+
+    /// Make `path` unreadable; `false` where that does not stop a read (root).
+    #[cfg(unix)]
+    fn make_unreadable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read(path).is_err()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_file_keeps_a_checkpoint_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+
+        let pv = "SimpleSine";
+        let samples: Vec<_> = (0..40)
+            .map(|i| sample_at(BASE_SECS + i, i as f64))
+            .collect();
+        let s_path = write_source_partition(&src, pv, &samples).await;
+        let d_path = dest.file_path_for(pv, samples[0].timestamp);
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        let owner = s_path.file_name().unwrap().to_str().unwrap();
+        dest.create_etl_sidecar(&ckpt, &ckpt_contents(CkptState::Copying, 0, owner, false))
+            .unwrap();
+        if !make_unreadable(&ckpt) {
+            return;
+        }
+
+        assert!(exec.move_file(pv, &s_path).await.is_err());
+
+        assert!(ckpt.exists(), "checkpoint kept");
+        assert!(s_path.exists(), "source kept");
+        assert!(!d_path.exists(), "nothing copied");
+    }
+
+    /// A sidecar of the source the mover cannot stat (a symlink to itself:
+    /// ELOOP) is not read as absent: the move stops with the source kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_file_stops_on_a_source_sidecar_it_cannot_stat() {
+        for ext in ["pb.etl_ckpt", "pb.etl_done"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+            let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+            let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+
+            let pv = "SimpleSine";
+            let samples: Vec<_> = (0..40)
+                .map(|i| sample_at(BASE_SECS + i, i as f64))
+                .collect();
+            let s_path = write_source_partition(&src, pv, &samples).await;
+            let sidecar = s_path.with_extension(ext);
+            std::os::unix::fs::symlink(&sidecar, &sidecar).unwrap();
+
+            assert!(exec.move_file(pv, &s_path).await.is_err(), "{ext}");
+
+            assert!(s_path.exists(), "{ext}: source kept");
+            let d_path = dest.file_path_for(pv, samples[0].timestamp);
+            assert!(!d_path.exists(), "{ext}: nothing copied");
+        }
     }
 
     #[tokio::test]
@@ -2864,6 +2956,34 @@ mod tests {
             20,
             "committed tail preserved — NOT truncated"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_keeps_a_checkpoint_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
+
+        let pv = "SimpleSine";
+        let samples: Vec<_> = (0..10)
+            .map(|i| sample_at(BASE_SECS + i, i as f64))
+            .collect();
+        let owner_path = write_source_partition(&src, pv, &samples).await;
+        let owner = owner_path.file_name().unwrap().to_str().unwrap();
+        let d_path = dest.file_path_for(pv, samples[0].timestamp);
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        dest.create_etl_sidecar(&ckpt, &ckpt_contents(CkptState::Copying, 0, owner, false))
+            .unwrap();
+        if !make_unreadable(&ckpt) {
+            return;
+        }
+
+        exec.run_once(SystemTime::now()).await.unwrap();
+
+        assert!(ckpt.exists(), "a checkpoint the reap cannot read is kept");
     }
 
     #[tokio::test]
