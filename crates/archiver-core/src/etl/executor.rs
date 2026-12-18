@@ -51,6 +51,9 @@ pub struct EtlExecutor {
     /// mount holds up no other. `new` gives a private set, which
     /// serializes a standalone executor (tests) alone.
     pv_locks: PvFileLocks,
+    /// One slot for a PV's work that a run stopped waiting on and left
+    /// running (see `run_pv`).
+    left_running: Arc<tokio::sync::Semaphore>,
     /// The PVs whose ETL failed in the latest run that looked at them,
     /// written by `run_once` alone.
     failures: std::sync::Mutex<HashMap<String, EtlFailure>>,
@@ -116,6 +119,7 @@ impl EtlExecutor {
             move_timeout: DEFAULT_MOVE_TIMEOUT,
             pv_registry: None,
             pv_locks: PvFileLocks::default(),
+            left_running: Arc::new(tokio::sync::Semaphore::new(1)),
             failures: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -252,11 +256,38 @@ impl EtlExecutor {
 
     /// One PV's ETL as of `now`, as its own task holding the PV's files;
     /// `None`, for a later run, when another move or a mgmt change works
-    /// on them now.
+    /// on them now. Work still going after one ETL period, as on a file
+    /// whose I/O hangs, is left running, failed, so the run goes on to
+    /// the next PV; later runs skip the PV until that work ends. Only one
+    /// PV is left at a time: on a dead mount every PV hangs, and leaving
+    /// each would pile up blocking threads.
     async fn run_pv(&self, pv: &str, now: SystemTime) -> Option<anyhow::Result<()>> {
         let held = self.pv_locks.try_lock(pv)?;
-        let (this, pv) = (self.mover(), pv.to_string());
-        Some(Self::own_task(async move { Self::run_pv_owned(&this, &held, &pv, now).await }).await)
+        let (this, owned) = (self.mover(), pv.to_string());
+        let mut work =
+            tokio::spawn(async move { Self::run_pv_owned(&this, &held, &owned, now).await });
+        let wait = Duration::from_secs(self.period_secs);
+        let done = match tokio::time::timeout(wait, &mut work).await {
+            Ok(done) => done,
+            Err(_) => match self.left_running.clone().try_acquire_owned() {
+                Ok(slot) => {
+                    let pv = pv.to_string();
+                    tokio::spawn(async move {
+                        match work.await {
+                            Ok(Ok(())) => info!(pv, "ETL work left running ended"),
+                            Ok(Err(e)) => warn!(pv, "ETL work left running failed: {e:#}"),
+                            Err(e) => warn!(pv, "ETL work left running failed: {e}"),
+                        }
+                        drop(slot);
+                    });
+                    return Some(Err(anyhow::anyhow!(
+                        "still running after {wait:?}; left running, holding its files"
+                    )));
+                }
+                Err(_) => work.await,
+            },
+        };
+        Some(done.unwrap_or_else(|e| Err(anyhow::anyhow!("ETL task failed: {e}"))))
     }
 
     /// Reap the PV's orphan checkpoints, then select its movable
@@ -1657,6 +1688,125 @@ mod tests {
         assert!(older[0].exists(), "the busy PV is left for a later run");
         assert!(!older[1].exists(), "the free PV moved");
         assert!(exec.failures().is_empty());
+    }
+
+    /// A dest checkpoint made a named pipe, whose read hangs, as on a dead
+    /// mount, until this is dropped.
+    #[cfg(unix)]
+    struct HungCheckpoint(PathBuf);
+
+    #[cfg(unix)]
+    impl HungCheckpoint {
+        fn new(dest: &PlainPbStoragePlugin, pv: &str) -> Option<Self> {
+            let d_path = dest.file_path_for(pv, sample_at(BASE_SECS, 1.0).timestamp);
+            std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+            let ckpt = d_path.with_extension("pb.etl_ckpt");
+            let made = std::process::Command::new("mkfifo").arg(&ckpt).status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("skipped: no mkfifo");
+                return None;
+            }
+            Some(Self(ckpt))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HungCheckpoint {
+        fn drop(&mut self) {
+            // Opened for both, it opens with no reader. Not a checkpoint: it
+            // reads as torn and is reaped.
+            let pipe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0);
+            if let Ok(mut w) = pipe {
+                let _ = std::io::Write::write_all(&mut w, b"torn");
+            }
+        }
+    }
+
+    /// A PV whose work hangs past one ETL period is left running, failed:
+    /// the run moves the PVs after it, and later runs skip the PV until
+    /// that work ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_pv_is_left_running_and_the_run_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 1, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:A-Hung", "ETL:B-Free"]));
+        let mut older = Vec::new();
+        for pv in ["ETL:A-Hung", "ETL:B-Free"] {
+            older.push(write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await);
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        }
+        let Some(hung) = HungCheckpoint::new(&dest, "ETL:A-Hung") else {
+            return;
+        };
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        for run in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), exec.run_once(at))
+                .await
+                .expect("the run goes on past the hung PV")
+                .unwrap();
+            let failed = exec.failures();
+            assert_eq!(failed.len(), 1, "run {run}");
+            assert_eq!(failed[0].0, "ETL:A-Hung");
+            assert!(failed[0].1.error.contains("left running"), "{failed:?}");
+        }
+        assert!(!older[1].exists(), "the PV after the hung one moved");
+
+        drop(hung);
+        let free = tokio::time::timeout(Duration::from_secs(5), exec.pv_locks().lock("ETL:A-Hung"))
+            .await
+            .expect("the hung work ends and frees the PV");
+        drop(free);
+        exec.run_once(at).await.unwrap();
+        assert!(exec.failures().is_empty());
+        assert!(!older[0].exists());
+    }
+
+    /// One PV is left running at a time: with a second PV hung, as every
+    /// PV on a dead mount is, the run waits on it rather than leave a
+    /// blocked thread per PV.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_leaves_one_hung_pv_running_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = Arc::new(
+            EtlExecutor::new(src.clone(), dest.clone(), 1, 0, 0)
+                .with_pv_registry(registry_with(&["ETL:A-Hung", "ETL:B-Hung"])),
+        );
+        for pv in ["ETL:A-Hung", "ETL:B-Hung"] {
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await;
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        }
+        let (Some(_hung_a), Some(hung_b)) = (
+            HungCheckpoint::new(&dest, "ETL:A-Hung"),
+            HungCheckpoint::new(&dest, "ETL:B-Hung"),
+        ) else {
+            return;
+        };
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        let run = tokio::spawn({
+            let exec = exec.clone();
+            async move { exec.run_once(at).await }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!run.is_finished(), "a second hung PV was left running");
+        drop(hung_b);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the run ends once the second PV's work does")
+            .unwrap()
+            .unwrap();
+        let failed: Vec<String> = exec.failures().into_iter().map(|(pv, _)| pv).collect();
+        assert_eq!(failed, ["ETL:A-Hung"]);
     }
 
     /// A PV a run leaves for later, its files busy, keeps the failure the
