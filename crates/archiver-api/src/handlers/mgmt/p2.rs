@@ -414,10 +414,6 @@ pub async fn reassign_appliance(
                 .pause_held_pv(&held.ops, &pv)
                 .await
                 .map_err(ApiError::internal)?;
-            st.storage
-                .flush_writes()
-                .await
-                .map_err(ApiError::internal)?;
             let count = migrate_held(
                 st.storage.as_ref(),
                 cluster.as_ref(),
@@ -684,6 +680,7 @@ pub async fn receive_pv_migration(
                 )
                 .map_err(ApiError::internal)?;
 
+            let since = st.storage.loss_epoch(&pv);
             let mut newest: Option<std::time::SystemTime> = None;
             for sample in &decoded {
                 let ts = sample.timestamp;
@@ -701,10 +698,11 @@ pub async fn receive_pv_migration(
                 }
                 newest = Some(newest.map_or(ts, |n| n.max(ts)));
             }
+            // The sender deletes its copy on our answer.
             st.storage
-                .flush_writes()
+                .sync_pv_durable(&pv, since)
                 .await
-                .map_err(|e| ApiError::internal(e.context("flushing the migrated samples")))?;
+                .map_err(|e| ApiError::internal(e.context("storing the migrated samples")))?;
             // The migrated tail is on disk; commit it so a resume here
             // drops the connect-time redelivery instead of storing it
             // again.

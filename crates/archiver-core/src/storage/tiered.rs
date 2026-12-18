@@ -263,6 +263,15 @@ impl StoragePlugin for TieredStorage {
         Ok(())
     }
 
+    // Appends go to STS alone; see `append_event_with_meta`.
+    fn loss_epoch(&self, pv: &str) -> u64 {
+        self.sts.loss_epoch(pv)
+    }
+
+    async fn sync_pv_durable(&self, pv: &str, since: u64) -> anyhow::Result<()> {
+        StoragePlugin::sync_pv_durable(self.sts.as_ref(), pv, since).await
+    }
+
     async fn flush_ingest_writes(
         &self,
     ) -> anyhow::Result<crate::storage::traits::IngestFlushResult> {

@@ -2423,6 +2423,79 @@ async fn test_receive_pv_migration_requires_proxied_header() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// The mgmt app over `storage`, with no PVs registered.
+async fn app_over(storage: Arc<PlainPbStoragePlugin>) -> axum::Router {
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    build_router(state, &SecurityConfig::default())
+}
+
+/// receivePVMigration answers for the samples it stored, whatever another
+/// PV's writer meets: one whose file is gone fails a flush of every PV's.
+#[tokio::test]
+async fn test_receive_pv_migration_is_not_failed_by_another_pvs_writer() {
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let other = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+    storage
+        .append_event("OTHER:Pv", ArchDbType::ScalarDouble, &other)
+        .await
+        .unwrap();
+    std::fs::remove_file(storage.file_path_for("OTHER:Pv", at)).unwrap();
+    let app = app_over(storage.clone()).await;
+
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Clean",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5), bundled(1_700_000_001, 2.5)],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["samplesReceived"], 2);
+    assert!(
+        std::fs::metadata(storage.file_path_for("MIGRATED:Clean", at))
+            .unwrap()
+            .len()
+            > 0
+    );
+}
+
 /// A migration bundle's sample: its year and its stored bytes, in hex.
 fn bundled(secs: u64, value: f64) -> serde_json::Value {
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};

@@ -2635,6 +2635,21 @@ impl StoragePlugin for PlainPbStoragePlugin {
         Ok(())
     }
 
+    fn loss_epoch(&self, pv: &str) -> u64 {
+        PlainPbStoragePlugin::loss_epoch(self, pv)
+    }
+
+    async fn sync_pv_durable(&self, pv: &str, since: u64) -> anyhow::Result<()> {
+        for path in list_pv_pb_files(&self.root_folder, pv)? {
+            self.sync_partition(pv, &path)
+                .with_context(|| format!("syncing {path:?}"))?;
+        }
+        if PlainPbStoragePlugin::loss_epoch(self, pv) != since {
+            anyhow::bail!("{pv}'s writer lost bytes since its appends began");
+        }
+        Ok(())
+    }
+
     async fn flush_ingest_writes(&self) -> anyhow::Result<IngestFlushResult> {
         // Report ONLY the failures THIS pass produced. The accumulated
         // loss queue (`evicted_with_loss`) is deliberately NOT drained
@@ -3336,6 +3351,42 @@ mod tests {
 
     /// A loss of a PV's buffered bytes met by any flush, here one landing
     /// in a deleted file, fails a durable sync of bytes written since.
+    /// `sync_pv_durable` puts a PV's buffered bytes in its files and fails
+    /// for a loss on its own writer since `since`, not on another PV's.
+    #[tokio::test]
+    async fn sync_pv_durable_answers_for_its_pv_alone() {
+        use crate::types::ArchiverValue;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("STS", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+        let dbr = sample.value.db_type();
+        let sync = |pv, since| StoragePlugin::sync_pv_durable(&plugin, pv, since);
+
+        // Another PV's writer loses its bytes.
+        plugin.append_event("PV:Other", dbr, &sample).await.unwrap();
+        std::fs::remove_file(plugin.file_path_for("PV:Other", at)).unwrap();
+        assert!(plugin.flush_writes().await.is_err());
+
+        let since = StoragePlugin::loss_epoch(&plugin, "PV:Mine");
+        let later = ArchiverSample::new(at + Duration::from_secs(7200), sample.value.clone());
+        plugin.append_event("PV:Mine", dbr, &sample).await.unwrap();
+        plugin.append_event("PV:Mine", dbr, &later).await.unwrap();
+        sync("PV:Mine", since).await.unwrap();
+        for at in [at, later.timestamp] {
+            let len = std::fs::metadata(plugin.file_path_for("PV:Mine", at))
+                .unwrap()
+                .len();
+            assert!(len > 0, "{at:?}'s partition holds its sample");
+        }
+
+        plugin.push_loss_marker_for_test("PV:Mine");
+        assert!(sync("PV:Mine", since).await.is_err());
+    }
+
     #[tokio::test]
     async fn sync_partition_durable_fails_after_a_loss_since_the_writes_began() {
         use crate::types::ArchiverValue;

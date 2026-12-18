@@ -1560,6 +1560,53 @@ async fn test_reassign_appliance_hands_over_every_value() {
     assert!(!local_storage.file_path_for("MOVE:Values", t0).exists());
 }
 
+/// A reassign hands its PV over whatever another PV's writer meets: one
+/// whose file is gone fails a flush of every PV's.
+#[tokio::test]
+async fn test_reassign_appliance_is_not_failed_by_another_pvs_writer() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage.clone()).await;
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+    for pv in ["MOVE:Clean", "OTHER:Pv"] {
+        local_storage
+            .append_event(pv, ArchDbType::ScalarDouble, &sample)
+            .await
+            .unwrap();
+    }
+    std::fs::remove_file(local_storage.file_path_for("OTHER:Pv", at)).unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Clean",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app = build_cluster_test_app_with(local_reg, local_storage.clone(), &peer_url, true).await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Clean&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    assert!(peer_storage.file_path_for("MOVE:Clean", at).exists());
+    assert!(!local_storage.file_path_for("MOVE:Clean", at).exists());
+}
+
 /// A peer that stores fewer samples than it was sent, as an older one
 /// skipping those it cannot decode does, leaves the source its data.
 #[tokio::test]

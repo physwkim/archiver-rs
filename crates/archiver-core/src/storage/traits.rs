@@ -189,6 +189,21 @@ pub trait StoragePlugin: Send + Sync {
         Vec::new()
     }
 
+    /// How many times the writer of `pv`'s appends has lost bytes: read
+    /// before appending, for [`Self::sync_pv_durable`]. Never drained, so
+    /// reading it takes nothing from the flush owner.
+    fn loss_epoch(&self, _pv: &str) -> u64 {
+        0
+    }
+
+    /// Makes every byte appended for `pv` durable, files and directory
+    /// entries, whatever other PVs' writers do; fails when its writer lost
+    /// bytes since [`Self::loss_epoch`] read `since`, whoever's flush met
+    /// the loss. Default: nothing to sync.
+    async fn sync_pv_durable(&self, _pv: &str, _since: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Per-tier summary scoped to a single PV: name, root folder, granularity,
     /// and how many `.pb` files this tier holds for that PV. Total size /
     /// total files are left None.
