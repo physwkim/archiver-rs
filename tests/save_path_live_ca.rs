@@ -530,7 +530,7 @@ async fn pause_waits_for_the_queued_sample_to_land() {
     s.finish().await;
 }
 
-/// A PV that never connects keeps its scan loop and its extra-field
+/// A PV that never connects keeps its monitor loop and its extra-field
 /// monitor inside connect waits. Those waits observe cancellation, so
 /// `pause_pv` returns at once instead of after the wait's bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -555,7 +555,10 @@ async fn pause_returns_promptly_while_producers_wait_to_connect() {
     let started = tokio::time::Instant::now();
     s.mgr.pause_pv(MISSING_PV).await.expect("pause_pv");
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(2), "pause took {took:?}");
+    // A wait that ignores the cancel holds the pause for its bound, 10 s
+    // or more; the rest of the pause is a synced registry commit, which
+    // disk load stretches.
+    assert!(took < Duration::from_secs(5), "pause took {took:?}");
     let rec = s
         .registry
         .get_pv(MISSING_PV)
