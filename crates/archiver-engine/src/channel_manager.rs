@@ -2174,7 +2174,7 @@ impl ChannelManager {
     /// Resume a paused PV. Only paused or error PVs can be resumed;
     /// calling resume on an already-active PV is a no-op (returns Ok).
     pub async fn resume_pv(&self, pv_name: &str) -> anyhow::Result<()> {
-        let _g = self.lock_op(pv_name).await?;
+        let guard = Arc::new(self.lock_op(pv_name).await?);
 
         let record = self
             .registry
@@ -2201,8 +2201,20 @@ impl ChannelManager {
 
         // Start the task first; only mark Active if it succeeds.
         self.start_archiving_internal(&record).await?;
-        self.registry.set_status(pv_name, PvStatus::Active)?;
         metrics::gauge!("archiver_pvs_active").increment(1.0);
+        if let Err(e) = self.registry.set_status(pv_name, PvStatus::Active) {
+            // Else the PV archives while the registry calls it paused.
+            if let Err(stop) = self
+                .stop_and_finalize_under(pv_name, guard, || Ok(()))
+                .await
+            {
+                warn!(
+                    pv = pv_name,
+                    "Could not stop a resume the registry refused: {stop}"
+                );
+            }
+            return Err(e);
+        }
         info!(pv = pv_name, "Resumed archiving");
         Ok(())
     }

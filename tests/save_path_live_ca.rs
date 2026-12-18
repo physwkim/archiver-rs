@@ -360,6 +360,28 @@ async fn resume_does_not_re_store_the_current_value() {
     s.finish().await;
 }
 
+/// A resume the registry refuses to record leaves the PV paused, with no
+/// task archiving it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_the_registry_refuses_leaves_nothing_running() {
+    const PV: &str = "SMOKE:CA:REFUSED";
+    let s = Stack::start(PV).await;
+    s.archive().await;
+    s.mgr.pause_pv(PV).await.unwrap();
+    let db = rusqlite::Connection::open(s._dir.path().join("registry.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF status ON pv_info \
+         WHEN NEW.status = 'active' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+
+    s.mgr.resume_pv(PV).await.expect_err("the registry refused");
+    assert!(s.mgr.get_connection_info(PV).is_none());
+    let rec = s.registry.get_pv(PV).unwrap().expect("registry row");
+    assert_eq!(rec.status, PvStatus::Paused);
+    s.finish().await;
+}
+
 /// A restart runs the PV's first task of a new process, whose ordering
 /// gate is seeded from the registry's committed `last_timestamp`. The
 /// connect-time redelivery of the value already on disk is dropped,
