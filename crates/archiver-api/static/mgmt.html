@@ -423,7 +423,8 @@ async function loadReport(endpoint, title) {
     let html = `<h3 style="margin:12px 0 8px">${esc(title)} (${data.length})</h3>`;
     html += '<div class="table-wrap"><table><tr><th>PV Name</th><th>Status</th><th>Last Event</th></tr>';
     for (const item of data) {
-      html += `<tr><td>${esc(item.pvName)}</td><td>${statusBadge(item.status)}</td><td>${item.lastEvent || '-'}</td></tr>`;
+      const status = item.status ? statusBadge(item.status) : '-';
+      html += `<tr><td>${esc(item.pvName)}</td><td>${status}</td><td>${esc(item.lastEvent || item.lastKnownEvent || '-')}</td></tr>`;
     }
     html += '</table></div>';
     el.innerHTML = html;
