@@ -6,7 +6,6 @@ use archiver_core::registry::SampleMode;
 use crate::AppState;
 use crate::dto::mgmt::*;
 use crate::errors::ApiError;
-use crate::services::traits::RemoteStatusOutcomeDto;
 
 pub async fn export_config(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let records = state.pv_query.all_records().map_err(ApiError::internal)?;
@@ -55,23 +54,32 @@ pub async fn import_config(
 
     // A record another appliance holds is not taken here, as Java's
     // ImportConfigForAppliance refuses it (l.52-63), nor one a silent
-    // peer might hold.
+    // peer might hold, nor one whose archived field gives this appliance
+    // a `PV.FIELD` a peer holds.
     let mut errors = Vec::new();
     let records = match state.cluster {
         Some(ref cluster) => {
-            let names: Vec<String> = records.iter().map(|r| r.pv_name.clone()).collect();
-            let outcomes = cluster.remote_pv_statuses_detailed(&names).await;
+            let claims = records
+                .iter()
+                .map(|r| {
+                    let fields = r.archive_fields.as_deref().unwrap_or_default();
+                    super::pv_control::claims(&state, &r.pv_name, r.alias_for.as_deref(), fields)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let names: Vec<String> = claims.iter().flatten().cloned().collect();
+            let mut outcomes = cluster
+                .remote_pv_statuses_detailed(&names)
+                .await
+                .into_iter();
             let mut kept = Vec::new();
-            for (r, outcome) in records.into_iter().zip(outcomes) {
-                match outcome {
-                    RemoteStatusOutcomeDto::NotArchived => kept.push(r),
-                    RemoteStatusOutcomeDto::Found(_) => errors.push(format!(
-                        "{}: already archived on another appliance",
-                        r.pv_name
-                    )),
-                    RemoteStatusOutcomeDto::ApplianceDown => {
-                        errors.push(format!("{}: {}", r.pv_name, super::pv_control::PEER_SILENT))
-                    }
+            for (r, names) in records.into_iter().zip(&claims) {
+                let answers: Vec<_> = outcomes.by_ref().take(names.len()).collect();
+                let refused = names.iter().zip(answers).try_for_each(|(name, outcome)| {
+                    super::pv_control::claim_refused(name, outcome)
+                });
+                match refused {
+                    Ok(()) => kept.push(r),
+                    Err(e) => errors.push(e),
                 }
             }
             kept

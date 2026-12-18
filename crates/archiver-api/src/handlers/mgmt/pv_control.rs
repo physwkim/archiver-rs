@@ -34,14 +34,72 @@ pub(super) async fn refuse_claimed_elsewhere(state: &AppState, pv: &str) -> Resu
     let Some(cluster) = state.cluster.as_ref() else {
         return Ok(());
     };
-    match cluster.remote_pv_status_detailed(pv).await {
-        RemoteStatusOutcomeDto::NotArchived => Ok(()),
-        RemoteStatusOutcomeDto::Found(_) => Err(ApiError::Conflict(format!(
-            "PV {pv} is already archived on another appliance"
-        ))),
-        RemoteStatusOutcomeDto::ApplianceDown => {
-            Err(ApiError::Conflict(format!("PV {pv}: {PEER_SILENT}")))
+    claim_refused(pv, cluster.remote_pv_status_detailed(pv).await).map_err(ApiError::Conflict)
+}
+
+/// The names a row `pv` has this appliance answer for, as getPVStatus
+/// finds them (`requested_here`): its own and `NAME.FIELD` for each field
+/// archived under it, with, for a PV, each of its aliases, and for an
+/// alias, its target's fields.
+pub(super) fn claims(
+    state: &AppState,
+    pv: &str,
+    alias_for: Option<&str>,
+    archive_fields: &[String],
+) -> Result<std::collections::BTreeSet<String>, ApiError> {
+    let q = state.pv_query.as_ref();
+    let (names, fields) = match alias_for {
+        Some(target) => {
+            let target = q.get_pv(target).map_err(ApiError::internal)?;
+            (
+                vec![pv.to_string()],
+                target.map(|r| r.archive_fields).unwrap_or_default(),
+            )
         }
+        None => {
+            let mut names = vec![pv.to_string()];
+            names.extend(q.aliases_for(pv).map_err(ApiError::internal)?);
+            (names, archive_fields.to_vec())
+        }
+    };
+    Ok(names
+        .iter()
+        .flat_map(|n| {
+            std::iter::once(n.clone()).chain(fields.iter().map(move |f| format!("{n}.{f}")))
+        })
+        .collect())
+}
+
+/// Refuse while a peer claims any of `names`, or one that might did not
+/// answer: this appliance answering them too would make a second owner.
+pub(super) async fn refuse_any_claimed_elsewhere(
+    state: &AppState,
+    names: impl IntoIterator<Item = String>,
+) -> Result<(), ApiError> {
+    let Some(cluster) = state.cluster.as_ref() else {
+        return Ok(());
+    };
+    let names: Vec<String> = names.into_iter().collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let outcomes = cluster.remote_pv_statuses_detailed(&names).await;
+    names
+        .iter()
+        .zip(outcomes)
+        .try_for_each(|(name, outcome)| claim_refused(name, outcome))
+        .map_err(ApiError::Conflict)
+}
+
+/// The refusal of a name the peers' `outcome` says another appliance
+/// holds, or might.
+pub(super) fn claim_refused(pv: &str, outcome: RemoteStatusOutcomeDto) -> Result<(), String> {
+    match outcome {
+        RemoteStatusOutcomeDto::NotArchived => Ok(()),
+        RemoteStatusOutcomeDto::Found(_) => {
+            Err(format!("PV {pv} is already archived on another appliance"))
+        }
+        RemoteStatusOutcomeDto::ApplianceDown => Err(format!("PV {pv}: {PEER_SILENT}")),
     }
 }
 

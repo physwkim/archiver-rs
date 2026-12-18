@@ -53,7 +53,8 @@ pub async fn add_alias(
         .flatten()
         .is_none()
     {
-        super::pv_control::refuse_claimed_elsewhere(&state, &params.aliasname).await?;
+        let names = super::pv_control::claims(&state, &params.aliasname, Some(&params.pv), &[])?;
+        super::pv_control::refuse_any_claimed_elsewhere(&state, names).await?;
     }
     state
         .pv_cmd

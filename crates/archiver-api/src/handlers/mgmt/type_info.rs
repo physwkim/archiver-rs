@@ -109,6 +109,15 @@ pub async fn modify_meta_fields(
     }
 
     let new_fields: Vec<String> = fields.into_iter().collect();
+    let claimed = async {
+        let before = super::pv_control::claims(&state, &canonical, None, &record.archive_fields)?;
+        let after = super::pv_control::claims(&state, &canonical, None, &new_fields)?;
+        let added = after.difference(&before).cloned();
+        super::pv_control::refuse_any_claimed_elsewhere(&state, added).await
+    };
+    if let Err(e) = claimed.await {
+        return e.into_response();
+    }
     if let Err(e) = state
         .archiver_cmd
         .update_archive_fields(&canonical, &new_fields)
@@ -245,9 +254,6 @@ pub async fn put_pv_type_info(
             q.pv
         )));
     }
-    if !exists {
-        super::pv_control::refuse_claimed_elsewhere(&state, &q.pv).await?;
-    }
 
     // Defaults pulled from the existing record on override, or from body alone
     // on create. Required fields (dbr_type, sample mode) must be present on
@@ -345,6 +351,17 @@ pub async fn put_pv_type_info(
         .protocol
         .or_else(|| existing.as_ref().map(|r| r.protocol))
         .unwrap_or_default();
+    // A new row, a field, or an alias target's fields make this appliance
+    // answer names a peer may hold.
+    let before = match &existing {
+        Some(r) => {
+            super::pv_control::claims(&state, &q.pv, r.alias_for.as_deref(), &r.archive_fields)?
+        }
+        None => Default::default(),
+    };
+    let after = super::pv_control::claims(&state, &q.pv, alias_for.as_deref(), &archive_fields)?;
+    super::pv_control::refuse_any_claimed_elsewhere(&state, after.difference(&before).cloned())
+        .await?;
 
     state
         .pv_cmd
@@ -496,7 +513,11 @@ pub async fn rename_pv(
         ))
         .into_response();
     }
-    if let Err(e) = super::pv_control::refuse_claimed_elsewhere(&state, &q.newname).await {
+    let claimed = async {
+        let names = super::pv_control::claims(&state, &q.newname, None, &source.archive_fields)?;
+        super::pv_control::refuse_any_claimed_elsewhere(&state, names).await
+    };
+    if let Err(e) = claimed.await {
         return e.into_response();
     }
     // Both names are held from the checks on: a resume of the source, or

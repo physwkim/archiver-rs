@@ -1392,6 +1392,123 @@ async fn test_import_config_refuses_a_pv_a_peer_archives() {
     assert!(local_reg.get_pv("PEER:OWNED").unwrap().is_none());
 }
 
+/// A name a peer holds is not answered here too by any request that
+/// makes this appliance answer it: a field added to a PV or to an alias's
+/// target, a PV renamed or aliased with its fields, an imported record.
+#[tokio::test]
+async fn test_a_field_a_peer_holds_is_not_archived_here() {
+    use archiver_core::types::ArchDbType;
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    for pv in [
+        "MTR:X.RBV",
+        "MTR:Z.RBV",
+        "NEW:X.HIHI",
+        "AL:X.HIHI",
+        "AL2:X.LOLO",
+        "MTR:V",
+    ] {
+        peer_reg
+            .register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+    }
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv("MTR:X", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    local_reg
+        .set_status("MTR:X", archiver_core::registry::PvStatus::Paused)
+        .unwrap();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+    let fields = || local_reg.get_pv("MTR:X").unwrap().unwrap().archive_fields;
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/modifyMetaFields?pv=MTR:X&command=add,RBV",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(fields().is_empty());
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/modifyMetaFields?pv=MTR:X&command=add,HIHI",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(fields(), ["HIHI"]);
+
+    let body = serde_json::json!({"pvName": "MTR:X", "archiveFields": ["HIHI", "RBV"]});
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/putPVTypeInfo?pv=MTR:X&override=true")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(fields(), ["HIHI"]);
+
+    local_reg.add_alias("AL2:X", "MTR:X").unwrap();
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/modifyMetaFields?pv=MTR:X&command=add,LOLO",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(fields(), ["HIHI"]);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/renamePV?pv=MTR:X&newname=NEW:X"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(local_reg.get_pv("NEW:X").unwrap().is_none());
+    let resp = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/addAlias?pv=MTR:X&aliasname=AL:X"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(local_reg.get_pv("AL:X").unwrap().is_none());
+
+    let record = |pv: &str, field: &str| {
+        serde_json::json!({
+            "pvName": pv,
+            "DBRType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": "paused",
+            "archiveFields": [field],
+        })
+    };
+    // Each record is judged by the answers about its own names.
+    let body = serde_json::json!([
+        record("MTR:V", "HIHI"),
+        record("MTR:W", "RBV"),
+        record("MTR:Z", "RBV"),
+    ]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/importConfig")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let text = body_to_string(app.oneshot(req).await.unwrap().into_body()).await;
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["imported"], 1, "{text}");
+    assert!(text.contains("MTR:Z.RBV"), "{text}");
+    assert!(local_reg.get_pv("MTR:Z").unwrap().is_none());
+    assert!(local_reg.get_pv("MTR:W").unwrap().is_some());
+}
+
 /// Routing a list by owner asks a peer once about all of it.
 #[tokio::test]
 async fn test_pv_status_list_asks_a_peer_once() {
