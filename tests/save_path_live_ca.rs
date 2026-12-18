@@ -1117,6 +1117,49 @@ async fn a_scan_back_from_an_outage_does_not_read_the_missed_periods() {
     s.finish().await;
 }
 
+/// A scanned PV stores what its monitor delivers, at most one update a
+/// period (Java `ScannedArchiveChannel`): an IOC that processes without
+/// posting an archive event stores nothing, and of two updates inside
+/// one period only the later is stored, a period after it came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_stores_only_the_updates_the_ioc_posts() {
+    const PV: &str = "SMOKE:CA:SCANPOSTED";
+    let t0 = SystemTime::now();
+    let s = Ioc::start(&[(PV, reading(1.0, t0, 0, 0))]).await;
+    s.archive(PV, SampleMode::Scan { period_secs: 0.2 }).await;
+    s.wait_stored(PV, 1.0).await;
+
+    for i in 1..=5 {
+        s.post(
+            PV,
+            reading(1.0, t0 + Duration::from_millis(100 * i), 0, 0),
+            EventMask::VALUE,
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(values(&s.stored(PV).await), [1.0]);
+
+    let archive_event = EventMask::VALUE | EventMask::LOG | EventMask::ALARM;
+    let t1 = t0 + Duration::from_secs(2);
+    s.post(PV, reading(2.0, t1, 0, 0), archive_event);
+    s.wait_stored(PV, 2.0).await;
+    s.post(
+        PV,
+        reading(3.0, t1 + Duration::from_millis(50), 0, 0),
+        archive_event,
+    );
+    s.post(
+        PV,
+        reading(4.0, t1 + Duration::from_millis(100), 0, 0),
+        archive_event,
+    );
+    s.wait_stored(PV, 4.0).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(values(&s.stored(PV).await), [1.0, 2.0, 4.0]);
+
+    s.finish().await;
+}
+
 /// Each sample keeps the alarm the IOC reported with it, as Java's
 /// `PBScalarDouble` does, whether the PV is monitored or scanned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

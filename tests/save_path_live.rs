@@ -698,3 +698,39 @@ async fn a_bare_rearchive_of_a_paused_pva_pv_stays_on_pva() {
 
     live.shutdown().await;
 }
+
+/// Of two updates inside one scan period, a scanned PVA PV stores only
+/// the later, a period after it came (Java `ScannedArchiveChannel`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pva_scan_stores_the_last_of_the_updates_inside_a_period() {
+    const PV: &str = "SMOKE:PVA:SCANRATE";
+    let t0 = SystemTime::now() - Duration::from_secs(60);
+    let live = Live::start(PV, nt_double(1.0, t0)).await;
+    live.archive(&SampleMode::Scan { period_secs: 0.2 }, &[])
+        .await;
+    let from = t0 - Duration::from_secs(60);
+    let to = SystemTime::now() + Duration::from_secs(60);
+    live.wait_stored(from, to, &[1.0], Duration::from_secs(20))
+        .await;
+
+    let t1 = t0 + Duration::from_secs(2);
+    live.pv.try_post(nt_double(2.0, t1));
+    live.wait_stored(from, to, &[2.0], Duration::from_secs(20))
+        .await;
+    live.pv
+        .try_post(nt_double(3.0, t1 + Duration::from_millis(50)));
+    live.pv
+        .try_post(nt_double(4.0, t1 + Duration::from_millis(100)));
+    live.wait_stored(from, to, &[4.0], Duration::from_secs(20))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let got: Vec<f64> = live
+        .stored(from, to)
+        .await
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(got, [1.0, 2.0, 4.0]);
+
+    live.shutdown().await;
+}

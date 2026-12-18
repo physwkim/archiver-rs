@@ -6,7 +6,7 @@ A high-performance EPICS Channel Access archiver written in Rust, compatible wit
 
 - **PlainPB-compatible storage** — binary protobuf format, readable by Java archiver tools
 - **3-tier storage with automatic ETL** — Short-Term (STS), Mid-Term (MTS), Long-Term (LTS) with configurable partition granularity
-- **Monitor and Scan sampling modes** — subscribe to value changes or poll at fixed intervals
+- **Monitor and Scan sampling modes** — store every value change, or at most one change per period
 - **Post-processing** — `mean`, `min`, `max`, `std`, `firstSample` decimation on retrieval
 - **Multi-appliance cluster mode** — transparent PV routing and proxy across peers
 
@@ -326,8 +326,8 @@ sample_mode = "scan"
 sampling_period = 5.0
 ```
 
-- **`sample_mode`**: `"monitor"` (event-driven, default) or `"scan"` (periodic polling)
-- **`sampling_period`**: seconds between reads in scan mode (default: `1.0`)
+- **`sample_mode`**: `"monitor"` (every value change, default) or `"scan"` (at most one value change per period; as in Java, a PV whose value does not change stores nothing)
+- **`sampling_period`**: the scan period in seconds (default: `1.0`)
 - Glob patterns support `*` (any characters) and `?` (single character)
 - A policy file with an unknown key or a `sampling_period` that is not a finite number stops the archiver at startup
 - Exact PV name matches take priority over glob patterns

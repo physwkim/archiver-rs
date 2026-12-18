@@ -33,8 +33,6 @@ const CA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CA_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Delay before retrying a failed CA subscription.
 const CA_RETRY_DELAY: Duration = Duration::from_secs(5);
-/// Bound on a scan-mode CA get.
-const CA_GET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Every CA monitor asks for these events. Not `DBE_VALUE`: the IOC's
 /// ADEL, not MDEL, decides what is archived.
 const ARCHIVE_EVENTS: u16 = DBE_LOG | DBE_ALARM;
@@ -190,6 +188,81 @@ struct Link {
 struct LinkState {
     info: ConnectionInfo,
     pending: Option<FirstAfterConnect>,
+    scan: Option<ScanGate>,
+}
+
+/// An update to store: the sample, and the element count the IOC sent.
+struct Update {
+    sample: ArchiverSample,
+    element_count: i32,
+}
+
+impl Update {
+    fn into_pv_sample(
+        self,
+        pv_name: &str,
+        dbr_type: ArchDbType,
+        counters: &Arc<PvCounters>,
+    ) -> PvSample {
+        PvSample::new(
+            pv_name.to_string(),
+            dbr_type,
+            self.sample,
+            Some(self.element_count),
+            Some(counters.clone()),
+        )
+    }
+}
+
+/// Java `ScannedArchiveChannel`: a scanned PV stores the updates its
+/// monitor delivers, at most one a period, so an IOC that sends nothing
+/// stores nothing. An update that comes sooner is held and stored once a
+/// period has passed since it arrived, unless a later one replaces it.
+struct ScanGate {
+    scan_period: Duration,
+    /// The scan period, as Java narrows it by `scanJitterFactor`.
+    period: Duration,
+    last_stored: Option<SystemTime>,
+    held: Option<(Update, std::time::Instant)>,
+}
+
+impl ScanGate {
+    fn new(scan_period: Duration) -> Self {
+        Self {
+            scan_period,
+            period: scan_period.mul_f64(0.95),
+            last_stored: None,
+            held: None,
+        }
+    }
+
+    /// `ScannedArchiveChannel.handleNewValue`.
+    fn offer(&mut self, update: Update, first: bool, now: std::time::Instant) -> Option<Update> {
+        self.held = None;
+        let ts = update.sample.timestamp;
+        match self.last_stored {
+            _ if first => {}
+            Some(last) if last == ts => return None,
+            Some(last) if ts.duration_since(last).map_or(true, |d| d < self.period) => {
+                self.held = Some((update, now));
+                return None;
+            }
+            _ => {}
+        }
+        self.last_stored = Some(ts);
+        Some(update)
+    }
+
+    /// `ScannedArchiveChannel.run`, on each scan tick.
+    fn due(&mut self, now: std::time::Instant) -> Option<Update> {
+        let (_, arrived) = self.held.as_ref()?;
+        if now.duration_since(*arrived) < self.period {
+            return None;
+        }
+        let (update, _) = self.held.take()?;
+        self.last_stored = Some(update.sample.timestamp);
+        Some(update)
+    }
 }
 
 /// The first update of this generation (Java `firstDataAfterStartUp`) or
@@ -202,14 +275,38 @@ enum FirstAfterConnect {
 }
 
 impl Link {
-    fn new(counters: Arc<PvCounters>) -> Self {
+    /// `scan` is the period of a scanned PV, `None` for a monitored one.
+    fn new(counters: Arc<PvCounters>, scan: Option<Duration>) -> Self {
         Self {
             state: Mutex::new(LinkState {
                 info: ConnectionInfo::default(),
                 pending: Some(FirstAfterConnect::Startup { lost_secs: 0 }),
+                scan: scan.map(ScanGate::new),
             }),
             counters,
         }
+    }
+
+    /// The ticks a scanned PV's held update waits on.
+    fn scan_ticks(&self) -> Option<tokio::time::Interval> {
+        let period = self.lock().scan.as_ref()?.scan_period;
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Some(interval)
+    }
+
+    /// The update to store now, if any, of one that passed the drift
+    /// check; `first` as [`Self::sample`] answered for it.
+    fn admit(&self, update: Update, first: bool) -> Option<Update> {
+        match self.lock().scan.as_mut() {
+            Some(gate) => gate.offer(update, first, std::time::Instant::now()),
+            None => Some(update),
+        }
+    }
+
+    /// A held update whose period has passed.
+    fn due(&self) -> Option<Update> {
+        self.lock().scan.as_mut()?.due(std::time::Instant::now())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
@@ -242,6 +339,9 @@ impl Link {
     /// The channel is not connected at `now`: lost, or not found yet.
     fn down(&self, now: SystemTime) {
         let mut s = self.lock();
+        if let Some(gate) = s.scan.as_mut() {
+            gate.held = None;
+        }
         if s.info.is_connected {
             let lost_secs = unix_secs(now);
             s.pending = Some(match s.pending {
@@ -271,7 +371,7 @@ mod link_tests {
     }
 
     fn link() -> Link {
-        Link::new(Arc::new(PvCounters::default()))
+        Link::new(Arc::new(PvCounters::default()), None)
     }
 
     #[test]
@@ -355,6 +455,104 @@ mod link_tests {
         assert_eq!(ci.last_event_time, Some(at(4)));
         l.down(at(5));
         assert_eq!(l.info().last_event_time, Some(at(4)));
+    }
+}
+
+#[cfg(test)]
+mod scan_gate_tests {
+    use super::*;
+    use std::time::Instant;
+
+    const PERIOD: Duration = Duration::from_secs(10);
+
+    fn ioc(secs: f64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.0 + secs)
+    }
+
+    fn update(secs: f64) -> Update {
+        Update {
+            sample: ArchiverSample::new(ioc(secs), ArchiverValue::ScalarDouble(secs)),
+            element_count: 1,
+        }
+    }
+
+    fn ts(u: Option<Update>) -> Option<SystemTime> {
+        u.map(|u| u.sample.timestamp)
+    }
+
+    #[test]
+    fn the_first_update_after_a_connect_is_stored_at_once() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        assert_eq!(ts(g.offer(update(0.0), true, t)), Some(ioc(0.0)));
+        assert_eq!(ts(g.offer(update(1.0), true, t)), Some(ioc(1.0)));
+    }
+
+    #[test]
+    fn an_update_a_period_after_the_last_stored_is_stored() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        assert_eq!(ts(g.offer(update(9.5), false, t)), Some(ioc(9.5)));
+    }
+
+    #[test]
+    fn a_repeat_of_the_last_stored_is_not_stored() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        assert!(g.offer(update(0.0), false, t).is_none());
+        assert!(g.due(t + PERIOD).is_none());
+    }
+
+    #[test]
+    fn an_update_inside_the_period_is_held_until_a_period_after_it_came() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        assert!(g.offer(update(1.0), false, t).is_none());
+        assert!(g.due(t + Duration::from_secs(9)).is_none());
+        assert_eq!(ts(g.due(t + Duration::from_secs(10))), Some(ioc(1.0)));
+        assert!(g.due(t + Duration::from_secs(20)).is_none());
+        // Measured from the held one now stored.
+        assert!(g.offer(update(5.0), false, t).is_none());
+    }
+
+    #[test]
+    fn a_later_update_replaces_the_held_one() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        g.offer(update(1.0), false, t);
+        let later = t + Duration::from_secs(5);
+        assert!(g.offer(update(2.0), false, later).is_none());
+        assert!(g.due(t + Duration::from_secs(10)).is_none());
+        assert_eq!(ts(g.due(later + PERIOD)), Some(ioc(2.0)));
+        g.offer(update(3.0), false, t);
+        assert_eq!(ts(g.offer(update(12.0), false, t)), Some(ioc(12.0)));
+        assert!(g.due(t + PERIOD * 10).is_none());
+    }
+
+    #[test]
+    fn a_loss_drops_the_held_update() {
+        let link = Link::new(
+            Arc::new(PvCounters::default()),
+            Some(Duration::from_millis(1)),
+        );
+        link.sample(SystemTime::now());
+        assert!(link.admit(update(0.0), true).is_some());
+        assert!(link.admit(update(0.0005), false).is_none());
+        link.down(SystemTime::now());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(link.due().is_none());
+    }
+
+    #[test]
+    fn a_monitored_pv_stores_every_update() {
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        assert!(link.admit(update(0.0), true).is_some());
+        assert!(link.admit(update(0.0), false).is_some());
+        assert!(link.scan_ticks().is_none());
     }
 }
 
@@ -705,7 +903,7 @@ pub struct ChannelManager {
     policy: Option<PolicyConfig>,
     /// Per-site IOC drift bound (Java parity 6538631).
     server_ioc_drift_secs: u64,
-    /// Every sample producer (monitor/scan loops, PVA refresh tasks)
+    /// Every sample producer (monitor loops, PVA refresh tasks)
     /// is spawned through this tracker so
     /// [`Self::shutdown`] can wait for all of them to exit.
     tasks: TaskTracker,
@@ -1198,7 +1396,10 @@ impl ChannelManager {
         let field_tokens: Arc<DashMap<String, CancellationToken>> = Arc::new(DashMap::new());
         let update_lock = Arc::new(tokio::sync::Mutex::new(()));
         let counters = self.task_counters(record);
-        let link = Arc::new(Link::new(counters.clone()));
+        let link = Arc::new(Link::new(
+            counters.clone(),
+            record.sample_mode.scan_period(),
+        ));
         let pv_tasks = TaskTracker::new();
 
         // Hold update_lock around the whole insert+spawn block so a
@@ -1248,46 +1449,22 @@ impl ChannelManager {
         let registry_for_loop = self.registry.clone();
 
         let drift = self.server_ioc_drift_secs;
-        match &record.sample_mode {
-            SampleMode::Monitor => {
-                self.spawn_pv_task(&pv_tasks, async move {
-                    monitor_loop(
-                        pv_name,
-                        dbr_type,
-                        element_count,
-                        channel,
-                        tx,
-                        token,
-                        link_for_loop,
-                        registry_for_loop,
-                        extras_for_loop,
-                        counters_for_loop,
-                        drift,
-                    )
-                    .await;
-                });
-            }
-            SampleMode::Scan { period_secs } => {
-                let period = *period_secs;
-                self.spawn_pv_task(&pv_tasks, async move {
-                    scan_loop(
-                        pv_name,
-                        dbr_type,
-                        element_count,
-                        channel,
-                        tx,
-                        token,
-                        period,
-                        link_for_loop,
-                        registry_for_loop,
-                        extras_for_loop,
-                        counters_for_loop,
-                        drift,
-                    )
-                    .await;
-                });
-            }
-        }
+        self.spawn_pv_task(&pv_tasks, async move {
+            monitor_loop(
+                pv_name,
+                dbr_type,
+                element_count,
+                channel,
+                tx,
+                token,
+                link_for_loop,
+                registry_for_loop,
+                extras_for_loop,
+                counters_for_loop,
+                drift,
+            )
+            .await;
+        });
 
         Ok(())
     }
@@ -1310,7 +1487,10 @@ impl ChannelManager {
         let field_tokens: Arc<DashMap<String, CancellationToken>> = Arc::new(DashMap::new());
         let update_lock = Arc::new(tokio::sync::Mutex::new(()));
         let counters = self.task_counters(record);
-        let link = Arc::new(Link::new(counters.clone()));
+        let link = Arc::new(Link::new(
+            counters.clone(),
+            record.sample_mode.scan_period(),
+        ));
         let pv_tasks = TaskTracker::new();
 
         self.channels.insert(
@@ -1335,57 +1515,46 @@ impl ChannelManager {
         let counters_for_loop = counters.clone();
         let drift = self.server_ioc_drift_secs;
 
-        match &record.sample_mode {
-            SampleMode::Monitor => {
-                let pv_name_loop = pv_name.clone();
-                let archive_fields_loop = record.archive_fields.clone();
-                let extras_for_loop = extras.clone();
-                let slot = OverflowSlot::new();
-                self.spawn_pv_task(
-                    &pv_tasks,
-                    drain_overflow_slot(slot.clone(), tx.clone(), token.clone()),
-                );
-                self.spawn_pv_task(&pv_tasks, async move {
-                    monitor_loop_pva(
-                        pv_name_loop,
-                        dbr_type,
-                        element_count,
-                        pva_client,
-                        tx,
-                        slot,
-                        token,
-                        link_for_loop,
-                        counters_for_loop,
-                        drift,
-                        archive_fields_loop,
-                        extras_for_loop,
-                    )
-                    .await;
-                });
-            }
-            SampleMode::Scan { period_secs } => {
-                let period = *period_secs;
-                let pv_name_loop = pv_name.clone();
-                let archive_fields_loop = record.archive_fields.clone();
-                let extras_for_loop = extras.clone();
-                self.spawn_pv_task(&pv_tasks, async move {
-                    scan_loop_pva(
-                        pv_name_loop,
-                        dbr_type,
-                        pva_client,
-                        tx,
-                        token,
-                        period,
-                        link_for_loop,
-                        counters_for_loop,
-                        drift,
-                        archive_fields_loop,
-                        extras_for_loop,
-                    )
-                    .await;
-                });
-            }
+        let slot = OverflowSlot::new();
+        self.spawn_pv_task(
+            &pv_tasks,
+            drain_overflow_slot(slot.clone(), tx.clone(), token.clone()),
+        );
+        if let Some(ticks) = link.scan_ticks() {
+            self.spawn_pv_task(
+                &pv_tasks,
+                offer_due_updates(
+                    ticks,
+                    link.clone(),
+                    pv_name.clone(),
+                    dbr_type,
+                    tx.clone(),
+                    slot.clone(),
+                    counters.clone(),
+                    token.clone(),
+                ),
+            );
         }
+        let pv_name_loop = pv_name.clone();
+        let archive_fields_loop = record.archive_fields.clone();
+        let extras_for_loop = extras.clone();
+        self.spawn_pv_task(&pv_tasks, async move {
+            monitor_loop_pva(
+                pv_name_loop,
+                dbr_type,
+                element_count,
+                pva_client,
+                tx,
+                slot,
+                token,
+                link_for_loop,
+                counters_for_loop,
+                drift,
+                archive_fields_loop,
+                extras_for_loop,
+            )
+            .await;
+        });
 
         // Keep PREC/EGU current after IOC restarts. Bound to the same
         // cancel_token so a stop / delete reaps every PVA-side task in
@@ -1946,19 +2115,28 @@ fn pva_handle_event(
             extras.insert(field_name.clone(), scalar_value_to_string(s));
         }
     }
-    let sample = reading.into_sample(extras, first, now);
-    let pv_sample = PvSample::new(
-        pv_name.to_string(),
-        dbr_type,
-        sample,
-        Some(elem_count),
-        Some(counters.clone()),
-    );
-    // This runs on the epics-rs reactor task and cannot wait for
-    // queue space. A sample the queue will not take is parked for
-    // `drain_overflow_slot`; only the parked sample it replaces is
-    // lost. A closed channel means the write pool is gone (shutdown).
-    match slot.offer(tx, pv_sample) {
+    let update = Update {
+        sample: reading.into_sample(extras, first, now),
+        element_count: elem_count,
+    };
+    if let Some(update) = link.admit(update, first.is_some()) {
+        offer_pva_update(update, pv_name, dbr_type, tx, slot, counters);
+    }
+}
+
+/// This runs on the epics-rs reactor task and cannot wait for queue
+/// space. A sample the queue will not take is parked for
+/// `drain_overflow_slot`; only the parked sample it replaces is lost. A
+/// closed channel means the write pool is gone (shutdown).
+fn offer_pva_update(
+    update: Update,
+    pv_name: &str,
+    dbr_type: ArchDbType,
+    tx: &mpsc::Sender<PvSample>,
+    slot: &OverflowSlot,
+    counters: &Arc<PvCounters>,
+) {
+    match slot.offer(tx, update.into_pv_sample(pv_name, dbr_type, counters)) {
         Offered::Kept => {}
         Offered::Replaced => {
             counters
@@ -1971,6 +2149,29 @@ fn pva_handle_event(
         }
         Offered::Closed => {
             debug!(pv = pv_name, "write channel closed; PVA sample dropped");
+        }
+    }
+}
+
+/// A scanned PVA PV's scan ticks: store the update its monitor held.
+#[allow(clippy::too_many_arguments)]
+async fn offer_due_updates(
+    mut ticks: tokio::time::Interval,
+    link: Arc<Link>,
+    pv_name: String,
+    dbr_type: ArchDbType,
+    tx: mpsc::Sender<PvSample>,
+    slot: Arc<OverflowSlot>,
+    counters: Arc<PvCounters>,
+    cancel_token: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel_token.cancelled() => return,
+            _ = ticks.tick() => {}
+        }
+        if let Some(update) = link.due() {
+            offer_pva_update(update, &pv_name, dbr_type, &tx, &slot, &counters);
         }
     }
 }
@@ -2229,127 +2430,6 @@ impl Drop for SubscriptionEnd {
     }
 }
 
-/// PVA Scan loop: periodic `pvget` instead of streaming monitor.
-/// Mirrors the CA scan_loop's per-tick connection check + sample emit.
-#[allow(clippy::too_many_arguments)]
-async fn scan_loop_pva(
-    pv_name: String,
-    dbr_type: ArchDbType,
-    pva_client: PvaClient,
-    tx: mpsc::Sender<PvSample>,
-    cancel_token: CancellationToken,
-    period_secs: f64,
-    link: Arc<Link>,
-    counters: Arc<PvCounters>,
-    server_ioc_drift_secs: u64,
-    archive_fields: Vec<String>,
-    extras: Arc<ExtraFieldsCache>,
-) {
-    let extras_paths: Vec<(String, &'static str)> = archive_fields
-        .iter()
-        .filter_map(|f| ca_archive_field_to_pva_path(f).map(|p| (f.clone(), p)))
-        .collect();
-    let period = Duration::from_secs_f64(period_secs);
-    let mut interval = Ticker::new(period);
-    let drift_secs = server_ioc_drift_secs;
-    // Hard timeout per pvget — at most one tick of slack so a stuck
-    // PVA server can't accumulate pending requests.
-    let pvget_timeout = period.max(Duration::from_secs(5));
-    let mut last_read: Option<SystemTime> = None;
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-
-        // pvget_full carries the channel's canonical FieldDesc alongside
-        // the value, so V4GenericBytes encoding can preserve Union /
-        // UnionArray / Variant schemas that `PvField::descriptor()`
-        // would otherwise degrade.
-        let res = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            r = tokio::time::timeout(pvget_timeout, pva_client.pvget_full(&pv_name)) => r,
-        };
-        let (field, canonical) = match res {
-            Ok(Ok(r)) => (r.value, r.introspection),
-            Ok(Err(e)) => {
-                link.down(SystemTime::now());
-                counters
-                    .transient_error_count
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(pv = pv_name, "PVA scan pvget failed: {e}");
-                continue;
-            }
-            Err(_) => {
-                counters
-                    .transient_error_count
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(pv = pv_name, "PVA scan pvget timed out");
-                continue;
-            }
-        };
-
-        let now = SystemTime::now();
-        let first = link.sample(now);
-        let timestamp = pv_field_extract_timestamp(&field);
-        if last_read.replace(timestamp) == Some(timestamp) {
-            continue;
-        }
-        counters.events_received.fetch_add(1, Ordering::Relaxed);
-        if first.is_some() {
-            counters
-                .first_event_unix_secs
-                .compare_exchange(0, unix_secs(now), Ordering::Relaxed, Ordering::Relaxed)
-                .ok();
-        }
-
-        let Some(value) = pv_field_scalar_to_archiver(&field, &canonical) else {
-            counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
-            debug!(
-                pv = pv_name,
-                "PVA scan value has no archiver mapping; dropping"
-            );
-            continue;
-        };
-        let reading = Reading::from_pva(value, &field);
-        if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first.is_some()) {
-            counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
-            debug!(
-                pv = pv_name,
-                ts = ?reading.timestamp,
-                "Dropping scanned PVA sample with out-of-window timestamp"
-            );
-            continue;
-        }
-        let elem_count = match pv_field_element_count(&field) {
-            0 => 1,
-            n => n,
-        };
-        // Refresh extras from this scan's pvget result (the pvget
-        // returns the full NTScalar so all sub-fields are available
-        // for free — no extra channel spawn needed).
-        refresh_nt_enum_extras(&field, &extras);
-        for (field_name, path) in &extras_paths {
-            if let Some(PvField::Scalar(s)) = pv_field_walk_path(&field, path) {
-                extras.insert(field_name.clone(), scalar_value_to_string(s));
-            }
-        }
-        let sample = reading.into_sample(&extras, first, now);
-        let pv_sample = PvSample::new(
-            pv_name.clone(),
-            dbr_type,
-            sample,
-            Some(elem_count),
-            Some(counters.clone()),
-        );
-        if send_with_backpressure(&tx, pv_sample).await.is_err() {
-            // Channel closed (write_loop down). Cooperative shutdown.
-            return;
-        }
-    }
-}
-
 /// Periodic refresh task for PVA-acquired PVs: re-fetches DBR_CTRL-
 /// equivalent metadata (`display.units`, `display.precision`) every
 /// few minutes and persists when changed. PVA's monitor callback API
@@ -2537,9 +2617,18 @@ async fn monitor_loop(
         debug!(pv = pv_name, "Monitor subscription active");
 
         // Receive values with cancellation.
+        let mut scan_ticks = link.scan_ticks();
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => return,
+                _ = scan_tick(&mut scan_ticks) => {
+                    if let Some(update) = link.due() {
+                        let pv_sample = update.into_pv_sample(&pv_name, dbr_type, &counters);
+                        if send_with_backpressure(&tx, pv_sample).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 result = monitor.recv() => {
                     match result {
                         Some(Ok(snapshot)) => {
@@ -2577,14 +2666,14 @@ async fn monitor_loop(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                             );
-                            let sample = reading.into_sample(&extras, first, now);
-                            let pv_sample = PvSample::new(
-                                pv_name.clone(),
-                                dbr_type,
-                                sample,
-                                Some(element_count),
-                                Some(counters.clone()),
-                            );
+                            let update = Update {
+                                sample: reading.into_sample(&extras, first, now),
+                                element_count,
+                            };
+                            let Some(update) = link.admit(update, first.is_some()) else {
+                                continue;
+                            };
+                            let pv_sample = update.into_pv_sample(&pv_name, dbr_type, &counters);
                             if send_with_backpressure(&tx, pv_sample).await.is_err() {
                                 return; // Write loop shut down
                             }
@@ -2606,6 +2695,16 @@ async fn monitor_loop(
         drop(monitor);
         link.down(SystemTime::now());
         debug!(pv = pv_name, "Monitor ended, waiting for reconnection");
+    }
+}
+
+/// The next scan tick, or never for a monitored PV.
+async fn scan_tick(ticks: &mut Option<tokio::time::Interval>) {
+    match ticks {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -2839,7 +2938,7 @@ mod overflow_slot_tests {
             Self {
                 tx,
                 slot: OverflowSlot::new(),
-                link: Link::new(counters.clone()),
+                link: Link::new(counters.clone(), None),
                 counters,
                 extras: ExtraFieldsCache::new(),
                 now: unix_secs(SystemTime::now()),
@@ -2957,126 +3056,6 @@ mod overflow_slot_tests {
         p.event(1.0, 1);
         assert_eq!(p.overflow_drops(), 0);
         assert!(p.slot.take().is_none());
-    }
-}
-
-/// Scan loop: periodically read a channel value.
-#[allow(clippy::too_many_arguments)]
-async fn scan_loop(
-    pv_name: String,
-    dbr_type: ArchDbType,
-    element_count: i32,
-    channel: CaChannel,
-    tx: mpsc::Sender<PvSample>,
-    cancel_token: CancellationToken,
-    period_secs: f64,
-    link: Arc<Link>,
-    registry: Arc<PvRegistry>,
-    extras: Arc<ExtraFieldsCache>,
-    counters: Arc<PvCounters>,
-    server_ioc_drift_secs: u64,
-) {
-    let period = Duration::from_secs_f64(period_secs);
-    let mut interval = Ticker::new(period);
-    // Reset on every detected disconnect so we re-fetch metadata after
-    // each reconnect (mirrors monitor_loop's once-per-(re)connect cadence).
-    let mut metadata_done = false;
-    let mut last_read: Option<SystemTime> = None;
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-
-        let connected = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            r = channel.wait_connected(CA_RETRY_DELAY) => r,
-        };
-        if connected.is_err() {
-            link.down(SystemTime::now());
-            metadata_done = false;
-            continue;
-        }
-
-        if !metadata_done {
-            // Fire-and-forget; matches monitor_loop's once-per-(re)connect
-            // semantics. The local `metadata_done` flag exists because
-            // scan_loop's outer iteration is per-tick (vs monitor_loop's
-            // per-reconnect), so we'd otherwise spawn a fetch every tick.
-            // Bound to `cancel_token` so a stopped/deleted PV doesn't get
-            // a stale metadata write from an in-flight task.
-            let channel = channel.clone();
-            let registry = registry.clone();
-            let counters = counters.clone();
-            let pv_name = pv_name.clone();
-            let cancel = cancel_token.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = refresh_ctrl_metadata(&channel, &registry, &pv_name, &counters) => {}
-                }
-            });
-            metadata_done = true;
-        }
-
-        let got = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            r = channel.get_with_metadata(DbrClass::Time, CA_GET_TIMEOUT) => r,
-        };
-        match got {
-            Ok(snapshot) => {
-                let now = SystemTime::now();
-                let first = link.sample(now);
-                let reading = Reading::from_ca(dbr_type, &snapshot);
-                if last_read.replace(reading.timestamp) == Some(reading.timestamp) {
-                    continue;
-                }
-                if !accept_ioc_timestamp(
-                    reading.timestamp,
-                    now,
-                    server_ioc_drift_secs,
-                    first.is_some(),
-                ) {
-                    counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
-                    debug!(
-                        pv = pv_name,
-                        ts = ?reading.timestamp,
-                        "Dropping scanned sample with out-of-window IOC timestamp"
-                    );
-                    continue;
-                }
-                counters.events_received.fetch_add(1, Ordering::Relaxed);
-                let now_secs = unix_secs(now);
-                let _ = counters.first_event_unix_secs.compare_exchange(
-                    0,
-                    now_secs,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                let sample = reading.into_sample(&extras, first, now);
-                let pv_sample = PvSample::new(
-                    pv_name.clone(),
-                    dbr_type,
-                    sample,
-                    Some(element_count),
-                    Some(counters.clone()),
-                );
-                if send_with_backpressure(&tx, pv_sample).await.is_err() {
-                    return;
-                }
-            }
-            Err(CaError::Disconnected) => {
-                link.down(SystemTime::now());
-                metadata_done = false;
-            }
-            Err(e) => {
-                counters
-                    .transient_error_count
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(pv = pv_name, "Scan read error: {e}");
-            }
-        }
     }
 }
 

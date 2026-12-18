@@ -255,6 +255,14 @@ pub enum RequestedSampling {
 pub const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
 
 impl SampleMode {
+    /// The period of a scan, `None` for a monitor.
+    pub fn scan_period(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Monitor => None,
+            Self::Scan { period_secs } => Some(std::time::Duration::from_secs_f64(*period_secs)),
+        }
+    }
+
     /// A scan every `period_secs`, raised to [`MIN_SCAN_PERIOD_SECS`] as
     /// Java does. A period that is not finite has no timer and is refused.
     pub fn scan(period_secs: f64) -> anyhow::Result<Self> {
