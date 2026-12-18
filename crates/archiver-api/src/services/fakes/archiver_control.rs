@@ -139,6 +139,10 @@ impl ArchiverCommand for FakeArchiverControl {
         Ok(())
     }
 
+    fn abort_archive_request(&self, _pv: &str) -> bool {
+        false
+    }
+
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.paused.insert(pv.to_string());

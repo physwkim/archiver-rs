@@ -82,6 +82,10 @@ pub fn routes() -> Router<AppState> {
             "/mgmt/bpl/abortArchivingPV",
             get(pv_control::abort_archiving_pv),
         )
+        .route(
+            "/mgmt/bpl/abortArchivingPVForThisAppliance",
+            get(pv_control::abort_archiving_pv_for_this_appliance),
+        )
         .route("/mgmt/bpl/exportConfig", get(config_io::export_config))
         .route("/mgmt/bpl/importConfig", post(config_io::import_config))
         .route("/mgmt/bpl/addAlias", get(aliases::add_alias))

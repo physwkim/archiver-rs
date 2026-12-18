@@ -462,6 +462,36 @@ async fn test_abort_archiving_pv() {
     assert_eq!(record.status, archiver_core::registry::PvStatus::Paused);
 }
 
+/// An archive request still connecting is ended by abortArchivingPV,
+/// and registers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_abort_archiving_ends_a_pending_request() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let started = std::time::Instant::now();
+    let archive = tokio::spawn(app.clone().oneshot(post_json(
+        "/mgmt/bpl/archivePV",
+        serde_json::json!({"pv": "ABORT:Pending"}),
+    )));
+
+    let abort = || async {
+        let resp = app
+            .clone()
+            .oneshot(get_request("/mgmt/bpl/abortArchivingPV?pv=ABORT:Pending"))
+            .await
+            .unwrap();
+        body_to_json(resp.into_body()).await["status"].clone()
+    };
+    while abort().await != "ok" {
+        assert!(started.elapsed() < Duration::from_secs(5), "never pending");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let resp = archive.await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(reg.get_pv("ABORT:Pending").unwrap().is_none());
+    assert_eq!(abort().await, "no");
+}
+
 #[tokio::test]
 async fn test_abort_archiving_leaves_an_archived_pv_running() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;

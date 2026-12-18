@@ -150,6 +150,9 @@ pub trait ArchiverCommand: Send + Sync {
         requested: &RequestedSampling,
         protocol: archiver_core::registry::RequestedProtocol,
     ) -> anyhow::Result<()>;
+    /// End `pv`'s archive request if it has not registered the PV yet;
+    /// whether it did.
+    fn abort_archive_request(&self, pv: &str) -> bool;
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn resume_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn stop_pv(&self, pv: &str) -> anyhow::Result<()>;

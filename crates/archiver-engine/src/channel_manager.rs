@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -605,10 +605,72 @@ type ExtraFieldsCache = DashMap<String, String>;
 /// At ~200 bytes per sample, 500K entries ≈ 100 MB worst-case.
 const SAMPLE_CHANNEL_CAPACITY: usize = 500_000;
 
+/// An archive request from its start until it registers the PV: the
+/// window `abortArchivingPV` can end (Java `MgmtRuntimeState.abortPVWorkflow`).
+struct PendingArchive {
+    phase: AtomicU8,
+    aborted: CancellationToken,
+}
+
+const PENDING_CONNECTING: u8 = 0;
+const PENDING_COMMITTED: u8 = 1;
+const PENDING_ABORTED: u8 = 2;
+
+impl PendingArchive {
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(PENDING_CONNECTING),
+            aborted: CancellationToken::new(),
+        }
+    }
+
+    /// Run the request's connect step, ending it early on an abort.
+    async fn connecting<T>(
+        &self,
+        pv_name: &str,
+        step: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::select! {
+            _ = self.aborted.cancelled() => anyhow::bail!("archive request for {pv_name} aborted"),
+            r = step => r,
+        }
+    }
+
+    /// Pass the point an abort can stop; fails if one came first.
+    fn commit(&self, pv_name: &str) -> anyhow::Result<()> {
+        self.phase
+            .compare_exchange(
+                PENDING_CONNECTING,
+                PENDING_COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(drop)
+            .map_err(|_| anyhow::anyhow!("archive request for {pv_name} aborted"))
+    }
+
+    /// Whether this call ended the request.
+    fn abort(&self) -> bool {
+        let ended = self
+            .phase
+            .compare_exchange(
+                PENDING_CONNECTING,
+                PENDING_ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if ended {
+            self.aborted.cancel();
+        }
+        ended
+    }
+}
+
 /// RAII guard that removes a key from `pending_archives` on drop,
 /// ensuring cleanup even if the owning future is cancelled.
 struct PendingGuard<'a> {
-    map: &'a DashMap<String, ()>,
+    map: &'a DashMap<String, Arc<PendingArchive>>,
     key: String,
 }
 
@@ -630,7 +692,7 @@ pub struct ChannelManager {
     channels: DashMap<String, PvHandle>,
     /// PVs currently being archived (in-progress CA connect). Prevents TOCTOU races
     /// where two concurrent `archive_pv` calls could double-subscribe the same PV.
-    pending_archives: DashMap<String, ()>,
+    pending_archives: DashMap<String, Arc<PendingArchive>>,
     /// Per-PV mutex serialising archive/pause/resume/stop/destroy on a single
     /// PV. Without this, e.g. `pause_pv` racing with `resume_pv` can leave
     /// the registry status and the channel map disagreeing.
@@ -918,12 +980,14 @@ impl ChannelManager {
 
         // Atomically claim the PV to prevent concurrent archive_pv races.
         // The guard ensures cleanup even if this future is cancelled.
-        if self
-            .pending_archives
-            .insert(pv_name.to_string(), ())
-            .is_some()
-        {
-            anyhow::bail!("PV {pv_name} archive operation already in progress");
+        let pending = Arc::new(PendingArchive::new());
+        match self.pending_archives.entry(pv_name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                anyhow::bail!("PV {pv_name} archive operation already in progress")
+            }
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(pending.clone());
+            }
         }
         let _guard = PendingGuard {
             map: &self.pending_archives,
@@ -931,9 +995,20 @@ impl ChannelManager {
         };
 
         match protocol {
-            Protocol::Ca => self.archive_pv_inner(pv_name, requested).await,
-            Protocol::Pva => self.archive_pv_inner_pva(pv_name, requested).await,
+            Protocol::Ca => self.archive_pv_inner(pv_name, requested, &pending).await,
+            Protocol::Pva => {
+                self.archive_pv_inner_pva(pv_name, requested, &pending)
+                    .await
+            }
         }
+    }
+
+    /// End `pv_name`'s archive request if it has not registered the PV
+    /// yet; whether it did.
+    pub fn abort_pending_archive(&self, pv_name: &str) -> bool {
+        self.pending_archives
+            .get(pv_name)
+            .is_some_and(|p| p.abort())
     }
 
     /// The mode to archive `pv_name` with, and the name of the policy
@@ -958,6 +1033,7 @@ impl ChannelManager {
         &self,
         pv_name: &str,
         requested: &RequestedSampling,
+        pending: &PendingArchive,
     ) -> anyhow::Result<()> {
         // Re-check after acquiring the pending slot (another task may have completed).
         if self.channels.contains_key(pv_name) {
@@ -967,17 +1043,20 @@ impl ChannelManager {
         let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;
 
         // Connect to discover the native type.
-        let channel = self.ca_client.create_channel(pv_name);
-        channel
-            .wait_connected(CA_CONNECT_TIMEOUT)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to {pv_name}: {e}"))?;
-
-        let info = self
-            .ca_client
-            .cainfo(pv_name)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get info for {pv_name}: {e}"))?;
+        let info = pending
+            .connecting(pv_name, async {
+                let channel = self.ca_client.create_channel(pv_name);
+                channel
+                    .wait_connected(CA_CONNECT_TIMEOUT)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to connect to {pv_name}: {e}"))?;
+                self.ca_client
+                    .cainfo(pv_name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to get info for {pv_name}: {e}"))
+            })
+            .await?;
+        pending.commit(pv_name)?;
 
         let dbr_type = dbr_field_to_arch_type(info.native_type);
         let element_count = info.element_count as i32;
@@ -1016,6 +1095,7 @@ impl ChannelManager {
         &self,
         pv_name: &str,
         requested: &RequestedSampling,
+        pending: &PendingArchive,
     ) -> anyhow::Result<()> {
         if self.channels.contains_key(pv_name) {
             anyhow::bail!("PV {pv_name} is already being archived");
@@ -1026,21 +1106,29 @@ impl ChannelManager {
         // Connect + introspect: a one-shot pvget tells us the value
         // shape. We rely on it instead of a `cainfo` analogue because
         // PVA channels carry their type only via fetched data.
-        let connect = tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvconnect(pv_name))
-            .await
-            .map_err(|_| anyhow::anyhow!("PVA connect to {pv_name} timed out"))?
-            .map_err(|e| anyhow::anyhow!("Failed to connect to {pv_name} via PVA: {e}"))?;
-        debug!(pv = pv_name, server = %connect, "PVA channel connected");
+        let initial = pending
+            .connecting(pv_name, async {
+                let connect =
+                    tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvconnect(pv_name))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("PVA connect to {pv_name} timed out"))?
+                        .map_err(|e| {
+                            anyhow::anyhow!("Failed to connect to {pv_name} via PVA: {e}")
+                        })?;
+                debug!(pv = pv_name, server = %connect, "PVA channel connected");
 
-        // pvget_full (not pvget) so the introspection round-trips
-        // alongside the value: every PVA read in this crate goes
-        // through a desc-aware API, matching the no-fallback invariant
-        // enforced by `pv_field_scalar_to_archiver`. The same op_get
-        // wire op underlies both, so this is a free strengthening.
-        let initial = tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvget_full(pv_name))
-            .await
-            .map_err(|_| anyhow::anyhow!("PVA pvget for {pv_name} timed out"))?
-            .map_err(|e| anyhow::anyhow!("Failed to pvget {pv_name}: {e}"))?;
+                // pvget_full (not pvget) so the introspection round-trips
+                // alongside the value: every PVA read in this crate goes
+                // through a desc-aware API, matching the no-fallback invariant
+                // enforced by `pv_field_scalar_to_archiver`. The same op_get
+                // wire op underlies both, so this is a free strengthening.
+                tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvget_full(pv_name))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("PVA pvget for {pv_name} timed out"))?
+                    .map_err(|e| anyhow::anyhow!("Failed to pvget {pv_name}: {e}"))
+            })
+            .await?;
+        pending.commit(pv_name)?;
         let (dbr_type, element_count) =
             pv_field_to_arch_db_type(&initial.value, &initial.introspection).ok_or_else(|| {
                 anyhow::anyhow!("PV {pv_name}: empty PVA scalar-array; cannot infer element type")

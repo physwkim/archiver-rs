@@ -734,19 +734,48 @@ pub async fn abort_archiving_pv(
 ) -> Response {
     let canonical = super::resolve_canonical(&state, &params.pv);
     let qs = format!("pv={}", urlencoding::encode(&canonical));
-    if let Some(resp) =
-        try_mgmt_dispatch(&state, &canonical, "abortArchivingPV", &qs, &headers).await
+    // Java asks every appliance, as a request may be pending on any of
+    // them (AbortArchiveRequest.java).
+    let mut aborted = state.archiver_cmd.abort_archive_request(&canonical);
+    if let Some(cluster) = state.cluster.as_ref()
+        && headers.get("X-Archiver-Proxied").is_none()
     {
-        return resp;
+        let asks = cluster.peers().into_iter().map(|peer| {
+            let qs = &qs;
+            async move {
+                let Ok(resp) = cluster
+                    .proxy_mgmt_get(&peer.mgmt_url, "abortArchivingPVForThisAppliance", qs)
+                    .await
+                else {
+                    return false;
+                };
+                let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["status"] == "ok")
+            }
+        });
+        aborted |= futures::future::join_all(asks).await.into_iter().any(|a| a);
     }
+    abort_answer(&canonical, aborted)
+}
 
-    // Java aborts only a pending archive request and never touches an
-    // archived PV (AbortArchiveRequestForAppliance.java:44). Here a request
-    // is pending only inside archive_pv, which the engine cannot cancel, so
-    // there is never one to abort.
+/// `GET /mgmt/bpl/abortArchivingPVForThisAppliance?pv=` — Java
+/// `AbortArchiveRequestForAppliance`: this appliance's request only.
+pub async fn abort_archiving_pv_for_this_appliance(
+    State(state): State<AppState>,
+    Query(params): Query<PvNameParam>,
+) -> Response {
+    let canonical = super::resolve_canonical(&state, &params.pv);
+    let aborted = state.archiver_cmd.abort_archive_request(&canonical);
+    abort_answer(&canonical, aborted)
+}
+
+fn abort_answer(pv: &str, aborted: bool) -> Response {
     axum::Json(serde_json::json!({
-        "status": "no",
-        "desc": format!("Aborted request for archiving PV {canonical}"),
+        "status": if aborted { "ok" } else { "no" },
+        "desc": format!("Aborted request for archiving PV {pv}"),
     }))
     .into_response()
 }

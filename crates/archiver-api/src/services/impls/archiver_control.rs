@@ -99,6 +99,10 @@ impl ArchiverCommand for ChannelArchiverControl {
         self.inner.archive_pv(pv, requested, protocol).await
     }
 
+    fn abort_archive_request(&self, pv: &str) -> bool {
+        self.inner.abort_pending_archive(pv)
+    }
+
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()> {
         self.inner.pause_pv(pv).await
     }

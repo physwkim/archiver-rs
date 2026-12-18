@@ -1347,3 +1347,34 @@ async fn test_reassign_appliance_keeps_the_protocol() {
         Protocol::Pva
     );
 }
+
+/// abortArchivingPV asks every peer, as Java does: a request pending on
+/// a peer is ended from any appliance.
+#[tokio::test]
+async fn test_abort_archiving_pv_reaches_a_peers_pending_request() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let record = asked.clone();
+    let peer = axum::Router::new().route(
+        "/mgmt/bpl/abortArchivingPVForThisAppliance",
+        axum::routing::get(
+            move |q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                record.lock().unwrap().push(q["pv"].clone());
+                axum::Json(serde_json::json!({"status": "ok"}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &format!("http://{addr}")).await;
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/abortArchivingPV?pv=pva%3A%2F%2FPEER%3APENDING",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_to_json(resp.into_body()).await["status"], "ok");
+    assert_eq!(*asked.lock().unwrap(), ["PEER:PENDING"]);
+}
