@@ -752,6 +752,23 @@ async fn test_auth_allows_read_without_key() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// A list asked of a read-only path by POST needs no key, as by GET: a
+/// peer without one asks getPVStatus so for a batch.
+#[tokio::test]
+async fn test_auth_allows_a_read_only_list_post_without_key() {
+    let (app, _dir) = build_test_app_with_auth().await;
+    for path in ["getPVStatus", "getMatchingPVs"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/mgmt/bpl/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"["SOME:PV"]"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn test_auth_allows_the_dropped_events_reports_without_key() {
     let (app, _dir) = build_test_app_with_auth().await;
