@@ -145,8 +145,8 @@ struct CachedWriter {
 }
 
 /// Per-PV serialization slot. Holds the cached writer (if any) and
-/// a tombstone bit so a concurrent `append` doesn't resurrect a PV
-/// whose `delete_pv_data`/`rename_pv` is already in flight.
+/// the slot's state, whose tombstone keeps a concurrent `append` from
+/// resurrecting a PV whose `delete_pv_data`/`rename_pv` is in flight.
 ///
 /// Each slot is wrapped in its own `Mutex` so I/O for one PV cannot
 /// stall I/O for any other. The outer `write_cache` map is locked
@@ -154,23 +154,30 @@ struct CachedWriter {
 /// holding a filesystem syscall.
 struct PvWriterSlot {
     writer: Option<CachedWriter>,
-    /// Set under the slot lock by `delete_pv_data` / `rename_pv`.
-    /// Once true, every subsequent `append` for this PV bails with
-    /// an error so the deleted PV doesn't reappear from a racing
-    /// late writer. The slot stays in `write_cache` only until the
-    /// caller that set the flag clears the entry from the map; new
-    /// `append`s that look up the PV after the cache eviction get a
-    /// fresh slot.
-    dead: bool,
+    state: SlotState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    /// The map's slot for its PV: an append may open a writer in it.
+    Open,
+    /// Out of the map, set under the slot lock as it leaves: whoever
+    /// locks it after takes the PV's slot anew, so no writer opens where
+    /// no flush finds it, and no file is cut under a writer it misses.
+    Retired,
+    /// Set under the slot lock by `delete_pv_data`, `convert_pv_type`
+    /// and `rename_pv`: every `append` for the PV bails, so it does not
+    /// reappear from a racing late writer, until that caller retires it.
+    Dead,
 }
 
 /// RAII cleanup for the tombstoned-slot pattern used by
-/// `delete_pv_data` and `rename_pv`. Ensures `cache.remove(pv)`
-/// runs on every return path — including `?` short-circuits and
-/// panics — so a PV cannot be left permanently undead because an
-/// intermediate `tokio::fs::remove_file` errored. Without this
-/// guard the slot stays in `write_cache` with `dead == true` and
-/// every future append for this PV name bails forever.
+/// `delete_pv_data` and `rename_pv`. Retires the tombstone on every
+/// return path — including `?` short-circuits and panics — so a PV
+/// cannot be left permanently undead because an intermediate
+/// `tokio::fs::remove_file` errored. Without this guard the slot
+/// stays in `write_cache` dead and every future append for this PV
+/// name bails forever.
 struct TombstoneCleanupGuard<'a> {
     plugin: &'a PlainPbStoragePlugin,
     pv: String,
@@ -178,12 +185,11 @@ struct TombstoneCleanupGuard<'a> {
 
 impl<'a> Drop for TombstoneCleanupGuard<'a> {
     fn drop(&mut self) {
-        let mut cache = self
-            .plugin
-            .write_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.remove(&self.pv);
+        self.plugin.lock_slot(&self.pv, |slot| {
+            if slot.state == SlotState::Dead {
+                self.plugin.retire(&self.pv, slot);
+            }
+        });
     }
 }
 
@@ -504,7 +510,6 @@ impl PlainPbStoragePlugin {
     fn flush_slots(&self, snapshot: Vec<(String, Arc<Mutex<PvWriterSlot>>)>) -> FlushOutcome {
         let mut failed = Vec::new();
         let mut deferred = Vec::new();
-        let mut to_remove = Vec::new();
 
         for (pv, slot_arc) in snapshot {
             let mut slot_guard = match slot_arc.try_lock() {
@@ -546,8 +551,8 @@ impl PlainPbStoragePlugin {
                             let (_file, _buffered) = removed.writer.into_parts();
                         }
                         self.record_dirty_loss(&pv);
-                        failed.push(pv.clone());
-                        to_remove.push(pv);
+                        self.retire(&pv, &mut slot_guard);
+                        failed.push(pv);
                     } else {
                         cached.dirty = false;
                     }
@@ -586,16 +591,9 @@ impl PlainPbStoragePlugin {
                     // must still learn that PV's bytes were lost so
                     // it doesn't commit a stale `last_event`.
                     self.record_dirty_loss(&pv);
-                    failed.push(pv.clone());
-                    to_remove.push(pv);
+                    self.retire(&pv, &mut slot_guard);
+                    failed.push(pv);
                 }
-            }
-        }
-
-        if !to_remove.is_empty() {
-            let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for pv in &to_remove {
-                cache.remove(pv);
             }
         }
 
@@ -784,33 +782,17 @@ impl PlainPbStoragePlugin {
     /// ETL caller wraps it in `tokio::task::spawn_blocking` so
     /// the runtime worker isn't held during the wait.
     pub fn evict_writer_for_path(&self, pv: &str, path: &Path) -> bool {
-        let slot_arc = {
-            let cache = self.write_cache.lock().unwrap_or_else(|e| {
-                tracing::warn!(?path, "write cache poisoned at evict_writer_for_path: {e}");
-                e.into_inner()
-            });
-            cache.get(pv).cloned()
-        };
-        let Some(arc) = slot_arc else {
-            return false;
-        };
-        let mut slot_guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = slot_guard
-            .writer
-            .as_ref()
-            .map(|cw| cw.path == path)
-            .unwrap_or(false);
-        if !matches {
-            return false;
-        }
-        let Some(cached) = slot_guard.writer.take() else {
-            return false;
-        };
-        self.drop_writer_file_gone(pv, cached);
-        drop(slot_guard);
-        let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.remove(pv);
-        true
+        self.lock_slot(pv, |slot| {
+            if !slot.writer.as_ref().is_some_and(|cw| cw.path == path) {
+                return false;
+            }
+            let Some(cached) = slot.writer.take() else {
+                return false;
+            };
+            self.drop_writer_file_gone(pv, cached);
+            self.retire(pv, slot);
+            true
+        })
     }
 
     /// Unlink a `.pb` file, treating an already-absent file as success
@@ -880,41 +862,33 @@ impl PlainPbStoragePlugin {
     /// Sync (blocking slot lock + unlink). ETL wraps it in
     /// `spawn_blocking` so a runtime worker isn't held during the wait.
     pub fn remove_moved_partition(&self, pv: &str, path: &Path) -> std::io::Result<bool> {
-        let slot_arc = {
-            let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(pv).cloned()
-        };
-        let Some(arc) = slot_arc else {
-            // No slot for this PV → nothing is writing the path.
-            return self.unlink_idempotent(path);
-        };
-
-        let mut slot = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = slot.writer.as_ref()
-            && cached.path == path
-        {
-            if cached.dirty {
-                // Live partition with un-copied buffered bytes — never
-                // delete it; the caller's selection should have excluded
-                // it (or consolidate should have paused the PV).
-                return Ok(false);
+        self.lock_slot(pv, |slot| {
+            if let Some(cached) = slot.writer.as_ref()
+                && cached.path == path
+            {
+                if cached.dirty {
+                    // Live partition with un-copied buffered bytes — never
+                    // delete it; the caller's selection should have excluded
+                    // it (or consolidate should have paused the PV).
+                    return Ok(false);
+                }
+                // Clean writer on this exact path: its bytes are already
+                // durable on disk. Drop it before the unlink so the fd is
+                // closed and BufWriter's drop-time auto-flush can't re-fire
+                // into the soon-to-be-unlinked inode.
+                if let Some(taken) = slot.writer.take() {
+                    let (_file, _buffered) = taken.writer.into_parts();
+                }
             }
-            // Clean writer on this exact path: its bytes are already
-            // durable on disk. Drop it before the unlink so the fd is
-            // closed and BufWriter's drop-time auto-flush can't re-fire
-            // into the soon-to-be-unlinked inode.
-            if let Some(taken) = slot.writer.take() {
-                let (_file, _buffered) = taken.writer.into_parts();
-            }
-        }
 
-        // Unlink while STILL holding the slot lock: a concurrent append
-        // for this PV is blocked on this mutex and cannot open a writer
-        // on `path` between the liveness check above and this unlink.
-        // Leaving an empty slot (writer == None) in the cache is
-        // harmless — flush_dirty_writers skips it and the next append
-        // reuses it.
-        self.unlink_idempotent(path)
+            // Unlink while STILL holding the slot lock: a concurrent append
+            // for this PV is blocked on this mutex and cannot open a writer
+            // on `path` between the liveness check above and this unlink.
+            // Leaving an empty slot (writer == None) in the cache is
+            // harmless — flush_dirty_writers skips it and the next append
+            // reuses it.
+            self.unlink_idempotent(path)
+        })
     }
 
     /// Slot-locked delete of a moved source partition that additionally
@@ -942,58 +916,37 @@ impl PlainPbStoragePlugin {
         path: &Path,
         expected_len: u64,
     ) -> std::io::Result<bool> {
-        let slot_arc = {
-            let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(pv).cloned()
-        };
-        let Some(arc) = slot_arc else {
-            // No slot for this PV → nothing is writing the path.
-            return self.unlink_if_unchanged(path, expected_len);
-        };
+        self.lock_slot(pv, |slot| {
+            if let Some(cached) = slot.writer.as_ref()
+                && cached.path == path
+                && cached.dirty
+            {
+                // Live partition with un-copied buffered bytes — never delete it;
+                // it will grow past `expected_len` once flushed. Keep + retry.
+                return Ok(false);
+            }
 
-        let mut slot = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = slot.writer.as_ref()
-            && cached.path == path
-            && cached.dirty
-        {
-            // Live partition with un-copied buffered bytes — never delete it;
-            // it will grow past `expected_len` once flushed. Keep + retry.
-            return Ok(false);
-        }
+            // Length gate under the slot lock. NotFound → already gone (success).
+            // A mismatch means a prior flush grew (or something shrank) the file
+            // beyond what the caller copied — keep it and re-copy next cycle.
+            match std::fs::metadata(path) {
+                Ok(m) if m.len() != expected_len => return Ok(false),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            }
 
-        // Length gate under the slot lock. NotFound → already gone (success).
-        // A mismatch means a prior flush grew (or something shrank) the file
-        // beyond what the caller copied — keep it and re-copy next cycle.
-        match std::fs::metadata(path) {
-            Ok(m) if m.len() != expected_len => return Ok(false),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(e) => return Err(e),
-        }
-
-        // Length matches and no dirty writer: drop any clean writer on this
-        // exact path (close its fd via `into_parts` so BufWriter's drop-time
-        // flush can't re-fire into the soon-to-be-unlinked inode), then unlink
-        // while still holding the slot lock.
-        if slot.writer.as_ref().is_some_and(|cw| cw.path == path)
-            && let Some(taken) = slot.writer.take()
-        {
-            let (_file, _buffered) = taken.writer.into_parts();
-        }
-        self.unlink_idempotent(path)
-    }
-
-    /// Length-gated unlink for a path held by no slot: unlink only if the
-    /// on-disk length still equals `expected_len`. NotFound → `Ok(true)`
-    /// (already gone). Used by [`remove_moved_partition_if_len`] when the
-    /// PV has no cached slot.
-    fn unlink_if_unchanged(&self, path: &Path, expected_len: u64) -> std::io::Result<bool> {
-        match std::fs::metadata(path) {
-            Ok(m) if m.len() != expected_len => Ok(false),
-            Ok(_) => self.unlink_idempotent(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e),
-        }
+            // Length matches and no dirty writer: drop any clean writer on this
+            // exact path (close its fd via `into_parts` so BufWriter's drop-time
+            // flush can't re-fire into the soon-to-be-unlinked inode), then unlink
+            // while still holding the slot lock.
+            if slot.writer.as_ref().is_some_and(|cw| cw.path == path)
+                && let Some(taken) = slot.writer.take()
+            {
+                let (_file, _buffered) = taken.writer.into_parts();
+            }
+            self.unlink_idempotent(path)
+        })
     }
 
     /// Roll a destination partition file back to a known-good byte
@@ -1019,44 +972,32 @@ impl PlainPbStoragePlugin {
     /// Sync (blocking slot lock + truncate/fsync); ETL wraps it in
     /// `spawn_blocking` so a runtime worker isn't held during the wait.
     pub fn truncate_partition(&self, pv: &str, path: &Path, len: u64) -> std::io::Result<()> {
-        // Hold the per-PV slot lock (when the PV has a slot) across the
-        // discard + truncate so no concurrent append can open a writer on
-        // `path` between the two.
-        let slot_arc = {
-            let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(pv).cloned()
-        };
-        let mut slot_guard = slot_arc
-            .as_ref()
-            .map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(guard) = slot_guard.as_mut()
-            && guard
-                .writer
-                .as_ref()
-                .map(|cw| cw.path == path)
-                .unwrap_or(false)
-            && let Some(cached) = guard.writer.take()
-        {
-            // Discard the buffer WITHOUT recording loss: these bytes are a
-            // failed ETL append being truncated away, not archive loss.
-            // `into_parts` so `BufWriter::drop` can't re-issue a flush into
-            // the file we're about to truncate.
-            let (_file, _buffered) = cached.writer.into_parts();
-        }
-
-        match std::fs::OpenOptions::new().write(true).open(path) {
-            Ok(file) => {
-                file.set_len(len)?;
-                if self.fsync_on_flush {
-                    file.sync_all()?;
-                }
+        // Hold the per-PV slot lock across the discard + truncate so no
+        // concurrent append can open a writer on `path` between the two.
+        self.lock_slot(pv, |slot| {
+            if slot.writer.as_ref().is_some_and(|cw| cw.path == path)
+                && let Some(cached) = slot.writer.take()
+            {
+                // Discard the buffer WITHOUT recording loss: these bytes are a
+                // failed ETL append being truncated away, not archive loss.
+                // `into_parts` so `BufWriter::drop` can't re-issue a flush into
+                // the file we're about to truncate.
+                let (_file, _buffered) = cached.writer.into_parts();
             }
-            // Absent file already at length 0 — nothing to truncate.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && len == 0 => {}
-            Err(e) => return Err(e),
-        }
-        // `slot_guard` (if any) releases here, after the truncate.
-        Ok(())
+
+            match std::fs::OpenOptions::new().write(true).open(path) {
+                Ok(file) => {
+                    file.set_len(len)?;
+                    if self.fsync_on_flush {
+                        file.sync_all()?;
+                    }
+                }
+                // Absent file already at length 0 — nothing to truncate.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && len == 0 => {}
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        })
     }
 
     /// Durably persist an ETL dest partition's copied bytes AND its directory
@@ -1098,23 +1039,20 @@ impl PlainPbStoragePlugin {
     fn sync_partition(&self, pv: &str, path: &Path) -> std::io::Result<()> {
         // If a writer is cached on this exact path, flush its buffer to the
         // file and fsync it under the slot lock.
-        let slot_arc = {
-            let cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(pv).cloned()
-        };
-        if let Some(arc) = slot_arc {
-            let mut slot = arc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = slot.writer.as_mut()
-                && cached.path == path
-            {
-                cached.writer.flush()?;
-                cached.writer.get_ref().sync_all()?;
-                cached.dirty = false;
-                if let Some(parent) = path.parent() {
-                    Self::sync_dir(parent)?;
-                }
-                return Ok(());
+        let synced = self.lock_slot(pv, |slot| -> std::io::Result<bool> {
+            let Some(cached) = slot.writer.as_mut().filter(|cw| cw.path == path) else {
+                return Ok(false);
+            };
+            cached.writer.flush()?;
+            cached.writer.get_ref().sync_all()?;
+            cached.dirty = false;
+            if let Some(parent) = path.parent() {
+                Self::sync_dir(parent)?;
             }
+            Ok(true)
+        })?;
+        if synced {
+            return Ok(());
         }
         // No cached writer on `path` (already evicted/flushed): the bytes
         // are on disk — fsync the file and its dir.
@@ -1354,7 +1292,7 @@ impl PlainPbStoragePlugin {
             .or_insert_with(|| {
                 Arc::new(Mutex::new(PvWriterSlot {
                     writer: None,
-                    dead: false,
+                    state: SlotState::Open,
                 }))
             })
             .clone()
@@ -1369,22 +1307,29 @@ impl PlainPbStoragePlugin {
         sample: &ArchiverSample,
         meta: &AppendMeta,
     ) -> anyhow::Result<()> {
+        self.lock_slot(pv, |slot| {
+            self.write_in(slot, path, pv, dbr_type, sample, meta)
+        })
+    }
+
+    /// [`Self::write_cached`] in `pv`'s slot, which the caller holds.
+    fn write_in(
+        &self,
+        slot: &mut PvWriterSlot,
+        path: &Path,
+        pv: &str,
+        dbr_type: ArchDbType,
+        sample: &ArchiverSample,
+        meta: &AppendMeta,
+    ) -> anyhow::Result<()> {
         let sample_bytes = writer::encode_sample(dbr_type, sample)?;
         let escaped_sample = codec::escape(&sample_bytes);
-
         let path_buf = path.to_path_buf();
-        let slot_arc = self.slot_for(pv);
-        // Recover from poison: per-PV slot mutations are confined to
-        // this method and `flush_dirty_writers` / `delete_pv_data` /
-        // `rename_pv`, all of which leave internally-consistent state
-        // on early return. Better to proceed than fail every future
-        // append for a PV whose writer once panicked.
-        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
 
         // Tombstone check: a concurrent `delete_pv_data` /
-        // `rename_pv` may have grabbed this Arc and set `dead`.
+        // `rename_pv` holds this PV's slot dead.
         // Bail rather than recreate the file we just deleted.
-        if slot.dead {
+        if slot.state == SlotState::Dead {
             anyhow::bail!("PV `{pv}` was deleted/renamed concurrently; refusing to recreate file");
         }
 
@@ -1676,15 +1621,49 @@ impl PlainPbStoragePlugin {
                     .increment(1);
                 }
             }
-            // Drop the slot from the outer map so the next append
-            // gets a clean lookup (no stale empty slot lingering).
-            drop(slot);
-            let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.remove(pv);
+            self.retire(pv, slot);
             return Err(e.into());
         }
         cached.dirty = true;
         Ok(())
+    }
+
+    /// Tombstones `pv`'s slot in the map, handing `take` the writer it
+    /// held, under its lock.
+    fn tombstone(&self, pv: &str, take: impl FnOnce(CachedWriter)) {
+        self.lock_slot(pv, |slot| {
+            slot.state = SlotState::Dead;
+            if let Some(cached) = slot.writer.take() {
+                take(cached);
+            }
+        });
+    }
+
+    /// Runs `f` under the lock of `pv`'s slot in the map, made if it has
+    /// none: no writer for `pv` opens, writes or flushes until `f` returns.
+    fn lock_slot<R>(&self, pv: &str, f: impl FnOnce(&mut PvWriterSlot) -> R) -> R {
+        loop {
+            let slot_arc = self.slot_for(pv);
+            // Recover from poison: every slot mutation leaves it
+            // consistent on early return; better to proceed than fail
+            // every future append for a PV whose writer once panicked.
+            let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.state != SlotState::Retired {
+                return f(&mut slot);
+            }
+        }
+    }
+
+    /// Takes `pv`'s slot, which the caller holds locked, out of the map:
+    /// whoever locks it after takes `pv`'s slot anew. Only under this
+    /// lock does a slot leave the map, so one locked and not retired is
+    /// the map's.
+    fn retire(&self, pv: &str, slot: &mut PvWriterSlot) {
+        slot.state = SlotState::Retired;
+        // The map's lock under a slot's: nothing waits on a slot lock
+        // while it holds the map's.
+        let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(pv);
     }
 
     /// Evict one cached writer to free a file-descriptor permit.
@@ -1775,9 +1754,7 @@ impl PlainPbStoragePlugin {
         let _ = self.drop_dirty_writer(&pv, cached);
         // CachedWriter's WriterFdGuard already released the fd
         // permit when `drop_dirty_writer` consumed it.
-        drop(guard);
-        let mut cache = self.write_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.remove(&pv);
+        self.retire(&pv, &mut guard);
         true
     }
 }
@@ -2563,7 +2540,7 @@ impl StoragePlugin for PlainPbStoragePlugin {
     async fn delete_pv_data(&self, pv: &str) -> anyhow::Result<u64> {
         // Three-phase delete to close the concurrent-append race:
         //
-        //   Phase 1: KEEP the slot in the cache, set `dead = true`,
+        //   Phase 1: KEEP the slot in the cache, mark it dead,
         //            drop the writer (file-gone helper). Any
         //            concurrent `append` that performs `slot_for`
         //            during this window — whether before or after
@@ -2575,7 +2552,7 @@ impl StoragePlugin for PlainPbStoragePlugin {
         //   Phase 2: List + remove on-disk files (async).
         //
         //   Phase 3 (RAII): `_cleanup` drops at function exit and
-        //            removes the slot from the cache. Runs on
+        //            retires the slot. Runs on
         //            EVERY return path — Ok, ?, panic. Without
         //            this guard, an early-? from list_pv_pb_files
         //            or remove_file would leave the slot
@@ -2585,23 +2562,18 @@ impl StoragePlugin for PlainPbStoragePlugin {
             plugin: self,
             pv: pv.to_string(),
         };
-        let slot_arc = self.slot_for(pv);
-        {
-            let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-            slot.dead = true;
-            if let Some(cached) = slot.writer.take() {
-                // Files are about to be deleted unconditionally —
-                // flushing buffered bytes is wasted I/O. Use the
-                // file-gone helper so dirty bytes get a loss
-                // marker, satisfying principle 1 (every dirty
-                // drop classified). The next ingest flush will
-                // surface the PV to the global owner; the owner's
-                // commit is a no-op (registry row also torn down
-                // by the management API), but the classification
-                // stays uniform.
-                self.drop_writer_file_gone(pv, cached);
-            }
-        }
+        self.tombstone(pv, |cached| {
+            // Files are about to be deleted unconditionally —
+            // flushing buffered bytes is wasted I/O. Use the
+            // file-gone helper so dirty bytes get a loss
+            // marker, satisfying principle 1 (every dirty
+            // drop classified). The next ingest flush will
+            // surface the PV to the global owner; the owner's
+            // commit is a no-op (registry row also torn down
+            // by the management API), but the classification
+            // stays uniform.
+            self.drop_writer_file_gone(pv, cached);
+        });
 
         let entries = list_pv_pb_files(&self.root_folder, pv)?;
         let mut deleted = 0u64;
@@ -2751,14 +2723,9 @@ impl StoragePlugin for PlainPbStoragePlugin {
             plugin: self,
             pv: pv.to_string(),
         };
-        let slot_arc = self.slot_for(pv);
-        {
-            let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-            slot.dead = true;
-            if let Some(cached) = slot.writer.take() {
-                let _ = self.drop_dirty_writer(pv, cached);
-            }
-        }
+        self.tombstone(pv, |cached| {
+            let _ = self.drop_dirty_writer(pv, cached);
+        });
 
         let files = list_pv_pb_files(&self.root_folder, pv)?;
         let mut converted = 0u64;
@@ -2784,42 +2751,20 @@ impl StoragePlugin for PlainPbStoragePlugin {
             plugin: self,
             pv: from.to_string(),
         };
-        let from_slot = self.slot_for(from);
-        {
-            let mut slot = from_slot.lock().unwrap_or_else(|e| e.into_inner());
-            slot.dead = true;
-            if let Some(cached) = slot.writer.take() {
-                // Flush so the copies carry the source's buffered
-                // samples; a failed flush records loss for `from`.
-                let _ = self.drop_dirty_writer(from, cached);
-            }
-        }
+        self.tombstone(from, |cached| {
+            // Flush so the copies carry the source's buffered
+            // samples; a failed flush records loss for `from`.
+            let _ = self.drop_dirty_writer(from, cached);
+        });
         // Defensive: clear any stale destination writer before
         // the copies land in the dest's path namespace. Dest is NOT
         // tombstoned — `to` is a live PV after this returns, and
         // future appends to it are legal.
-        //
-        // **Outer lock briefly, then release**: take the slot
-        // Arc out under the outer lock, drop the outer guard,
-        // THEN lock the slot and run drop_dirty_writer (which
-        // does sync flush I/O). Holding the outer lock across
-        // the flush would block every concurrent slot_for() —
-        // i.e., every shard's append — for the duration of the
-        // dest writer's flush, which on slow storage could stall
-        // the entire ingest path.
-        let dest_slot_arc = {
-            let mut cache = self
-                .write_cache
-                .lock()
-                .map_err(|e| anyhow::anyhow!("write cache poisoned: {e}"))?;
-            cache.remove(to)
-        };
-        if let Some(arc) = dest_slot_arc {
-            let mut slot = arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.lock_slot(to, |slot| {
             if let Some(cached) = slot.writer.take() {
                 let _ = self.drop_dirty_writer(to, cached);
             }
-        }
+        });
 
         let from_files = list_pv_pb_files(&self.root_folder, from)?;
         if from_files.is_empty() {
@@ -3360,6 +3305,92 @@ mod tests {
 
     /// A loss of a PV's buffered bytes met by any flush, here one landing
     /// in a deleted file, fails a durable sync of bytes written since.
+    /// A PV's slot taken out of the map while an append and a moved
+    /// partition's delete wait on it, the delete meanwhile met by a dirty
+    /// writer in the map's new slot.
+    async fn retire_under(
+        wait: impl FnOnce(&PlainPbStoragePlugin, &Path) -> std::io::Result<bool> + Send,
+        write_meanwhile: bool,
+    ) -> (std::io::Result<bool>, Vec<SystemTime>) {
+        use crate::types::ArchiverValue;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("STS", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let first = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+        let second = ArchiverSample::new(at + Duration::from_secs(1), first.value.clone());
+        let (pv, dbr) = ("PV:Slot", first.value.db_type());
+        let path = plugin.file_path_for(pv, at);
+        plugin.append_event(pv, dbr, &first).await.unwrap();
+        plugin.flush_writes().await.unwrap();
+
+        let left = plugin.slot_for(pv);
+        let waited = std::thread::scope(|scope| {
+            let mut held = left.lock().unwrap();
+            let waiting = scope.spawn(|| wait(&plugin, &path));
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(cached) = held.writer.take() {
+                let (_file, _buffered) = cached.writer.into_parts();
+            }
+            plugin.retire(pv, &mut held);
+            if write_meanwhile {
+                plugin
+                    .write_cached(&path, pv, dbr, &second, &AppendMeta::default())
+                    .unwrap();
+            }
+            drop(held);
+            waiting.join().unwrap()
+        });
+        plugin.flush_writes().await.unwrap();
+        let mut stamps = Vec::new();
+        if let Ok(mut reader) = PbFileReader::open(&path) {
+            while let Some(sample) = reader.next_event().unwrap() {
+                stamps.push(sample.timestamp);
+            }
+        }
+        drop(left);
+        (waited, stamps)
+    }
+
+    /// An append waiting on a slot that leaves the map writes in the
+    /// map's slot, where a flush finds it.
+    #[tokio::test]
+    async fn an_append_writes_where_a_flush_finds_it() {
+        use crate::types::ArchiverValue;
+        use std::time::Duration;
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+        let (wrote, stamps) = retire_under(
+            |plugin, path| {
+                let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(2.0));
+                let dbr = sample.value.db_type();
+                plugin
+                    .write_cached(path, "PV:Slot", dbr, &sample, &AppendMeta::default())
+                    .map(|()| true)
+                    .map_err(std::io::Error::other)
+            },
+            false,
+        )
+        .await;
+        assert!(wrote.unwrap());
+        assert_eq!(stamps.last(), Some(&at), "{stamps:?}");
+    }
+
+    /// A moved partition's delete waiting on a slot that leaves the map
+    /// keeps the partition a writer of the map's slot is dirty on.
+    #[tokio::test]
+    async fn a_moved_partition_is_kept_under_the_maps_dirty_writer() {
+        let (removed, stamps) = retire_under(
+            |plugin, path| plugin.remove_moved_partition("PV:Slot", path),
+            true,
+        )
+        .await;
+        assert!(!removed.unwrap());
+        assert_eq!(stamps.len(), 2, "{stamps:?}");
+    }
+
     /// `sync_pv_durable` puts a PV's buffered bytes in its files and fails
     /// for a loss on its own writer since `since`, not on another PV's.
     #[tokio::test]
