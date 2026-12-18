@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
 use archiver_core::retrieval::query::{Leading, requested_post_processor};
-use archiver_core::retrieval::time::{instant_or, request_window};
+use archiver_core::retrieval::time::{instant_or, request_window, time_spans};
 use archiver_core::storage::traits::{EventStream, PostProcessor};
 use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
 
@@ -287,6 +287,9 @@ pub(crate) struct GetDataParams {
     /// sparsified for older data). Compatible with Java Archiver Appliance.
     pub(crate) usereduced: Option<String>,
     pub(crate) pp: Option<String>,
+    /// Start and end pairs to answer instead of `from`..`to`, as Java's
+    /// `timeranges`.
+    pub(crate) timeranges: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -347,6 +350,53 @@ pub(crate) struct RetrievalParams {
     /// The archived field of `pv_name` to answer with, for a request of
     /// `PV.FIELD`.
     field: Option<String>,
+    /// The spans between the `timeranges` a request names, whose samples
+    /// it does not answer; none for a `from`..`to` request.
+    gaps: Vec<(SystemTime, SystemTime)>,
+}
+
+/// `inner` with, of the samples in each of `gaps` (open at both ends),
+/// only the last: the value in effect when the next span starts, which
+/// Java reads with each span, unless a sample comes at that start.
+struct OutsideGaps {
+    inner: Box<dyn EventStream>,
+    gaps: Vec<(SystemTime, SystemTime)>,
+    /// The last sample so far of the gap it is in.
+    held: Option<(usize, ArchiverSample)>,
+    /// A span's sample read while sending the one held before it.
+    next: Option<ArchiverSample>,
+}
+
+impl EventStream for OutsideGaps {
+    fn description(&self) -> &EventStreamDesc {
+        self.inner.description()
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+        if let Some(sample) = self.next.take() {
+            return Ok(Some(sample));
+        }
+        while let Some(sample) = self.inner.next_event()? {
+            let at = sample.timestamp;
+            let gap = self.gaps.iter().position(|&(a, b)| a < at && at < b);
+            match (gap, self.held.take()) {
+                (Some(gap), Some((held_in, held))) if held_in != gap => {
+                    self.held = Some((gap, sample));
+                    return Ok(Some(held));
+                }
+                (Some(gap), _) => self.held = Some((gap, sample)),
+                (None, Some((held_in, _))) if at == self.gaps[held_in].1 => {
+                    return Ok(Some(sample));
+                }
+                (None, Some((_, held))) => {
+                    self.next = Some(sample);
+                    return Ok(Some(held));
+                }
+                (None, None) => return Ok(Some(sample)),
+            }
+        }
+        Ok(self.held.take().map(|(_, held)| held))
+    }
 }
 
 /// `name` split into its PV and a field other than VAL, by Java's
@@ -493,15 +543,29 @@ pub(crate) async fn read_request(
     rp: &RetrievalParams,
     post: Option<Box<dyn PostProcessor>>,
 ) -> anyhow::Result<Box<dyn EventStream>> {
-    // A field's values replace any post-processor named, as in Java.
+    // A field's values replace any post-processor named, as in Java; the
+    // gaps leave before one runs.
     let post = if rp.field.is_some() { None } else { post };
-    let stream = read_pv(storage, failover, &rp.pv_name, rp.start, rp.end, post).await?;
-    Ok(match &rp.field {
-        Some(field) => Box::new(FieldValues {
+    let (read_post, post) = match rp.gaps.is_empty() {
+        true => (post, None),
+        false => (None, post),
+    };
+    let mut stream = read_pv(storage, failover, &rp.pv_name, rp.start, rp.end, read_post).await?;
+    if !rp.gaps.is_empty() {
+        stream = Box::new(OutsideGaps {
+            inner: stream,
+            gaps: rp.gaps.clone(),
+            held: None,
+            next: None,
+        });
+    }
+    Ok(match (&rp.field, post) {
+        (Some(field), _) => Box::new(FieldValues {
             inner: stream,
             field: field.clone(),
         }),
-        None => stream,
+        (None, Some(pp)) => pp.process(stream),
+        (None, None) => stream,
     })
 }
 
@@ -605,7 +669,15 @@ pub(crate) fn parse_retrieval_params(
     params: &GetDataParams,
 ) -> Result<(RetrievalParams, Option<Box<dyn PostProcessor>>), String> {
     let (pv_name, pp_spec) = requested_pv(&params.pv, params.pp.as_deref())?;
-    let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())?;
+    let (mut start, mut end) = request_window(params.from.as_deref(), params.to.as_deref())?;
+    let mut gaps = Vec::new();
+    if let Some(text) = &params.timeranges {
+        let spans = time_spans(text)?;
+        if let (Some(first), Some(last)) = (spans.first(), spans.last()) {
+            (start, end) = (first.0, last.1);
+        }
+        gaps = spans.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+    }
     let limit = params.limit.map(|limit| limit.min(MAX_RETRIEVAL_LIMIT));
     let post =
         requested_post_processor(pp_spec.as_deref(), params.usereduced.as_deref(), start, end)?;
@@ -622,6 +694,7 @@ pub(crate) fn parse_retrieval_params(
             end,
             limit,
             field: None,
+            gaps,
         },
         post,
     ))

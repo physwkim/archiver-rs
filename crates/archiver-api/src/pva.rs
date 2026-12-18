@@ -19,8 +19,8 @@
 //!
 //! The two RPC names exposed:
 //! - `archappl/getData` — required: `pv`, `from`, `to`. Optional: `pp`
-//!   (post-processor spec, e.g. `mean_60`, or named as `mean_60(PV)`) and
-//!   `usereduced`.
+//!   (post-processor spec, e.g. `mean_60`, or named as `mean_60(PV)`),
+//!   `usereduced` and `timeranges`.
 //! - `archappl/getDataAtTime` — single-sample lookup at `at`, returns the
 //!   most recent sample at-or-before that time. Convenience wrapper used
 //!   by Phoebus DataBrowser to populate gauges.
@@ -147,17 +147,19 @@ fn response_table() -> NTTable {
 /// Pull a string field out of the NTURI `query` substructure, defaulting
 /// to empty when absent.
 fn query_string_field(req: &PvField, name: &str) -> String {
-    let Some(query) = nturi_query(req) else {
-        return String::new();
-    };
-    for (fname, fval) in &query.fields {
-        if fname == name
-            && let PvField::Scalar(ScalarValue::String(s)) = fval
-        {
-            return s.to_string();
-        }
-    }
-    String::new()
+    query_field(req, name).unwrap_or_default()
+}
+
+/// The string `name` of the request's query; none when it has no such
+/// field.
+fn query_field(req: &PvField, name: &str) -> Option<String> {
+    nturi_query(req)?
+        .fields
+        .iter()
+        .find_map(|(fname, fval)| match fval {
+            PvField::Scalar(ScalarValue::String(s)) if fname == name => Some(s.to_string()),
+            _ => None,
+        })
 }
 
 fn nturi_query(req: &PvField) -> Option<&PvStructure> {
@@ -183,7 +185,7 @@ fn run_get_data_rpc(
     failover: Option<&FailoverState>,
     req: PvField,
 ) -> Result<(FieldDesc, PvField), String> {
-    let field = |name| Some(query_string_field(&req, name));
+    let field = |name| query_field(&req, name);
     let params = GetDataParams {
         pv: query_string_field(&req, "pv"),
         from: field("from"),
@@ -191,6 +193,7 @@ fn run_get_data_rpc(
         limit: None,
         usereduced: field("usereduced"),
         pp: field("pp"),
+        timeranges: field("timeranges"),
     };
     if params.pv.is_empty() {
         return Err("pv field is required".to_string());
@@ -486,6 +489,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(values, [5.0, 7.5]);
+    }
+
+    /// `getData` answers the `timeranges` spans as the HTTP getData does,
+    /// but for the sample at the first span's start, which goes out after
+    /// the one before it, as every PVA answer sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_answers_the_timeranges_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let at = |s: i64| year_start + chrono::Duration::seconds(s);
+        for s in (1..=10).filter(|&s| s != 7) {
+            let sample = ArchiverSample::new(at(s).into(), ArchiverValue::ScalarDouble(s as f64));
+            storage
+                .append_event_with_meta(
+                    "T:PV",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("T:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+        let spans = [2, 4, 7, 8, 10, 10].map(|s| at(s).to_rfc3339()).join(",");
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            &[("pv", "T:PV".to_string()), ("timeranges", spans)],
+        )
+        .unwrap();
+        assert_eq!(values, [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0]);
     }
 
     /// `getData` of a PV neither registered nor stored is refused, as the

@@ -87,6 +87,45 @@ pub fn request_window(
     Ok((start, end))
 }
 
+/// The spans a `timeranges` parameter names, as Java's
+/// `DataRetrievalServlet.parseTimeRanges` reads them: start and end
+/// pairs, each ending at or after it starts and starting at or after the
+/// one before ends; the reason when they do not.
+pub fn time_spans(s: &str) -> Result<Vec<(SystemTime, SystemTime)>, String> {
+    let iso = |t: SystemTime| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339();
+    let items: Vec<&str> = s.split(',').collect();
+    if !items.len().is_multiple_of(2) {
+        return Err(format!(
+            "Need to specify an even number of times in timeranges for pv. We have {} times",
+            items.len()
+        ));
+    }
+    let mut spans: Vec<(SystemTime, SystemTime)> = Vec::with_capacity(items.len() / 2);
+    for pair in items.chunks(2) {
+        let [t0, t1] = [pair[0], pair[1]]
+            .map(|t| parse_instant(t).ok_or_else(|| format!("Cannot parse time {}", echo(t))));
+        let (t0, t1) = (t0?, t1?);
+        if t1 < t0 {
+            return Err(format!(
+                "For request, end {} is before start {}",
+                iso(t1),
+                iso(t0)
+            ));
+        }
+        if let Some(&(_, prev_end)) = spans.last()
+            && t0 < prev_end
+        {
+            return Err(format!(
+                "For request, start time {} is before previous end time {}",
+                iso(t0),
+                iso(prev_end)
+            ));
+        }
+        spans.push((t0, t1));
+    }
+    Ok(spans)
+}
+
 /// `s` cut short for an error reply, so a huge parameter does not come
 /// back whole.
 fn echo(s: &str) -> String {
@@ -200,6 +239,36 @@ mod tests {
 
     fn utc(s: &str) -> SystemTime {
         chrono::DateTime::parse_from_rfc3339(s).unwrap().into()
+    }
+
+    #[test]
+    fn time_spans_are_read_as_java_reads_timeranges() {
+        let spans = time_spans(
+            "2024-03-15T10:00:00Z,2024-03-15T10:01:00Z,2024-03-15T11:00:00Z,2024-03-15T11:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            spans,
+            [
+                (utc("2024-03-15T10:00:00Z"), utc("2024-03-15T10:01:00Z")),
+                (utc("2024-03-15T11:00:00Z"), utc("2024-03-15T11:00:00Z")),
+            ]
+        );
+        for (text, said) in [
+            ("2024-03-15T10:00:00Z", "even number"),
+            ("2024-03-15T10:00:00Z,soon", "Cannot parse time soon"),
+            (
+                "2024-03-15T10:01:00Z,2024-03-15T10:00:00Z",
+                "is before start",
+            ),
+            (
+                "2024-03-15T10:00:00Z,2024-03-15T10:05:00Z,2024-03-15T10:04:00Z,2024-03-15T10:06:00Z",
+                "before previous end time",
+            ),
+        ] {
+            let err = time_spans(text).unwrap_err();
+            assert!(err.contains(said), "{text}: {err}");
+        }
     }
 
     #[test]

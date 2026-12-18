@@ -483,6 +483,48 @@ async fn test_get_data_of_a_field_answers_its_archived_values() {
     }
 }
 
+/// `timeranges` answers its spans and, between them, only the value in
+/// effect when the next span starts, none when a sample comes at that
+/// start, as Java reads each span; an odd count of times is refused, as
+/// Java refuses it.
+#[tokio::test]
+async fn test_get_data_answers_the_timeranges_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    for s in (1..=10).filter(|&s| s != 7) {
+        put(storage.as_ref(), "T:PV", on_day(10, 0, s), s as f64).await;
+    }
+    let app = app_over(storage, "T:PV").await;
+    let spans = [(2, 4), (7, 8), (10, 10)]
+        .iter()
+        .flat_map(|&(a, b)| [on_day(10, 0, a), on_day(10, 0, b)])
+        .map(to_rfc3339)
+        .collect::<Vec<_>>()
+        .join(",");
+    let uri = format!("/retrieval/data/getData.json?pv=T:PV&timeranges={spans}");
+    let vals: Vec<f64> = get_json(&app, &uri)
+        .await
+        .iter()
+        .map(|s| s["val"].as_f64().unwrap())
+        .collect();
+    assert_eq!(vals, [2.0, 3.0, 4.0, 6.0, 8.0, 10.0]);
+    // A post-processor summarises the spans' samples alone.
+    let mean = get_json(&app, &format!("{uri}&pp=mean_60")).await;
+    assert_eq!(mean.len(), 1);
+    assert_eq!(mean[0]["val"].as_f64(), Some(33.0 / 6.0));
+
+    let odd = format!(
+        "/retrieval/data/getData.json?pv=T:PV&timeranges={}",
+        to_rfc3339(on_day(10, 0, 2))
+    );
+    let resp = app.clone().oneshot(get_request(&odd)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
 /// A sample's field values come in its `fields`, as Java's JSONResponse
 /// writes them; a sample with none has no `fields`.
 #[tokio::test]
