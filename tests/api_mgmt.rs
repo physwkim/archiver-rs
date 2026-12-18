@@ -3613,6 +3613,13 @@ impl archiver_core::storage::traits::StoragePlugin for NoWalkStorage {
         self.0.get_data(pv, start, end).await
     }
 
+    async fn read_all_pv_data(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Vec<Box<dyn archiver_core::storage::traits::EventStream>>> {
+        self.0.read_all_pv_data(pv).await
+    }
+
     async fn get_last_known_event(
         &self,
         pv: &str,

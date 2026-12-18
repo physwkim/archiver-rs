@@ -1108,6 +1108,10 @@ impl StoragePlugin for SlowStorage {
             .collect())
     }
 
+    async fn read_all_pv_data(&self, pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        self.inner.read_all_pv_data(pv).await
+    }
+
     async fn get_last_known_event(&self, pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
         self.inner.get_last_known_event(pv).await
     }
@@ -1261,6 +1265,11 @@ impl StoragePlugin for PlentyStorage {
             left: self.len,
             read: self.read.clone(),
         })])
+    }
+
+    async fn read_all_pv_data(&self, pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        let all = SystemTime::UNIX_EPOCH;
+        self.get_data(pv, all, all).await
     }
 
     async fn get_last_known_event(&self, _: &str) -> anyhow::Result<Option<ArchiverSample>> {

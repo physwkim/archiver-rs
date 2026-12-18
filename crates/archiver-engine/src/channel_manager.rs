@@ -6255,6 +6255,9 @@ mod shard_lifecycle_tests {
         ) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
             Ok(Vec::new())
         }
+        async fn read_all_pv_data(&self, _pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+            Ok(Vec::new())
+        }
         async fn get_last_known_event(&self, _pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
             Ok(None)
         }

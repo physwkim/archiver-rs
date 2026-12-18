@@ -2497,6 +2497,15 @@ impl StoragePlugin for PlainPbStoragePlugin {
         Ok(streams)
     }
 
+    async fn read_all_pv_data(&self, pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        self.flush_pv_for_read(pv)?;
+        let mut streams: Vec<Box<dyn EventStream>> = Vec::new();
+        for path in list_pv_pb_files(&self.root_folder, pv)? {
+            streams.push(Box::new(PbFileReader::open(&path)?));
+        }
+        Ok(streams)
+    }
+
     async fn get_last_known_event(&self, pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
         // Flush this PV's cached writes so the reader sees its latest data.
         self.flush_pv_for_read(pv)?;

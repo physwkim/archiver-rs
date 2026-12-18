@@ -138,6 +138,10 @@ pub trait StoragePlugin: Send + Sync {
         }
     }
 
+    /// Every sample stored for `pv`, as [`Self::delete_pv_data`] would
+    /// delete it: no time window, no store skipped for retrieval.
+    async fn read_all_pv_data(&self, pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>>;
+
     /// Delete all stored data for a PV. Returns the number of files deleted.
     /// Default implementation returns 0 (no-op for backward compatibility).
     async fn delete_pv_data(&self, _pv: &str) -> anyhow::Result<u64> {

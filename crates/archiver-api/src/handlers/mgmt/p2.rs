@@ -362,9 +362,7 @@ pub async fn reassign_appliance(
     // large) leaves the source running. We deliberately walk get_data
     // twice — once now, once after pause — accepting the second call's
     // possible new samples because pause stops further additions.
-    let start = std::time::SystemTime::UNIX_EPOCH;
-    let end = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
-    let preflight_streams = match state.storage.get_data(&canonical, start, end).await {
+    let preflight_streams = match state.storage.read_all_pv_data(&canonical).await {
         Ok(s) => s,
         Err(e) => return ApiError::internal(e).into_response(),
     };
@@ -420,8 +418,6 @@ pub async fn reassign_appliance(
                 &peer_url,
                 &pv,
                 &record,
-                start,
-                end,
             )
             .await?;
             if let Err(e) = st.archiver_cmd.destroy_held_pv(&held.ops, &pv).await {
@@ -453,11 +449,10 @@ async fn migrate_held(
     peer_url: &str,
     pv: &str,
     record: &PvRecord,
-    start: std::time::SystemTime,
-    end: std::time::SystemTime,
 ) -> Result<usize, ApiError> {
+    // What is handed over is what is deleted after.
     let streams = storage
-        .get_data(pv, start, end)
+        .read_all_pv_data(pv)
         .await
         .map_err(ApiError::internal)?;
 

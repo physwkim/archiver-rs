@@ -249,6 +249,14 @@ impl StoragePlugin for TieredStorage {
         self.lts.get_last_event_before(pv, target).await
     }
 
+    async fn read_all_pv_data(&self, pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        let mut streams = Vec::new();
+        for tier in [&self.lts, &self.mts, &self.sts] {
+            streams.extend(tier.read_all_pv_data(pv).await?);
+        }
+        Ok(streams)
+    }
+
     async fn delete_pv_data(&self, pv: &str) -> anyhow::Result<u64> {
         let sts_count = self.sts.delete_pv_data(pv).await?;
         let mts_count = self.mts.delete_pv_data(pv).await?;

@@ -253,6 +253,10 @@ impl StoragePlugin for InjectingStorage {
         Ok(Vec::new())
     }
 
+    async fn read_all_pv_data(&self, _pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        Ok(Vec::new())
+    }
+
     async fn get_last_known_event(&self, pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
         if self.tail_hidden_from_retrieval.load(Ordering::SeqCst) {
             return Ok(None);

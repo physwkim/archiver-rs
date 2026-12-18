@@ -1397,6 +1397,106 @@ async fn test_reassign_appliance_sends_samples_two_tiers_share_once() {
     assert_eq!(got, stamps);
 }
 
+/// Reassigns `pv`, kept in `local`'s tiers, and gives the times of the
+/// samples the peer stored and whether any partition of it stays here.
+async fn reassigned(
+    local: Arc<archiver_core::storage::tiered::TieredStorage>,
+    pv: &str,
+) -> (Vec<std::time::SystemTime>, bool) {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::ArchDbType;
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage.clone()).await;
+    let local_reg = Arc::new(PvRegistry::in_memory().unwrap());
+    local_reg
+        .register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    let app = build_cluster_test_app_with(local_reg, local.clone(), &peer_url, true).await;
+    let uri = format!("/mgmt/bpl/reassignAppliance?pv={pv}&appliance=peer0");
+    let resp = app.oneshot(get_request(&uri)).await.unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    let mut got = Vec::new();
+    for mut s in peer_storage.read_all_pv_data(pv).await.unwrap() {
+        while let Some(sample) = s.next_event().unwrap() {
+            got.push(sample.timestamp);
+        }
+    }
+    let left = !local.read_all_pv_data(pv).await.unwrap().is_empty();
+    (got, left)
+}
+
+fn tiered_in(
+    dir: &std::path::Path,
+    flags: Arc<archiver_core::flags::NamedFlags>,
+) -> Arc<archiver_core::storage::tiered::TieredStorage> {
+    use archiver_core::storage::partition::PartitionGranularity;
+    let tier = |name: &str, granularity| {
+        Arc::new(
+            PlainPbStoragePlugin::new(name, dir.join(name), granularity)
+                .with_named_flags(flags.clone()),
+        )
+    };
+    Arc::new(archiver_core::storage::tiered::TieredStorage {
+        sts: tier("STS", PartitionGranularity::Hour),
+        mts: tier("MTS", PartitionGranularity::Day),
+        lts: tier("LTS", PartitionGranularity::Year),
+    })
+}
+
+/// A reassign hands over what a tier skipped for retrieval holds, as it
+/// deletes that tier's partitions too.
+#[tokio::test]
+async fn test_reassign_appliance_hands_over_a_tier_skipped_for_retrieval() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let flags = Arc::new(archiver_core::flags::NamedFlags::default());
+    flags.set("SKIP_LTS_FOR_RETRIEVAL", true);
+    let local = tiered_in(dir.path(), flags);
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+    local
+        .lts
+        .append_event("MOVE:Old", ArchDbType::ScalarDouble, &sample)
+        .await
+        .unwrap();
+    assert_eq!(reassigned(local, "MOVE:Old").await, (vec![at], false));
+}
+
+/// A reassign hands over a sample stamped days ahead, as it deletes the
+/// partition holding it too.
+#[tokio::test]
+async fn test_reassign_appliance_hands_over_a_sample_stamped_ahead() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let local = tiered_in(dir.path(), Arc::default());
+    let now = std::time::SystemTime::now();
+    let ahead = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(
+            (now + std::time::Duration::from_secs(2 * 86_400))
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+    let sample = ArchiverSample::new(ahead, ArchiverValue::ScalarDouble(1.0));
+    local
+        .sts
+        .append_event("MOVE:Ahead", ArchDbType::ScalarDouble, &sample)
+        .await
+        .unwrap();
+    assert_eq!(reassigned(local, "MOVE:Ahead").await, (vec![ahead], false));
+}
+
 /// reassignAppliance reads the PV's samples, hands them over and deletes
 /// them while no ETL move of the PV is in flight: a move between one
 /// tier's copy and the other's delete hides samples from the read, which
