@@ -1174,21 +1174,21 @@ const SAMPLE_CHANNEL_CAPACITY: usize = 500_000;
 /// The row an archive request registered under the PV's op lock, where
 /// none was, and the kept request the row ended. Until its task started
 /// the row goes again on every exit, an error or the request dropped,
-/// and the kept request comes back, so no row says Active for a PV
+/// and the request it ended comes back, so no row says Active for a PV
 /// nothing archives and no kept request is lost with it.
 struct Registered<'a> {
     registry: &'a PvRegistry,
     pv: &'a str,
-    kept: Option<&'a ArchiveRequest>,
+    ended: Option<ArchiveRequest>,
     started: bool,
 }
 
 impl<'a> Registered<'a> {
-    fn new(registry: &'a PvRegistry, pv: &'a str, kept: Option<&'a ArchiveRequest>) -> Self {
+    fn new(registry: &'a PvRegistry, pv: &'a str, ended: Option<ArchiveRequest>) -> Self {
         Self {
             registry,
             pv,
-            kept,
+            ended,
             started: false,
         }
     }
@@ -1197,7 +1197,7 @@ impl<'a> Registered<'a> {
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
         if !self.started
-            && let Err(e) = self.registry.unregister_pv(self.pv, self.kept)
+            && let Err(e) = self.registry.unregister_pv(self.pv, self.ended.as_ref())
         {
             warn!(
                 pv = self.pv,
@@ -1701,7 +1701,7 @@ impl ChannelManager {
             return Ok(Archived::AlreadySubmitted);
         }
         match self
-            .attempt_archive(pv_name, requested, protocol, &pending, None)
+            .attempt_archive(pv_name, requested, protocol, &pending, false)
             .await
         {
             Ok(()) => Ok(Archived::Started),
@@ -1771,7 +1771,7 @@ impl ChannelManager {
         requested: &RequestedSampling,
         protocol: RequestedProtocol,
         pending: &PendingArchive,
-        kept: Option<&ArchiveRequest>,
+        kept: bool,
     ) -> anyhow::Result<()> {
         // Serialise with pause/resume/stop/destroy on the same PV.
         let _g = pending
@@ -1783,21 +1783,15 @@ impl ChannelManager {
         // saw its PV registered here, if since deleted too.
         if self.channels.contains_key(pv_name)
             || self.registry.get_pv(pv_name)?.is_some()
-            || (kept.is_some() && !self.registry.has_archive_request(pv_name)?)
+            || (kept && !self.registry.has_archive_request(pv_name)?)
         {
             return Err(AlreadyArchiving::error(pv_name));
         }
         let protocol = protocol.protocol();
 
         match protocol {
-            Protocol::Ca => {
-                self.archive_pv_inner(pv_name, requested, pending, kept)
-                    .await
-            }
-            Protocol::Pva => {
-                self.archive_pv_inner_pva(pv_name, requested, pending, kept)
-                    .await
-            }
+            Protocol::Ca => self.archive_pv_inner(pv_name, requested, pending).await,
+            Protocol::Pva => self.archive_pv_inner_pva(pv_name, requested, pending).await,
         }
     }
 
@@ -1845,13 +1839,7 @@ impl ChannelManager {
                 }
                 tried = true;
                 match mgr
-                    .attempt_archive(
-                        pv,
-                        &request.sampling,
-                        request.protocol,
-                        &pending,
-                        Some(&request),
-                    )
+                    .attempt_archive(pv, &request.sampling, request.protocol, &pending, true)
                     .await
                 {
                     Ok(()) => break,
@@ -1936,7 +1924,6 @@ impl ChannelManager {
         pv_name: &str,
         requested: &RequestedSampling,
         pending: &PendingArchive,
-        kept: Option<&ArchiveRequest>,
     ) -> anyhow::Result<()> {
         // Re-check after acquiring the pending slot (another task may have completed).
         if self.channels.contains_key(pv_name) {
@@ -1966,9 +1953,10 @@ impl ChannelManager {
 
         // Register in SQLite. (CA path — PVA acquisition uses a separate
         // entry point, so this branch is always Protocol::Ca.)
-        self.registry
+        let ended = self
+            .registry
             .register_pv(pv_name, dbr_type, &effective_mode, element_count)?;
-        let registered = Registered::new(&self.registry, pv_name, kept);
+        let registered = Registered::new(&self.registry, pv_name, ended);
         // Java parity (b30f1a6): persist the matched policy's stable name so
         // audit / metrics paths know which policy governed this archive.
         if let Some(ref name) = matched_policy_name {
@@ -1996,7 +1984,6 @@ impl ChannelManager {
         pv_name: &str,
         requested: &RequestedSampling,
         pending: &PendingArchive,
-        kept: Option<&ArchiveRequest>,
     ) -> anyhow::Result<()> {
         if self.channels.contains_key(pv_name) {
             return Err(AlreadyArchiving::error(pv_name));
@@ -2036,14 +2023,14 @@ impl ChannelManager {
             })?;
 
         // Register with Pva flag.
-        self.registry.register_pv_with_protocol(
+        let ended = self.registry.register_pv_with_protocol(
             pv_name,
             dbr_type,
             &effective_mode,
             element_count,
             Protocol::Pva,
         )?;
-        let registered = Registered::new(&self.registry, pv_name, kept);
+        let registered = Registered::new(&self.registry, pv_name, ended);
         if let Some(ref name) = matched_policy_name {
             self.registry.update_policy_name(pv_name, Some(name))?;
         }

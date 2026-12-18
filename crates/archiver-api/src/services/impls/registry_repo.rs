@@ -78,7 +78,9 @@ impl PvCommandRepository for RegistryRepository {
         mode: &SampleMode,
         element_count: i32,
     ) -> anyhow::Result<()> {
-        self.inner.register_pv(pv, dbr_type, mode, element_count)
+        self.inner
+            .register_pv(pv, dbr_type, mode, element_count)
+            .map(drop)
     }
 
     fn remove_pv(&self, pv: &str) -> anyhow::Result<bool> {

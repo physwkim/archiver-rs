@@ -170,13 +170,22 @@ pub fn is_valid_pv_name(name: &str) -> bool {
     })
 }
 
-/// A name with a row is no longer waiting to be archived.
-fn end_archive_request(conn: &Connection, pv: &str) -> anyhow::Result<()> {
+/// A name with a row is no longer waiting to be archived; the request it
+/// ended, if one was kept.
+fn end_archive_request(conn: &Connection, pv: &str) -> anyhow::Result<Option<ArchiveRequest>> {
+    let request = conn
+        .query_row(
+            "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+             FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+            row_to_archive_request,
+        )
+        .optional()?;
     conn.execute(
         "DELETE FROM archive_requests WHERE pv_name = ?1",
         params![pv],
     )?;
-    Ok(())
+    Ok(request)
 }
 
 /// Keep `pv`'s archive request, made at `requested_at`, unless one is
@@ -527,12 +536,13 @@ impl PvRegistry {
         dbr_type: ArchDbType,
         sample_mode: &SampleMode,
         element_count: i32,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ArchiveRequest>> {
         self.register_pv_with_protocol(pv_name, dbr_type, sample_mode, element_count, Protocol::Ca)
     }
 
     /// Register a new PV for archiving, recording which wire protocol the
-    /// engine should use (CA vs PVA).
+    /// engine should use (CA vs PVA); the archive request it ended, which
+    /// [`Self::unregister_pv`] gives back.
     pub fn register_pv_with_protocol(
         &self,
         pv_name: &str,
@@ -540,7 +550,7 @@ impl PvRegistry {
         sample_mode: &SampleMode,
         element_count: i32,
         protocol: Protocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ArchiveRequest>> {
         if !is_valid_pv_name(pv_name) {
             anyhow::bail!("invalid PV name: {pv_name:?}");
         }
@@ -962,7 +972,7 @@ impl PvRegistry {
                 keep_status,
             ],
         )?;
-        end_archive_request(&conn, pv_name)
+        end_archive_request(&conn, pv_name).map(drop)
     }
 
     /// Set or clear the archive_fields list for a PV.
@@ -1049,7 +1059,7 @@ impl PvRegistry {
              VALUES (?1, ?2, ?3, ?4, 'alias', ?5, ?6, ?6, ?7)",
             params![alias, dbr_type, mode, period, ec, now, target],
         )?;
-        end_archive_request(&conn, alias)
+        end_archive_request(&conn, alias).map(drop)
     }
 
     /// Keep `pv`'s archive request until its PV connects; a request
@@ -1302,6 +1312,31 @@ fn is_duplicate_column_error(e: &rusqlite::Error) -> bool {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Registering a name ends its kept request and returns it; undoing
+    /// the registration keeps it again as it was.
+    #[test]
+    fn an_undone_registration_keeps_the_request_it_ended() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let sampling = RequestedSampling::Fallback(SampleMode::Scan { period_secs: 2.0 });
+        reg.put_archive_request("PV:Kept", &sampling, Protocol::Pva.into())
+            .unwrap();
+        let before = reg.archive_requests().unwrap();
+        let ended = reg
+            .register_pv("PV:Kept", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        assert_eq!(ended.as_ref(), before.first());
+        assert!(reg.archive_requests().unwrap().is_empty());
+
+        reg.unregister_pv("PV:Kept", ended.as_ref()).unwrap();
+        assert!(reg.get_pv("PV:Kept").unwrap().is_none());
+        assert_eq!(reg.archive_requests().unwrap(), before);
+
+        let none = reg
+            .register_pv("PV:New", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        assert_eq!(none, None);
+    }
 
     #[test]
     fn a_bare_name_is_archived_over_ca() {
