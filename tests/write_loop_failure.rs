@@ -1755,9 +1755,7 @@ async fn clean_flush_persists_all_timestamps() {
 /// `PvSample.dbr_type` is the registry type captured once per
 /// archiving task, so a differing type can only arrive from a NEW
 /// task: changeTypeForPV + resume, or deletePV + re-archive with a
-/// new native type. The shard's first-seen map treated exactly that
-/// as a type change and dropped every later sample for the rest of
-/// the process while the PV stayed Active.
+/// new native type. The shard stores both generations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_gate_accepts_new_registry_type_from_a_new_task() {
     let storage = InjectingStorage::new();
