@@ -2421,10 +2421,6 @@ fn pva_handle_event(
     });
 }
 
-/// This runs on the epics-rs reactor task and cannot wait for queue
-/// space. A sample the queue will not take is parked for
-/// `drain_overflow_slot`; only the parked sample it replaces is lost. A
-/// closed channel means the write pool is gone (shutdown).
 /// Whether `value` is of the type `pv` is archived as. Java drops a
 /// value of another type before the event counts as heard
 /// (EPICS_V3_PV.fireDroppedSampleTypeChange), and `encode_sample`
@@ -2447,6 +2443,10 @@ fn of_archived_type(
     false
 }
 
+/// This runs on the epics-rs reactor task and cannot wait for queue
+/// space. A sample the queue will not take is parked for
+/// `drain_overflow_slot`; only the parked sample it replaces is lost. A
+/// closed channel means the write pool is gone (shutdown).
 fn offer_pva_update(
     update: Update,
     pv_name: &str,
