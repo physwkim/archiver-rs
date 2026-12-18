@@ -6,6 +6,7 @@ use archiver_core::registry::SampleMode;
 use crate::AppState;
 use crate::dto::mgmt::*;
 use crate::errors::ApiError;
+use crate::services::traits::RemoteStatusOutcomeDto;
 
 pub async fn export_config(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let records = state.pv_query.all_records().map_err(ApiError::internal)?;
@@ -50,6 +51,33 @@ pub async fn import_config(
 ) -> Result<impl IntoResponse, ApiError> {
     let records: Vec<ExportRecord> = serde_json::from_slice(&body)
         .map_err(|e| ApiError::BadRequest(format!("Invalid JSON: {e}")))?;
+    let total = records.len();
+
+    // A record another appliance holds is not taken here, as Java's
+    // ImportConfigForAppliance refuses it (l.52-63), nor one a silent
+    // peer might hold.
+    let mut errors = Vec::new();
+    let records = match state.cluster {
+        Some(ref cluster) => {
+            let names: Vec<String> = records.iter().map(|r| r.pv_name.clone()).collect();
+            let outcomes = cluster.remote_pv_statuses_detailed(&names).await;
+            let mut kept = Vec::new();
+            for (r, outcome) in records.into_iter().zip(outcomes) {
+                match outcome {
+                    RemoteStatusOutcomeDto::NotArchived => kept.push(r),
+                    RemoteStatusOutcomeDto::Found(_) => errors.push(format!(
+                        "{}: already archived on another appliance",
+                        r.pv_name
+                    )),
+                    RemoteStatusOutcomeDto::ApplianceDown => {
+                        errors.push(format!("{}: {}", r.pv_name, super::pv_control::PEER_SILENT))
+                    }
+                }
+            }
+            kept
+        }
+        None => records,
+    };
 
     let result = crate::usecases::import_config::import_config(
         state.pv_query.as_ref(),
@@ -58,11 +86,12 @@ pub async fn import_config(
         &records,
     )
     .await?;
+    errors.extend(result.errors);
 
     let resp = serde_json::json!({
         "imported": result.imported,
-        "total": result.total,
-        "errors": result.errors,
+        "total": total,
+        "errors": errors,
     });
     Ok(axum::Json(resp))
 }

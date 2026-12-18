@@ -965,6 +965,37 @@ async fn test_archive_pv_batch_asks_a_peer_once() {
     }
 }
 
+/// importConfig does not take a PV another appliance archives, as Java's
+/// ImportConfigForAppliance refuses it.
+#[tokio::test]
+async fn test_import_config_refuses_a_pv_a_peer_archives() {
+    let peer_url = start_peer_answering_lists("Being archived").await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    let body = serde_json::json!([{
+        "pvName": "PEER:OWNED",
+        "DBRType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "status": "paused",
+    }]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/importConfig")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let text = body_to_string(resp.into_body()).await;
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["imported"], 0, "{text}");
+    assert_eq!(json["total"], 1, "{text}");
+    assert!(text.contains("another appliance"), "{text}");
+    assert!(local_reg.get_pv("PEER:OWNED").unwrap().is_none());
+}
+
 /// Routing a list by owner asks a peer once about all of it.
 #[tokio::test]
 async fn test_pv_status_list_asks_a_peer_once() {

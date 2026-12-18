@@ -24,7 +24,7 @@ fn peer_archive_request(req: &ArchivePvRequest) -> serde_json::Value {
     })
 }
 
-const PEER_SILENT: &str =
+pub(super) const PEER_SILENT: &str =
     "a cluster peer did not answer whether it archives this PV; not archived here";
 
 /// Whether this appliance archives `pv` or holds a request for it: Java's
