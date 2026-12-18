@@ -331,6 +331,25 @@ const MIGRATION_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// (Java archiver parity — the registry only stores bare channel names).
 /// Then resolves alias mapping. Without the normalize step, `pv://X` and
 /// `X` would be treated as different PVs.
+/// Refuse a change to `pv`'s files while an ETL move of it is unfinished:
+/// the move resumes from byte offsets and file names the change would
+/// make wrong.
+pub(super) fn refuse_unfinished_moves(
+    storage: &dyn archiver_core::storage::traits::StoragePlugin,
+    pv: &str,
+) -> Result<(), crate::errors::ApiError> {
+    let unfinished = storage
+        .unfinished_moves(pv)
+        .map_err(crate::errors::ApiError::internal)?;
+    if unfinished.is_empty() {
+        return Ok(());
+    }
+    Err(crate::errors::ApiError::Conflict(format!(
+        "an ETL move of '{pv}' is unfinished ({unfinished:?}); retry once the \
+         next ETL cycle has finished it"
+    )))
+}
+
 pub(super) fn resolve_canonical(state: &AppState, pv: &str) -> String {
     let normalized = archiver_core::registry::normalize_pv_name(pv);
     state

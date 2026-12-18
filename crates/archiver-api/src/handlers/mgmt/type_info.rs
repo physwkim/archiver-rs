@@ -520,6 +520,9 @@ pub async fn rename_pv(
                     "destination '{to}' already exists"
                 )));
             }
+            for pv in [&from, &to] {
+                super::refuse_unfinished_moves(st.storage.as_ref(), pv)?;
+            }
 
             // Insert the destination row mirroring source. Both sides remain
             // paused until the caller resumes / deletes. Java parity

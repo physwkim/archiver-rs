@@ -338,6 +338,13 @@ impl StoragePlugin for TieredStorage {
         all
     }
 
+    fn unfinished_moves(&self, pv: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let mut sidecars = self.sts.unfinished_moves(pv)?;
+        sidecars.extend(self.mts.unfinished_moves(pv)?);
+        sidecars.extend(self.lts.unfinished_moves(pv)?);
+        Ok(sidecars)
+    }
+
     async fn rename_pv(&self, from: &str, to: &str) -> anyhow::Result<u64> {
         let s = self.sts.rename_pv(from, to).await?;
         let m = self.mts.rename_pv(from, to).await?;

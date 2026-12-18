@@ -248,6 +248,7 @@ pub async fn change_type_for_pv(
                     "PV '{named}' must be paused before retype (current: {status:?})"
                 )));
             }
+            super::refuse_unfinished_moves(st.storage.as_ref(), &pv)?;
             let converted = st
                 .storage
                 .convert_pv_type(&pv, new_type)
