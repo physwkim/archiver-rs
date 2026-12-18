@@ -1,21 +1,21 @@
-//! `ncount_N`: total number of samples across the whole query (single
-//! emitted sample at the start of the input range, mirroring the Java
-//! `NCount.java` semantics — useful as a quick sanity check from archiver
-//! clients). `count_N` is a [`super::statistics::Summary`].
+//! `ncount_N`: the number of samples in the request's `[start, end]`, as
+//! one sample at `start` (Java `NCount`). `count_N` is a
+//! [`super::statistics::Summary`].
 
 use std::time::SystemTime;
 
 use crate::storage::traits::{EventStream, PostProcessor};
 use crate::types::{ArchiverSample, ArchiverValue, EventStreamDesc};
 
-/// `ncount_N` — emits a single sample whose value is the total number of
-/// samples in the input. The interval parameter is ignored, mirroring the
-/// Java `NCount` behaviour.
-pub struct NCountPostProcessor;
+/// `ncount_N` — the interval is ignored, as in Java.
+pub struct NCountPostProcessor {
+    start: SystemTime,
+    end: SystemTime,
+}
 
 impl NCountPostProcessor {
-    pub fn new(_interval_secs: u64) -> Self {
-        Self
+    pub fn new(start: SystemTime, end: SystemTime) -> Self {
+        Self { start, end }
     }
 }
 
@@ -29,8 +29,8 @@ impl PostProcessor for NCountPostProcessor {
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
         Box::new(NCountStream {
             input,
-            count: 0,
-            first_ts: None,
+            start: self.start,
+            end: self.end,
             done: false,
         })
     }
@@ -38,8 +38,8 @@ impl PostProcessor for NCountPostProcessor {
 
 struct NCountStream {
     input: Box<dyn EventStream>,
-    count: u64,
-    first_ts: Option<SystemTime>,
+    start: SystemTime,
+    end: SystemTime,
     done: bool,
 }
 
@@ -52,20 +52,17 @@ impl EventStream for NCountStream {
         if self.done {
             return Ok(None);
         }
+        let mut count = 0u64;
         while let Some(sample) = self.input.next_event()? {
-            if self.first_ts.is_none() {
-                self.first_ts = Some(sample.timestamp);
+            if (self.start..=self.end).contains(&sample.timestamp) {
+                count += 1;
             }
-            self.count += 1;
         }
         self.done = true;
-        match self.first_ts {
-            Some(ts) => Ok(Some(ArchiverSample::new(
-                ts,
-                ArchiverValue::ScalarDouble(self.count as f64),
-            ))),
-            None => Ok(None),
-        }
+        Ok(Some(ArchiverSample::new(
+            self.start,
+            ArchiverValue::ScalarDouble(count as f64),
+        )))
     }
 }
 
@@ -111,28 +108,33 @@ mod tests {
         }
     }
 
-    fn drain(pp: Box<dyn PostProcessor>, items: Vec<(u64, f64)>) -> Vec<f64> {
-        let stream = pp.process(Box::new(VecStream::new(items)));
+    fn ncount(items: Vec<(u64, f64)>, from: u64, to: u64) -> Vec<(SystemTime, f64)> {
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let pp = NCountPostProcessor::new(
+            base + Duration::from_secs(from),
+            base + Duration::from_secs(to),
+        );
+        let mut s = pp.process(Box::new(VecStream::new(items)));
         let mut out = Vec::new();
-        let mut s = stream;
         while let Some(sample) = s.next_event().unwrap() {
-            if let ArchiverValue::ScalarDouble(v) = sample.value {
-                out.push(v);
-            }
+            let ArchiverValue::ScalarDouble(v) = sample.value else {
+                panic!("{:?}", sample.value)
+            };
+            out.push((sample.timestamp, v));
         }
         out
     }
 
     #[test]
-    fn ncount_total() {
-        let pp: Box<dyn PostProcessor> = Box::new(NCountPostProcessor::new(0));
-        let items = vec![(0, 1.0), (1, 2.0), (2, 3.0), (10, 4.0), (12, 5.0)];
-        assert_eq!(drain(pp, items), vec![5.0]);
+    fn ncount_counts_the_samples_in_the_window_at_its_start() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs);
+        let items = vec![(0, 1.0), (2, 2.0), (3, 3.0), (10, 4.0), (12, 5.0)];
+        assert_eq!(ncount(items, 2, 10), [(at(2), 3.0)]);
     }
 
     #[test]
-    fn ncount_empty() {
-        let pp: Box<dyn PostProcessor> = Box::new(NCountPostProcessor::new(0));
-        assert!(drain(pp, vec![]).is_empty());
+    fn ncount_leaves_out_the_sample_before_the_window() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs);
+        assert_eq!(ncount(vec![(0, 1.0)], 5, 10), [(at(5), 0.0)]);
     }
 }

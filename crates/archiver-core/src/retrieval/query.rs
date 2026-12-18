@@ -210,7 +210,7 @@ pub fn parse_post_processor(
         "firstSample" => Some(Box::new(
             crate::etl::decimation::FirstSampleDecimation::new(interval),
         )),
-        "ncount" => Some(Box::new(counts::NCountPostProcessor::new(interval))),
+        "ncount" => Some(Box::new(counts::NCountPostProcessor::new(start, end))),
         "lastSample" => Some(Box::new(last_sample::LastSamplePostProcessor::new(
             interval,
         ))),

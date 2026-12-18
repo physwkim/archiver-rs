@@ -248,6 +248,29 @@ async fn test_get_data_json_post_processor() {
     assert!(data.len() < 20);
 }
 
+/// ncount counts the samples in [from, to] only: the sample before `from`
+/// that getData leads with is not one of them (Java `NCount`).
+#[tokio::test]
+async fn test_get_data_ncount_counts_only_the_window() {
+    let (app, start, end, _dir) = build_retrieval_app().await;
+    let from = start + Duration::from_millis(4500);
+    let uri = format!(
+        "/retrieval/data/getData.json?pv=ncount_60(SIM:Sine)&from={}&to={}",
+        to_rfc3339(from),
+        to_rfc3339(end + Duration::from_secs(1)),
+    );
+    let resp = app.oneshot(get_request(&uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    let counts: Vec<f64> = json[0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["val"].as_f64().unwrap())
+        .collect();
+    assert_eq!(counts, [15.0]);
+}
+
 /// The 20 samples end at `end` with sin(1.9); a window after them sees the
 /// PV constant at that value.
 fn last_value() -> f64 {
