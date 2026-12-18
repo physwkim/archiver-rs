@@ -420,9 +420,15 @@ pub async fn reassign_appliance(
                 &record,
             )
             .await?;
-            if let Err(e) = st.archiver_cmd.destroy_held_pv(&held.ops, &pv).await {
-                tracing::warn!(pv, "failed to destroy source channel: {e}");
-            }
+            st.archiver_cmd
+                .destroy_held_pv(&held.ops, &pv)
+                .await
+                .map_err(|e| {
+                    ApiError::Internal(format!(
+                        "'{pv}' was handed over and its data here deleted, but it \
+                         stays registered here, paused ({e:#}); deletePV removes it"
+                    ))
+                })?;
             Ok(count)
         }
     };

@@ -1758,6 +1758,59 @@ async fn test_reassign_appliance_keeps_the_data_a_peer_did_not_store() {
     assert!(local_reg.get_pv("MOVE:Kept").unwrap().is_some());
 }
 
+/// A reassign whose PV stays registered here, its row not removed, is
+/// not answered as done.
+#[tokio::test]
+async fn test_reassign_appliance_reports_a_row_it_could_not_remove() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage.clone()).await;
+
+    let (_, local_storage, local_dir) = new_registry_and_storage();
+    let db = local_dir.path().join("registry.db");
+    let local_reg = Arc::new(PvRegistry::open(&db).unwrap());
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    local_storage
+        .append_event(
+            "MOVE:Row",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
+        )
+        .await
+        .unwrap();
+    local_storage.flush_writes().await.unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Row",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON pv_info \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let app =
+        build_cluster_test_app_with(local_reg.clone(), local_storage.clone(), &peer_url, true)
+            .await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Row&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(peer_storage.file_path_for("MOVE:Row", at).exists());
+    assert!(local_reg.get_pv("MOVE:Row").unwrap().is_some());
+}
+
 /// A reassign whose local delete fails keeps the PV registered here, as
 /// nothing could delete its files once the row is gone.
 #[cfg(unix)]
