@@ -2966,3 +2966,30 @@ async fn test_pvs_by_write_errors_report() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+/// getStorageMetricsForAppliance gives each store's filesystem space in GB,
+/// as Java's numbers are written, without a key.
+#[tokio::test]
+async fn test_storage_metrics_for_appliance() {
+    let (app, _dir) = build_test_app_with_auth().await;
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getStorageMetricsForAppliance"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stores = body_to_json(resp.into_body()).await;
+    let stores = stores.as_array().unwrap();
+    assert!(!stores.is_empty());
+    let number =
+        |v: &serde_json::Value| -> f64 { v.as_str().unwrap().replace(',', "").parse().unwrap() };
+    for store in stores {
+        assert!(store["name"].is_string(), "{store}");
+        let (total, available) = (
+            number(&store["total_space"]),
+            number(&store["available_space"]),
+        );
+        assert!(total > 0.0 && available <= total, "{store}");
+        let percent = number(&store["available_space_percent"]);
+        assert!((0.0..=100.0).contains(&percent), "{store}");
+    }
+}

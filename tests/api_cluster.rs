@@ -1378,3 +1378,52 @@ async fn test_abort_archiving_pv_reaches_a_peers_pending_request() {
     assert_eq!(body_to_json(resp.into_body()).await["status"], "ok");
     assert_eq!(*asked.lock().unwrap(), ["PEER:PENDING"]);
 }
+
+/// getStorageMetricsForAppliance naming a peer answers with that peer's
+/// stores; naming no appliance in the cluster is refused.
+#[tokio::test]
+async fn test_storage_metrics_for_a_peer_come_from_the_peer() {
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_storage = Arc::new(PlainPbStoragePlugin::new(
+        "PEER_STS",
+        peer_dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let (peer_url, _peer) =
+        start_mock_peer(Arc::new(PvRegistry::in_memory().unwrap()), peer_storage).await;
+    let local_dir = tempfile::tempdir().unwrap();
+    let local_storage = Arc::new(PlainPbStoragePlugin::new(
+        "LOCAL_STS",
+        local_dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let app = build_cluster_test_app(
+        Arc::new(PvRegistry::in_memory().unwrap()),
+        local_storage,
+        &peer_url,
+    )
+    .await;
+
+    let names = |appliance: &'static str| {
+        let app = app.clone();
+        async move {
+            let uri = format!("/mgmt/bpl/getStorageMetricsForAppliance?appliance={appliance}");
+            let resp = app.oneshot(get_request(&uri)).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let (status, peer) = names("peer0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(peer[0]["name"], "PEER_STS");
+    let (_, local) = names("local").await;
+    assert_eq!(local[0]["name"], "LOCAL_STS");
+    let (status, _) = names("nowhere").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

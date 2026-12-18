@@ -171,6 +171,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
+ "libc",
  "metrics 0.24.3",
  "prost",
  "rusqlite",

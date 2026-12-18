@@ -64,6 +64,90 @@ pub async fn get_appliance_metrics(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct ApplianceQuery {
+    pub appliance: Option<String>,
+}
+
+/// `GET /mgmt/bpl/getStorageMetricsForAppliance?appliance=<id>`: Java's
+/// `StorageReportDetails`, the space of the filesystem each store lives
+/// on, in GB. Another appliance's request goes to it. Java's ETL copy
+/// times are not tracked here and are left out.
+pub async fn storage_metrics_for_appliance(
+    State(state): State<AppState>,
+    Query(q): Query<ApplianceQuery>,
+) -> Response {
+    if let (Some(cluster), Some(appliance)) = (state.cluster.as_ref(), q.appliance.as_deref())
+        && appliance != cluster.identity_name()
+    {
+        let Some(peer) = cluster.find_peer_by_name(appliance) else {
+            return ApiError::NotFound(format!("appliance '{appliance}' is not in the cluster"))
+                .into_response();
+        };
+        let qs = format!("appliance={}", urlencoding::encode(appliance));
+        return match cluster
+            .proxy_mgmt_get(&peer.mgmt_url, "getStorageMetricsForAppliance", &qs)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => ApiError::internal(e).into_response(),
+        };
+    }
+    let summaries = match state.storage.appliance_metrics() {
+        Ok(s) => s,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    let mut stores = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        let root = s.root_folder.clone();
+        let space =
+            tokio::task::spawn_blocking(move || archiver_core::storage::disk::disk_space(&root))
+                .await;
+        let mut entry = serde_json::json!({ "name": s.name });
+        match space {
+            Ok(Ok(space)) => {
+                let gb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let (total, available) = (gb(space.total), gb(space.available));
+                entry["total_space"] = java_decimal(total).into();
+                entry["available_space"] = java_decimal(available).into();
+                entry["available_space_percent"] = java_decimal(available * 100.0 / total).into();
+            }
+            Ok(Err(e)) => tracing::warn!(store = s.name, "Cannot read the store's disk space: {e}"),
+            Err(e) => tracing::warn!(store = s.name, "Disk space read panicked: {e}"),
+        }
+        stores.push(entry);
+    }
+    axum::Json(stores).into_response()
+}
+
+/// Java's `DecimalFormat("###,###,###,###,###,###.##")`: grouped, at most
+/// two decimals rounded half to even, no trailing zeros, and no integer
+/// digit for a value under one.
+fn java_decimal(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return "\u{221e}".to_string();
+    }
+    let cents = (value * 100.0).round_ties_even() as u64;
+    let int = (cents / 100).to_string();
+    let mut grouped = String::new();
+    for (i, digit) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let fraction = format!("{:02}", cents % 100);
+    let fraction = fraction.trim_end_matches('0');
+    match (cents / 100, fraction) {
+        (_, "") => grouped,
+        (0, f) => format!(".{f}"),
+        (_, f) => format!("{grouped}.{f}"),
+    }
+}
+
 /// `GET /mgmt/bpl/consolidateDataForPV?pv=<name>&storage=<TIER>`
 ///
 /// Force-moves all of `pv`'s files toward the requested tier, bypassing the
@@ -245,4 +329,24 @@ pub async fn reset_failover_caches(
         "status": "ok",
         "cleared": 0,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::java_decimal;
+
+    #[test]
+    fn java_decimal_formats_as_decimal_format_does() {
+        for (value, text) in [
+            (0.0, "0"),
+            (0.5, ".5"),
+            (0.125, ".12"),
+            (100.0, "100"),
+            (1234.0, "1,234"),
+            (1234.5, "1,234.5"),
+            (1_234_567.891, "1,234,567.89"),
+        ] {
+            assert_eq!(java_decimal(value), text, "{value}");
+        }
+    }
 }
