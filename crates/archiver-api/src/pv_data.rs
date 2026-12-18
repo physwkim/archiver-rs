@@ -399,8 +399,10 @@ fn requested_here(
         .or_else(|| aliased(name).map(|r| (r.pv_name, None)))
 }
 
-/// Point `rp` at the PV here it names, or answer it from the peer that
-/// archives it.
+/// Point `rp` at the PV here it names, or answer it: from the peer that
+/// archives it, or 404 when nothing does, as Java answers a PV it has no
+/// type info for. A name whose data is still stored is read, as Java's
+/// `SearchStoreForRetiredPvs` reads a retired PV's.
 async fn locate(
     state: &AppState,
     rp: &mut RetrievalParams,
@@ -413,7 +415,29 @@ async fn locate(
     }
     // The peer resolves the field itself; it is found by its PV.
     let routed = field_of(&rp.pv_name).map_or(rp.pv_name.as_str(), |(pv, _)| pv);
-    try_cluster_proxy(state, routed, path, headers, uri).await
+    if let Some(resp) = try_cluster_proxy(state, routed, path, headers, uri).await {
+        return Some(resp);
+    }
+    match stored_here(state.storage.as_ref(), &rp.pv_name) {
+        Ok(true) => None,
+        Ok(false) => Some(ApiError::NotFound(unknown_pv(&rp.pv_name)).into_response()),
+        Err(e) => Some(ApiError::internal(e).into_response()),
+    }
+}
+
+/// Whether a store here holds data of `pv`, which is then read though no
+/// PV here has the name.
+pub(crate) fn stored_here(
+    storage: &dyn archiver_core::storage::traits::StoragePlugin,
+    pv: &str,
+) -> anyhow::Result<bool> {
+    let stores = storage.stores_for_pv(pv)?;
+    Ok(stores.iter().any(|s| s.pv_file_count.unwrap_or(0) > 0))
+}
+
+/// The refusal of a PV nothing here archives or stores, Java's words.
+pub(crate) fn unknown_pv(pv: &str) -> String {
+    format!("Unable to find typeinfo for pv {pv}")
 }
 
 /// The values of `field` that `inner`'s samples carry, as samples of the

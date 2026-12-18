@@ -42,6 +42,7 @@ use archiver_core::types::{ArchiverSample, epoch_parts};
 use crate::FailoverState;
 use crate::pv_data::{
     GetDataParams, RetrievalParams, parse_retrieval_params, read_request, resolve_requested,
+    stored_here, unknown_pv,
 };
 use crate::services::traits::PvQueryRepository;
 
@@ -196,7 +197,11 @@ fn run_get_data_rpc(
     }
     // Read as the HTTP getData reads it, as Java's PvaGetPVData does.
     let (mut rp, post) = parse_retrieval_params(&params)?;
-    resolve_requested(pv_query, &mut rp);
+    if !resolve_requested(pv_query, &mut rp)
+        && !stored_here(storage.as_ref(), &rp.pv_name).map_err(|e| format!("{e}"))?
+    {
+        return Err(unknown_pv(&rp.pv_name));
+    }
 
     let samples = collect_samples(storage, failover, &rp, post).map_err(|e| format!("{e}"))?;
     Ok((response_table().build(), build_table_value(&samples)))
@@ -481,6 +486,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(values, [5.0, 7.5]);
+    }
+
+    /// `getData` of a PV neither registered nor stored is refused, as the
+    /// HTTP getData and Java's PvaGetPVData refuse it; one whose data is
+    /// still stored is read, as the HTTP getData reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_refuses_a_pv_nothing_archives_or_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let sample = ArchiverSample::new(
+            (year_start + chrono::Duration::seconds(10)).into(),
+            ArchiverValue::ScalarDouble(1.0),
+        );
+        storage
+            .append_event_with_meta(
+                "RETIRED:PV",
+                ArchDbType::ScalarDouble,
+                &sample,
+                &AppendMeta::default(),
+            )
+            .await
+            .unwrap();
+        storage.flush_writes().await.unwrap();
+        let pv_query = RegistryRepository::new(Arc::new(PvRegistry::in_memory().unwrap()));
+        let query = |pv: &str| {
+            [
+                ("pv", pv.to_string()),
+                ("from", year_start.to_rfc3339()),
+                (
+                    "to",
+                    (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+                ),
+            ]
+        };
+
+        let refused = values_answered(&storage, &pv_query, &query("NONEXIST:PV")).unwrap_err();
+        assert!(refused.contains("Unable to find typeinfo"), "{refused}");
+        let values = values_answered(&storage, &pv_query, &query("RETIRED:PV")).unwrap();
+        assert_eq!(values, [1.0]);
     }
 
     /// `getData` populates the columns from real samples.

@@ -155,18 +155,35 @@ async fn test_get_data_json_limit() {
     assert_eq!(data.len(), 10);
 }
 
+/// A PV neither registered nor stored is 404 in every format, as Java
+/// answers a PV it has no type info for; one whose data is still stored
+/// is read, as Java's SearchStoreForRetiredPvs reads a retired PV.
 #[tokio::test]
-async fn test_get_data_json_not_found() {
-    let (app, start, end, _dir) = build_retrieval_app().await;
-    let from = to_rfc3339(start);
-    let to = to_rfc3339(end);
-    let uri = format!("/retrieval/data/getData.json?pv=NONEXIST:PV&from={from}&to={to}");
-
-    let resp = app.oneshot(get_request(&uri)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_to_json(resp.into_body()).await;
-    let data = json[0]["data"].as_array().unwrap();
-    assert!(data.is_empty());
+async fn test_get_data_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    put(storage.as_ref(), "RETIRED:PV", on_day(10, 0, 1), 1.0).await;
+    let app = app_over(storage, "KNOWN:PV").await;
+    let range = format!(
+        "from={}&to={}",
+        to_rfc3339(on_day(10, 0, 0)),
+        to_rfc3339(on_day(11, 0, 0))
+    );
+    for format in ["json", "csv", "raw"] {
+        let uri = format!("/retrieval/data/getData.{format}?pv=NONEXIST:PV&{range}");
+        let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{format}");
+    }
+    let data = get_json(
+        &app,
+        &format!("/retrieval/data/getData.json?pv=RETIRED:PV&{range}"),
+    )
+    .await;
+    assert_eq!(data.len(), 1);
 }
 
 #[tokio::test]
@@ -1422,6 +1439,14 @@ async fn get_data_reads_the_store_only_as_far_ahead_as_the_client() {
     for format in ["json", "csv", "raw"] {
         let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv(
+                "PLENTY:PV",
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+            )
+            .unwrap();
         let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
         let repo = Arc::new(RegistryRepository::new(registry));
         let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
@@ -1488,6 +1513,14 @@ async fn get_data_sends_past_a_million_samples(format: &str) {
     const LEN: usize = 1_000_010;
     let from = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "PLENTY:PV",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
     let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let repo = Arc::new(RegistryRepository::new(registry));
     let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
