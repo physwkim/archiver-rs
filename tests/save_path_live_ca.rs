@@ -1295,6 +1295,8 @@ async fn a_lost_circuit_is_a_disconnect() {
     let c = counters(&s.mgr, PV);
     assert_eq!(c.disconnect_count, 1, "{c:?}");
     let lost = c.last_disconnect_unix_secs.expect("time of the loss");
+    // A loss regained within its second is not reported, as in Java.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     let ioc_t1 = ioc_t0 + Duration::from_secs(10);
     s.serve(PV, reading(2.0, ioc_t1, 0, 0));

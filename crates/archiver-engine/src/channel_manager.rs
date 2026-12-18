@@ -3632,10 +3632,15 @@ mod overflow_slot_tests {
 }
 
 /// Java `PVMetrics.addConnectionLostRegainedFields`: only the first
-/// sample of a generation carries `startup`.
+/// sample of a generation carries `startup`, and a loss regained within
+/// its second is not reported.
 fn attach_cnx_lost_headers(sample: &mut ArchiverSample, first: FirstAfterConnect, now_secs: i64) {
-    let (FirstAfterConnect::Startup { lost_secs } | FirstAfterConnect::Regained { lost_secs }) =
-        first;
+    let lost_secs = match first {
+        FirstAfterConnect::Regained { lost_secs } if lost_secs == now_secs => return,
+        FirstAfterConnect::Startup { lost_secs } | FirstAfterConnect::Regained { lost_secs } => {
+            lost_secs
+        }
+    };
     sample
         .field_values
         .push(("cnxlostepsecs".to_string(), lost_secs.to_string()));
@@ -6418,6 +6423,20 @@ mod connect_mark_tests {
             .filter(|(k, _)| k != "cnxregainedepsecs")
             .map(|(k, v)| format!("{k}={v}"))
             .collect()
+    }
+
+    /// A loss regained within its second is not reported, as in Java; a
+    /// startup always is.
+    #[test]
+    fn a_loss_regained_within_its_second_is_not_reported() {
+        let fields = |first, now_secs| {
+            let mut sample = ArchiverSample::new(at(0), ArchiverValue::ScalarDouble(1.0));
+            attach_cnx_lost_headers(&mut sample, first, now_secs);
+            sample.field_values.len()
+        };
+        assert_eq!(fields(FirstAfterConnect::Regained { lost_secs: 5 }, 5), 0);
+        assert_eq!(fields(FirstAfterConnect::Regained { lost_secs: 5 }, 6), 2);
+        assert_eq!(fields(FirstAfterConnect::Startup { lost_secs: 5 }, 5), 3);
     }
 
     /// A value already stored that comes again leaves the connect to the

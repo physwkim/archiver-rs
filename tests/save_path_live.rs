@@ -351,6 +351,8 @@ async fn reconnect_case(name: &'static str, mode: SampleMode, fields: &[&str]) {
     let c = live.counters();
     assert_eq!(c.disconnect_count, 1, "{c:?}");
     let lost = c.last_disconnect_unix_secs.expect("time of the loss");
+    // A loss regained within its second is not reported, as in Java.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     let ioc_t1 = ioc_t0 + Duration::from_secs(10);
     live.pv.open(nt_desc(), nt_double(100.0, ioc_t1)).unwrap();
