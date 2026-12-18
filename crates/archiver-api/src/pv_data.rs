@@ -610,35 +610,45 @@ const DRAIN_BATCH_SIZE: usize = 256;
 /// Batches the store may read ahead of the client; past them it waits.
 const DRAIN_QUEUE_BATCHES: usize = 64;
 
+fn retrieval_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS)
+}
+
 /// Iterate an EventStream, sending batches of samples through the channel:
 /// those [`Leading`] lets out. Runs synchronously (EventStream::next_event
-/// is sync) inside spawn_blocking. Terminates if the deadline is exceeded
-/// to prevent thread-pool starvation.
+/// is sync) inside spawn_blocking. Ends at the deadline, reading or
+/// waiting on the client, so it cannot hold a blocking thread longer.
 fn drain_stream(
     mut stream: Box<dyn EventStream>,
     start: SystemTime,
     limit: Option<usize>,
     tx: tokio::sync::mpsc::Sender<Vec<ArchiverSample>>,
+    deadline: tokio::time::Instant,
 ) {
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS);
+    let runtime = tokio::runtime::Handle::current();
+    // A client that stops reading holds this thread only until the
+    // deadline; `Err` once the answer ends.
+    let send = |batch| match runtime.block_on(tokio::time::timeout_at(deadline, tx.send(batch))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(()),
+        Err(_) => {
+            tracing::warn!("Retrieval deadline exceeded waiting on the client, ending response");
+            Err(())
+        }
+    };
     let mut count = 0usize;
     let mut batch = Vec::with_capacity(DRAIN_BATCH_SIZE);
     let mut leading = Leading::new(start);
-    // Whether the answer goes on: not once the client is gone (`Err`) or
-    // `limit` samples went out.
+    // Whether the answer goes on: not once it ended (`Err`) or `limit`
+    // samples went out.
     let push = |sample, batch: &mut Vec<ArchiverSample>, count: &mut usize| {
         batch.push(sample);
         *count += 1;
-        if batch.len() >= DRAIN_BATCH_SIZE
-            && tx
-                .blocking_send(std::mem::replace(
-                    batch,
-                    Vec::with_capacity(DRAIN_BATCH_SIZE),
-                ))
-                .is_err()
-        {
-            return Err(());
+        if batch.len() >= DRAIN_BATCH_SIZE {
+            send(std::mem::replace(
+                batch,
+                Vec::with_capacity(DRAIN_BATCH_SIZE),
+            ))?;
         }
         Ok(limit.is_none_or(|max| *count < max))
     };
@@ -663,7 +673,7 @@ fn drain_stream(
             }
         }
         // Check deadline every 10k samples to avoid excessive clock reads.
-        if count.is_multiple_of(10_000) && std::time::Instant::now() > deadline {
+        if count.is_multiple_of(10_000) && tokio::time::Instant::now() > deadline {
             tracing::warn!(count, "Retrieval deadline exceeded, truncating response");
             break;
         }
@@ -676,7 +686,7 @@ fn drain_stream(
 
     // Send remaining samples.
     if !batch.is_empty() {
-        let _ = tx.blocking_send(batch);
+        let _ = send(batch);
     }
 }
 
@@ -746,7 +756,7 @@ async fn get_data_json(
         // Drain the EventStream in batches via a blocking task.
         let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, limit, sample_tx);
+            drain_stream(stream, start, limit, sample_tx, retrieval_deadline());
         });
 
         // Serialize batches of samples into a single String chunk to reduce
@@ -819,7 +829,7 @@ async fn get_data_csv(
     tokio::spawn(async move {
         let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, limit, sample_tx);
+            drain_stream(stream, start, limit, sample_tx, retrieval_deadline());
         });
 
         let mut buf = String::with_capacity(32 * 1024);
@@ -950,7 +960,7 @@ async fn get_data_raw(
     tokio::spawn(async move {
         let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
         tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, limit, sample_tx);
+            drain_stream(stream, start, limit, sample_tx, retrieval_deadline());
         });
 
         let mut last_header = None;
@@ -974,4 +984,47 @@ async fn get_data_raw(
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         .into_response()
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use archiver_core::types::{ArchDbType, ArchiverValue, EventStreamDesc};
+
+    struct Endless(EventStreamDesc);
+
+    impl EventStream for Endless {
+        fn description(&self) -> &EventStreamDesc {
+            &self.0
+        }
+
+        fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+            Ok(Some(ArchiverSample::new(
+                SystemTime::now(),
+                ArchiverValue::ScalarDouble(1.0),
+            )))
+        }
+    }
+
+    /// A client that stops reading holds the drain only until the
+    /// deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_stops_reading_ends_the_drain_at_the_deadline() {
+        let (tx, _unread) = tokio::sync::mpsc::channel(1);
+        let stream = Box::new(Endless(EventStreamDesc {
+            pv_name: "DRAIN:PV".to_string(),
+            db_type: ArchDbType::ScalarDouble,
+            year: 2024,
+            element_count: Some(1),
+            headers: Vec::new(),
+        }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        let drain = tokio::task::spawn_blocking(move || {
+            drain_stream(stream, SystemTime::UNIX_EPOCH, None, tx, deadline)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .expect("the drain ended at its deadline")
+            .unwrap();
+    }
 }
