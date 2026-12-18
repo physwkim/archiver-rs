@@ -349,6 +349,10 @@ async fn app_over(storage: Arc<dyn StoragePlugin>, pv: &str) -> axum::Router {
     registry
         .register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
         .unwrap();
+    app_with(storage, registry).await
+}
+
+async fn app_with(storage: Arc<dyn StoragePlugin>, registry: Arc<PvRegistry>) -> axum::Router {
     let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let repo = Arc::new(RegistryRepository::new(registry));
     let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
@@ -407,6 +411,59 @@ async fn get_json(app: &axum::Router, uri: &str) -> Vec<serde_json::Value> {
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_to_json(resp.into_body()).await;
     json[0]["data"].as_array().unwrap().clone()
+}
+
+/// `PV.FIELD` of a PV archiving FIELD answers the field's values, each
+/// as a sample of the PV's type, by the PV's name or an alias of it, as
+/// Java's ExtraFieldsPostProcessor answers it.
+#[tokio::test]
+async fn test_get_data_of_a_field_answers_its_archived_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    for (s, hihi) in [(1, Some("5")), (2, None), (3, Some("7.5"))] {
+        let mut sample =
+            ArchiverSample::new(on_day(10, 0, s), ArchiverValue::ScalarDouble(s as f64));
+        sample.severity = s as i32;
+        if let Some(hihi) = hihi {
+            sample.field_values = vec![("HIHI".to_string(), hihi.to_string())];
+        }
+        storage
+            .append_event("F:PV", ArchDbType::ScalarDouble, &sample)
+            .await
+            .unwrap();
+    }
+    storage.flush_writes().await.unwrap();
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv("F:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    registry
+        .update_archive_fields("F:PV", &["HIHI".to_string()])
+        .unwrap();
+    registry.add_alias("F:Alias", "F:PV").unwrap();
+    let app = app_with(storage, registry).await;
+
+    let range = format!(
+        "from={}&to={}",
+        to_rfc3339(on_day(10, 0, 0)),
+        to_rfc3339(on_day(10, 1, 0))
+    );
+    for pv in ["F:PV.HIHI", "F:Alias.HIHI"] {
+        let data = get_json(
+            &app,
+            &format!("/retrieval/data/getData.json?pv={pv}&{range}"),
+        )
+        .await;
+        let got: Vec<(f64, i64)> = data
+            .iter()
+            .map(|s| (s["val"].as_f64().unwrap(), s["severity"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, [(5.0, 1), (7.5, 3)], "{pv}");
+    }
 }
 
 /// A sample's field values come in its `fields`, as Java's JSONResponse

@@ -34,13 +34,15 @@ use epics_rs::pva::server_native::{
     PvaServer, PvaServerConfig, SharedPV, SharedSource, run_pva_server,
 };
 
-use archiver_core::retrieval::query::{Leading, requested_post_processor, sample_at};
-use archiver_core::retrieval::time::{instant_or, request_window};
+use archiver_core::retrieval::query::{Leading, sample_at};
+use archiver_core::retrieval::time::instant_or;
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, epoch_parts};
 
 use crate::FailoverState;
-use crate::pv_data::requested_pv;
+use crate::pv_data::{
+    GetDataParams, RetrievalParams, parse_retrieval_params, read_request, resolve_requested,
+};
 use crate::services::traits::PvQueryRepository;
 
 /// Maximum samples a single PVA RPC call may return.
@@ -180,23 +182,23 @@ fn run_get_data_rpc(
     failover: Option<&FailoverState>,
     req: PvField,
 ) -> Result<(FieldDesc, PvField), String> {
-    let pv_in = query_string_field(&req, "pv");
-    let from = query_string_field(&req, "from");
-    let to = query_string_field(&req, "to");
-
-    if pv_in.is_empty() {
+    let field = |name| Some(query_string_field(&req, name));
+    let params = GetDataParams {
+        pv: query_string_field(&req, "pv"),
+        from: field("from"),
+        to: field("to"),
+        limit: None,
+        usereduced: field("usereduced"),
+        pp: field("pp"),
+    };
+    if params.pv.is_empty() {
         return Err("pv field is required".to_string());
     }
-    let (pv_in, pp) = requested_pv(&pv_in, Some(&query_string_field(&req, "pp")))?;
-    let canonical = canonical_name(pv_query, &pv_in);
+    // Read as the HTTP getData reads it, as Java's PvaGetPVData does.
+    let (mut rp, post) = parse_retrieval_params(&params)?;
+    resolve_requested(pv_query, &mut rp);
 
-    let (start, end) = request_window(Some(&from), Some(&to))?;
-
-    let usereduced = query_string_field(&req, "usereduced");
-    let post = requested_post_processor(pp.as_deref(), Some(&usereduced), start, end)?;
-
-    let samples = collect_samples(storage, failover, &canonical, start, end, post)
-        .map_err(|e| format!("{e}"))?;
+    let samples = collect_samples(storage, failover, &rp, post).map_err(|e| format!("{e}"))?;
     Ok((response_table().build(), build_table_value(&samples)))
 }
 
@@ -238,17 +240,15 @@ fn canonical_name(pv_query: &dyn PvQueryRepository, pv: &str) -> String {
 fn collect_samples(
     storage: &Arc<dyn StoragePlugin>,
     failover: Option<&FailoverState>,
-    pv: &str,
-    start: SystemTime,
-    end: SystemTime,
+    rp: &RetrievalParams,
     post: Option<Box<dyn archiver_core::storage::traits::PostProcessor>>,
 ) -> anyhow::Result<Vec<ArchiverSample>> {
+    let pv = rp.pv_name.as_str();
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async move {
-            let mut stream =
-                crate::pv_data::read_pv(storage.as_ref(), failover, pv, start, end, post).await?;
+            let mut stream = read_request(storage.as_ref(), failover, rp, post).await?;
             let mut out = Vec::new();
-            let mut leading = Leading::before(start);
+            let mut leading = Leading::before(rp.start);
             // A stream that fails ends the answer with what it gave, as
             // Java's PvaGetPVData and the HTTP drain end it.
             'stream: loop {
@@ -385,6 +385,102 @@ mod tests {
         assert_eq!(struct_id, "epics:nt/NTTable:1.0");
         // labels + value + descriptor + alarm + timeStamp = 5
         assert_eq!(fields.len(), 5);
+    }
+
+    /// The value column `getData` answers for `query`.
+    fn values_answered(
+        storage: &Arc<dyn StoragePlugin>,
+        pv_query: &dyn PvQueryRepository,
+        query: &[(&str, String)],
+    ) -> Result<Vec<f64>, String> {
+        let mut q = PvStructure::new("");
+        for (name, value) in query {
+            q.fields.push((
+                (*name).into(),
+                PvField::Scalar(ScalarValue::String(value.clone().into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        let (_, value) = run_get_data_rpc(storage, pv_query, None, PvField::Structure(root))?;
+        let PvField::Structure(resp) = value else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(table))) =
+            resp.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let Some((_, PvField::ScalarArray(column))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value column");
+        };
+        Ok(column
+            .iter()
+            .map(|v| match v {
+                ScalarValue::Double(v) => *v,
+                other => panic!("{other:?}"),
+            })
+            .collect())
+    }
+
+    /// `getData` of `PV.FIELD` answers the field the PV archives, as the
+    /// HTTP getData and Java's PvaGetPVData answer it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_field_answers_its_archived_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for (offset, hihi) in [(10i64, Some("5")), (20, None), (30, Some("7.5"))] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let mut sample =
+                ArchiverSample::new(ts.into(), ArchiverValue::ScalarDouble(offset as f64));
+            if let Some(hihi) = hihi {
+                sample.field_values = vec![("HIHI".to_string(), hihi.to_string())];
+            }
+            storage
+                .append_event_with_meta(
+                    "F:PV",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("F:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        registry
+            .update_archive_fields("F:PV", &["HIHI".to_string()])
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            &[
+                ("pv", "F:PV.HIHI".to_string()),
+                ("from", year_start.to_rfc3339()),
+                (
+                    "to",
+                    (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(values, [5.0, 7.5]);
     }
 
     /// `getData` populates the columns from real samples.

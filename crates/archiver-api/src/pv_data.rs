@@ -15,6 +15,7 @@ use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch
 
 use crate::AppState;
 use crate::errors::ApiError;
+use crate::services::traits::PvQueryRepository;
 
 /// Maximum number of samples a single retrieval request can return.
 const MAX_RETRIEVAL_LIMIT: usize = 1_000_000;
@@ -277,15 +278,15 @@ async fn get_data_at_time(
 use crate::value_json::archiver_value_to_json_v4;
 
 #[derive(Debug, Deserialize)]
-struct GetDataParams {
-    pv: String,
-    from: Option<String>,
-    to: Option<String>,
-    limit: Option<usize>,
+pub(crate) struct GetDataParams {
+    pub(crate) pv: String,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    pub(crate) limit: Option<usize>,
     /// When "true", applies TwoWeekRaw policy (raw for last 2 weeks,
     /// sparsified for older data). Compatible with Java Archiver Appliance.
-    usereduced: Option<String>,
-    pp: Option<String>,
+    pub(crate) usereduced: Option<String>,
+    pub(crate) pp: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -313,7 +314,7 @@ struct JsonSample {
 /// The PV and post-processor a retrieval request names, read as Java's
 /// DataRetrievalServlet and PvaGetPVData read them: `fn(PV,arg...)`
 /// names `fn_arg...` in place of `pp`.
-pub(crate) fn requested_pv(pv: &str, pp: Option<&str>) -> Result<(String, Option<String>), String> {
+fn requested_pv(pv: &str, pp: Option<&str>) -> Result<(String, Option<String>), String> {
     if !pv.contains('(') {
         let pp = pp.filter(|pp| !pp.trim().is_empty());
         return Ok((pv.to_string(), pp.map(str::to_string)));
@@ -333,25 +334,115 @@ pub(crate) fn requested_pv(pv: &str, pp: Option<&str>) -> Result<(String, Option
 }
 
 /// Parsed retrieval parameters shared across all getData endpoints.
-struct RetrievalParams {
+pub(crate) struct RetrievalParams {
     /// Canonical (alias-resolved) name used for storage / cluster lookup.
-    pv_name: String,
+    pub(crate) pv_name: String,
     /// Original name as the client sent it. Echoed in `meta.name` so
     /// callers that match request → response by name still succeed
     /// when querying via an alias (Java parity, d54fbdc6 / 6ac139d0).
     requested_name: String,
-    start: SystemTime,
+    pub(crate) start: SystemTime,
     end: SystemTime,
     limit: Option<usize>,
+    /// The archived field of `pv_name` to answer with, for a request of
+    /// `PV.FIELD`.
+    field: Option<String>,
 }
 
-/// If the requested PV is an alias, return its target. Falls back to the input
-/// on errors so proxying can still route to a peer that may know the name.
-fn resolve_alias(state: &AppState, name: &str) -> String {
-    state
-        .pv_query
-        .canonical_name(name)
-        .unwrap_or_else(|_| name.to_string())
+/// `name` split into its PV and a field other than VAL, by Java's
+/// `PVNames.channelNamePattern`.
+fn field_of(name: &str) -> Option<(&str, &str)> {
+    let (pv, field) = name.split_once('.')?;
+    let mut chars = field.chars();
+    let starts = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (starts && rest && field != "VAL").then_some((pv, field))
+}
+
+/// Point `rp` at the PV here it names, and the archived field of it to
+/// answer with, in the order Java's `PVNames.determineAppropriatePVTypeInfo`
+/// tries them; false when no PV here has the name.
+pub(crate) fn resolve_requested(
+    pv_query: &dyn PvQueryRepository,
+    rp: &mut RetrievalParams,
+) -> bool {
+    let Some((pv, field)) = requested_here(pv_query, &rp.pv_name) else {
+        return false;
+    };
+    rp.pv_name = pv;
+    rp.field = field;
+    true
+}
+
+fn requested_here(
+    pv_query: &dyn PvQueryRepository,
+    name: &str,
+) -> Option<(String, Option<String>)> {
+    let row = |pv: &str| pv_query.get_pv(pv).ok().flatten();
+    let real = |pv: &str| row(pv).filter(|r| r.alias_for.is_none());
+    let aliased = |pv: &str| row(pv).and_then(|r| r.alias_for).and_then(|t| real(&t));
+    let Some((pv, field)) = field_of(name) else {
+        return real(name)
+            .or_else(|| aliased(name))
+            .map(|r| (r.pv_name, None));
+    };
+    let archives =
+        |r: &archiver_core::registry::PvRecord| r.archive_fields.iter().any(|f| f == field);
+    let with_field = |r: archiver_core::registry::PvRecord| (r.pv_name, Some(field.to_string()));
+    real(pv)
+        .filter(archives)
+        .map(with_field)
+        .or_else(|| real(name).map(|r| (r.pv_name, None)))
+        .or_else(|| aliased(pv).filter(archives).map(with_field))
+        .or_else(|| aliased(name).map(|r| (r.pv_name, None)))
+}
+
+/// Point `rp` at the PV here it names, or answer it from the peer that
+/// archives it.
+async fn locate(
+    state: &AppState,
+    rp: &mut RetrievalParams,
+    path: &str,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Option<Response> {
+    if resolve_requested(state.pv_query.as_ref(), rp) {
+        return None;
+    }
+    // The peer resolves the field itself; it is found by its PV.
+    let routed = field_of(&rp.pv_name).map_or(rp.pv_name.as_str(), |(pv, _)| pv);
+    try_cluster_proxy(state, routed, path, headers, uri).await
+}
+
+/// The values of `field` that `inner`'s samples carry, as samples of the
+/// PV's type: Java's `ExtraFieldsPostProcessor`.
+struct FieldValues {
+    inner: Box<dyn EventStream>,
+    field: String,
+}
+
+impl EventStream for FieldValues {
+    fn description(&self) -> &EventStreamDesc {
+        self.inner.description()
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+        while let Some(sample) = self.inner.next_event()? {
+            let Some((_, text)) = sample.field_values.iter().find(|(f, _)| *f == self.field) else {
+                continue;
+            };
+            let db_type = self.inner.description().db_type;
+            let value = ArchiverValue::ScalarString(text.clone()).convert_to(db_type)?;
+            return Ok(Some(ArchiverSample {
+                severity: sample.severity,
+                status: sample.status,
+                ..ArchiverSample::new(sample.timestamp, value)
+            }));
+        }
+        Ok(None)
+    }
 }
 
 /// Build the EventStream for a retrieval request, applying failover merge if
@@ -368,22 +459,33 @@ async fn build_retrieval_stream(
         .failover
         .as_deref()
         .filter(|_| !headers.contains_key("X-Archiver-Failover"));
-    read_pv(
-        state.storage.as_ref(),
-        failover,
-        &rp.pv_name,
-        rp.start,
-        rp.end,
-        post,
-    )
-    .await
+    read_request(state.storage.as_ref(), failover, rp, post).await
+}
+
+/// The samples that answer `rp`, merged with each `failover` peer's.
+pub(crate) async fn read_request(
+    storage: &dyn archiver_core::storage::traits::StoragePlugin,
+    failover: Option<&crate::FailoverState>,
+    rp: &RetrievalParams,
+    post: Option<Box<dyn PostProcessor>>,
+) -> anyhow::Result<Box<dyn EventStream>> {
+    // A field's values replace any post-processor named, as in Java.
+    let post = if rp.field.is_some() { None } else { post };
+    let stream = read_pv(storage, failover, &rp.pv_name, rp.start, rp.end, post).await?;
+    Ok(match &rp.field {
+        Some(field) => Box::new(FieldValues {
+            inner: stream,
+            field: field.clone(),
+        }),
+        None => stream,
+    })
 }
 
 /// `pv`'s samples over `[start, end]`, merged with each `failover` peer's.
 /// The post-processor (if any) runs on the merged stream, so peer samples
 /// are summarised together with local ones rather than each side being
 /// summarised independently and then mixed.
-pub(crate) async fn read_pv(
+async fn read_pv(
     storage: &dyn archiver_core::storage::traits::StoragePlugin,
     failover: Option<&crate::FailoverState>,
     pv: &str,
@@ -475,17 +577,14 @@ async fn fetch_peer_raw_stream(
 
 /// Parse and validate common retrieval parameters, and the post-processor
 /// they name; the reason when they are refused.
-fn parse_retrieval_params(
+pub(crate) fn parse_retrieval_params(
     params: &GetDataParams,
-) -> Result<(RetrievalParams, Option<Box<dyn PostProcessor>>), ApiError> {
-    let (pv_name, pp_spec) =
-        requested_pv(&params.pv, params.pp.as_deref()).map_err(ApiError::BadRequest)?;
-    let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())
-        .map_err(ApiError::BadRequest)?;
+) -> Result<(RetrievalParams, Option<Box<dyn PostProcessor>>), String> {
+    let (pv_name, pp_spec) = requested_pv(&params.pv, params.pp.as_deref())?;
+    let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())?;
     let limit = params.limit.map(|limit| limit.min(MAX_RETRIEVAL_LIMIT));
     let post =
-        requested_post_processor(pp_spec.as_deref(), params.usereduced.as_deref(), start, end)
-            .map_err(ApiError::BadRequest)?;
+        requested_post_processor(pp_spec.as_deref(), params.usereduced.as_deref(), start, end)?;
     // Java parity (3f2ea60): strip protocol prefix (`ca://`, `pva://`) and
     // trailing `.VAL` from the lookup name so a Phoebus / CSS request with
     // a protocol-qualified name resolves to the bare-name registry entry.
@@ -498,6 +597,7 @@ fn parse_retrieval_params(
             start,
             end,
             limit,
+            field: None,
         },
         post,
     ))
@@ -750,13 +850,9 @@ async fn get_data_json(
 ) -> Response {
     let (mut rp, post) = match parse_retrieval_params(&params) {
         Ok(parsed) => parsed,
-        Err(e) => return e.into_response(),
+        Err(e) => return ApiError::BadRequest(e).into_response(),
     };
-    rp.pv_name = resolve_alias(&state, &rp.pv_name);
-
-    if let Some(resp) =
-        try_cluster_proxy(&state, &rp.pv_name, "data/getData.json", &headers, &uri).await
-    {
+    if let Some(resp) = locate(&state, &mut rp, "data/getData.json", &headers, &uri).await {
         return resp;
     }
 
@@ -844,13 +940,9 @@ async fn get_data_csv(
 ) -> Response {
     let (mut rp, post) = match parse_retrieval_params(&params) {
         Ok(parsed) => parsed,
-        Err(e) => return e.into_response(),
+        Err(e) => return ApiError::BadRequest(e).into_response(),
     };
-    rp.pv_name = resolve_alias(&state, &rp.pv_name);
-
-    if let Some(resp) =
-        try_cluster_proxy(&state, &rp.pv_name, "data/getData.csv", &headers, &uri).await
-    {
+    if let Some(resp) = locate(&state, &mut rp, "data/getData.csv", &headers, &uri).await {
         return resp;
     }
 
@@ -963,13 +1055,9 @@ async fn get_data_raw(
 ) -> Response {
     let (mut rp, post) = match parse_retrieval_params(&params) {
         Ok(parsed) => parsed,
-        Err(e) => return e.into_response(),
+        Err(e) => return ApiError::BadRequest(e).into_response(),
     };
-    rp.pv_name = resolve_alias(&state, &rp.pv_name);
-
-    if let Some(resp) =
-        try_cluster_proxy(&state, &rp.pv_name, "data/getData.raw", &headers, &uri).await
-    {
+    if let Some(resp) = locate(&state, &mut rp, "data/getData.raw", &headers, &uri).await {
         return resp;
     }
 
