@@ -290,7 +290,10 @@ impl Link {
 
     /// The ticks a scanned PV's held update waits on.
     fn scan_ticks(&self) -> Option<tokio::time::Interval> {
-        let period = self.lock().scan.as_ref()?.scan_period;
+        // A missed tick's next one is set by an unchecked add of the period,
+        // so a period past tokio's far future (30 years) is cut to it.
+        let far = Duration::from_secs(86_400 * 365 * 30);
+        let period = self.lock().scan.as_ref()?.scan_period.min(far);
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Some(interval)
@@ -586,6 +589,20 @@ mod scan_gate_tests {
         .expect("a period after the released one");
         assert!(tick.join().unwrap().is_some());
         assert_eq!(*queue.lock().unwrap(), vec![ioc(0.001), ioc(1.0)]);
+    }
+
+    /// A scan period a `Duration` holds runs, however long: Java takes
+    /// any.
+    #[tokio::test(start_paused = true)]
+    async fn the_longest_scan_period_ticks() {
+        let scan = archiver_core::registry::SampleMode::scan(1e19).unwrap();
+        let link = Link::new(Arc::new(PvCounters::default()), scan.scan_period());
+        let mut ticks = link.scan_ticks().unwrap();
+        // Asked late: the next tick is set from a missed one.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ticks.tick().await;
+        let next = tokio::time::timeout(Duration::from_secs(3600), ticks.tick()).await;
+        assert!(next.is_err());
     }
 
     #[test]
