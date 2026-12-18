@@ -1298,8 +1298,8 @@ impl ChannelManager {
         {
             Ok(()) => Ok(Archived::Started),
             Err(e) if e.is::<AlreadyArchiving>() => Ok(Archived::AlreadySubmitted),
-            // Java's archive workflow is for a PV it holds no record of; a
-            // re-archive of a known one fails as it did.
+            // Java's archive workflow is for a PV it holds no record of;
+            // one registered while this request connected is not kept.
             Err(e) if e.is::<NotConnected>() && self.registry.get_pv(pv_name)?.is_none() => {
                 let requested_at = self
                     .registry
@@ -1367,10 +1367,12 @@ impl ChannelManager {
         let _g = pending
             .until_aborted(pv_name, self.lock_op(pv_name))
             .await?;
-        if self.channels.contains_key(pv_name) {
+        // Java answers a PV it holds a record of "Already submitted",
+        // paused or not (ArchivePVAction.java:277-300).
+        if self.channels.contains_key(pv_name) || self.registry.get_pv(pv_name)?.is_some() {
             return Err(AlreadyArchiving::error(pv_name));
         }
-        let protocol = protocol.or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
+        let protocol = protocol.protocol();
 
         match protocol {
             Protocol::Ca => self.archive_pv_inner(pv_name, requested, pending).await,
@@ -1392,7 +1394,7 @@ impl ChannelManager {
         self.tasks.spawn(async move {
             let _claim = claim;
             let pv = request.pv_name.as_str();
-            let protocol = request.protocol.or_stored(None);
+            let protocol = request.protocol.protocol();
             // From this start, not the stored request's: Java's workflow
             // restarts its clock (`metaInfoRequestedSubmitted`) on a restart.
             let give_up = tokio::time::sleep(ARCHIVE_GIVE_UP);

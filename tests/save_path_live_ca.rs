@@ -1624,8 +1624,9 @@ async fn a_resumed_request_gets_a_new_day() {
     server_task.abort();
 }
 
-/// A re-archive of a PV the registry holds is not kept when the PV does
-/// not connect: Java's archive workflow is only for a PV it does not know.
+/// A re-archive of a PV the registry holds is already submitted, before
+/// any connect, and not kept: Java's archive workflow is only for a PV it
+/// does not know (ArchivePVAction.java:277-300).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rearchive_of_a_known_pv_that_does_not_connect_is_not_kept() {
     const PV: &str = "SMOKE:CA:KNOWN";
@@ -1639,7 +1640,7 @@ async fn a_rearchive_of_a_known_pv_that_does_not_connect_is_not_kept() {
         )
         .unwrap();
     s.registry.set_status(MISSING_PV, PvStatus::Paused).unwrap();
-    let err = s
+    let again = s
         .mgr
         .archive_pv(
             MISSING_PV,
@@ -1647,9 +1648,8 @@ async fn a_rearchive_of_a_known_pv_that_does_not_connect_is_not_kept() {
             Protocol::Ca,
         )
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("connect"), "{err}");
+        .unwrap();
+    assert_eq!(again, Archived::AlreadySubmitted);
     assert!(s.registry.archive_requests().unwrap().is_empty());
     assert!(
         !s.mgr

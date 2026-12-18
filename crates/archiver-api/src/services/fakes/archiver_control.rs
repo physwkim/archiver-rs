@@ -143,7 +143,7 @@ impl ArchiverCommand for FakeArchiverControl {
         protocol: RequestedProtocol,
     ) -> anyhow::Result<Archived> {
         let mut state = self.state.lock().unwrap();
-        if state.kept.contains(pv) || (state.archived.contains(pv) && !state.paused.contains(pv)) {
+        if state.kept.contains(pv) || state.archived.contains(pv) {
             return Ok(Archived::AlreadySubmitted);
         }
         state

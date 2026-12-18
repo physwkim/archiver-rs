@@ -11,7 +11,9 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use archiver_core::registry::{Protocol, PvRegistry, PvStatus, RequestedSampling, SampleMode};
+use archiver_core::registry::{
+    Archived, Protocol, PvRegistry, PvStatus, RequestedSampling, SampleMode,
+};
 use archiver_core::retrieval::query::query_data;
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
@@ -664,9 +666,11 @@ async fn a_field_added_to_a_running_pva_pv_is_read_from_its_structure() {
     live.shutdown().await;
 }
 
-/// Re-archiving a paused PVA PV by its bare name keeps it on PVA.
+/// Re-archiving a paused PVA PV by its bare name is already submitted,
+/// as Java answers it (ArchivePVAction.java:277-300): it stays paused,
+/// on PVA.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bare_rearchive_of_a_paused_pva_pv_stays_on_pva() {
+async fn a_bare_rearchive_of_a_paused_pva_pv_is_already_submitted() {
     const PV: &str = "SMOKE:PVA:REARCHIVE";
     let t0 = SystemTime::now();
     let live = Live::start(PV, nt_double(1.0, t0)).await;
@@ -678,7 +682,8 @@ async fn a_bare_rearchive_of_a_paused_pva_pv_stays_on_pva() {
     live.mgr.pause_pv(PV).await.unwrap();
 
     let (protocol, name) = archiver_core::registry::parse_pv_with_protocol(PV);
-    live.mgr
+    let again = live
+        .mgr
         .archive_pv(
             name,
             &RequestedSampling::Explicit(SampleMode::Monitor),
@@ -686,16 +691,11 @@ async fn a_bare_rearchive_of_a_paused_pva_pv_stays_on_pva() {
         )
         .await
         .unwrap();
+    assert_eq!(again, Archived::AlreadySubmitted);
     let rec = live.registry.get_pv(PV).unwrap().unwrap();
     assert_eq!(rec.protocol, Protocol::Pva);
-    assert_eq!(rec.status, PvStatus::Active);
-    live.wait_connected(true, Duration::from_secs(10)).await;
-    let heard = live
-        .counters()
-        .last_event_unix_secs
-        .expect("an update was heard");
-    let t0_secs = t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
-    assert!(heard >= t0_secs, "{heard} < {t0_secs}");
+    assert_eq!(rec.status, PvStatus::Paused);
+    assert!(live.mgr.get_connection_info(PV).is_none());
 
     live.shutdown().await;
 }

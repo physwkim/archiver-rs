@@ -60,8 +60,8 @@ pub fn normalize_pv_name(name: &str) -> &str {
     name.strip_suffix(".VAL").unwrap_or(name)
 }
 
-/// The protocol an archive request asked for. A bare name names none:
-/// a PV already in the registry keeps its own, a new one uses CA.
+/// The protocol an archive request asked for. A bare name names none,
+/// and is archived over CA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestedProtocol {
     Named(Protocol),
@@ -69,11 +69,11 @@ pub enum RequestedProtocol {
 }
 
 impl RequestedProtocol {
-    /// The protocol to archive with, given the one the PV's record has.
-    pub fn or_stored(self, stored: Option<Protocol>) -> Protocol {
+    /// The protocol to archive with.
+    pub fn protocol(self) -> Protocol {
         match self {
             Self::Named(p) => p,
-            Self::Unnamed => stored.unwrap_or_default(),
+            Self::Unnamed => Protocol::default(),
         }
     }
 }
@@ -1258,17 +1258,16 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn a_bare_name_leaves_the_protocol_to_the_record() {
+    fn a_bare_name_is_archived_over_ca() {
         let (p, name) = parse_pv_with_protocol("PV:A.VAL");
         assert_eq!((p, name), (RequestedProtocol::Unnamed, "PV:A"));
-        assert_eq!(p.or_stored(Some(Protocol::Pva)), Protocol::Pva);
-        assert_eq!(p.or_stored(None), Protocol::Ca);
+        assert_eq!(p.protocol(), Protocol::Ca);
         let (p, name) = parse_pv_with_protocol("ca://PV:A");
         assert_eq!(name, "PV:A");
-        assert_eq!(p.or_stored(Some(Protocol::Pva)), Protocol::Ca);
+        assert_eq!(p.protocol(), Protocol::Ca);
         let (p, name) = parse_pv_with_protocol("pva://PV:A.VAL");
         assert_eq!(name, "PV:A");
-        assert_eq!(p.or_stored(None), Protocol::Pva);
+        assert_eq!(p.protocol(), Protocol::Pva);
     }
 
     /// Re-registering an existing PV updates only the columns
