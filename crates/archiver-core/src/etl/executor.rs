@@ -180,37 +180,7 @@ impl EtlExecutor {
     /// files are never inferred from the tier's tree and one PV's failure
     /// does not stop the others.
     async fn run_once(&self, now: SystemTime) -> anyhow::Result<()> {
-        // Operator-controlled bypass (Java's SKIP_<NAME>_FOR_ETL named flag,
-        // adc5889a). Set during e.g. an OS migration to pause writes into a
-        // particular tier without restarting the appliance.
-        if self.dest.named_flags().skip_tier_for_etl(self.dest.name()) {
-            debug!(
-                dest = self.dest.name(),
-                "ETL skipped: SKIP_<DEST>_FOR_ETL flag set"
-            );
-            return Ok(());
-        }
-
-        if !self.source.root_folder().exists() {
-            return Ok(());
-        }
-
-        let Some(registry) = self.pv_registry.as_ref() else {
-            debug!("ETL: no PV registry wired; no PVs to move");
-            return Ok(());
-        };
-        let mut failed = HashMap::new();
-        for record in registry.all_records()? {
-            // Aliases hold no data of their own; a paused PV keeps its
-            // partitions in this tier until it resumes (Java parity 92db337).
-            if record.alias_for.is_some() || record.status == PvStatus::Paused {
-                continue;
-            }
-            if let Err(e) = self.run_pv(&record.pv_name, now).await {
-                warn!(pv = record.pv_name, "ETL failed for PV: {e:#}");
-                failed.insert(record.pv_name, format!("{e:#}"));
-            }
-        }
+        let failed = self.failed_pvs(now).await?;
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         let before = std::mem::take(&mut *failures);
         *failures = failed
@@ -227,6 +197,43 @@ impl EtlExecutor {
             })
             .collect();
         Ok(())
+    }
+
+    /// Run each PV's ETL; the PVs that failed, none when the step does
+    /// not run at all.
+    async fn failed_pvs(&self, now: SystemTime) -> anyhow::Result<HashMap<String, String>> {
+        let mut failed = HashMap::new();
+        // Operator-controlled bypass (Java's SKIP_<NAME>_FOR_ETL named flag,
+        // adc5889a). Set during e.g. an OS migration to pause writes into a
+        // particular tier without restarting the appliance.
+        if self.dest.named_flags().skip_tier_for_etl(self.dest.name()) {
+            debug!(
+                dest = self.dest.name(),
+                "ETL skipped: SKIP_<DEST>_FOR_ETL flag set"
+            );
+            return Ok(failed);
+        }
+
+        if !self.source.root_folder().exists() {
+            return Ok(failed);
+        }
+
+        let Some(registry) = self.pv_registry.as_ref() else {
+            debug!("ETL: no PV registry wired; no PVs to move");
+            return Ok(failed);
+        };
+        for record in registry.all_records()? {
+            // Aliases hold no data of their own; a paused PV keeps its
+            // partitions in this tier until it resumes (Java parity 92db337).
+            if record.alias_for.is_some() || record.status == PvStatus::Paused {
+                continue;
+            }
+            if let Err(e) = self.run_pv(&record.pv_name, now).await {
+                warn!(pv = record.pv_name, "ETL failed for PV: {e:#}");
+                failed.insert(record.pv_name, format!("{e:#}"));
+            }
+        }
+        Ok(failed)
     }
 
     /// One PV's ETL as of `now`: reap its orphan checkpoints, then select
@@ -1501,6 +1508,36 @@ mod tests {
 
         exec.run_once(at(3)).await.unwrap();
         assert!(exec.failures().is_empty());
+    }
+
+    /// A run that moves nothing, its source tier gone, leaves no failure
+    /// of an earlier run standing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_with_no_source_clears_the_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["LOCKED:Pv"]));
+        write_source_partition(&src, "LOCKED:Pv", &[sample_at(BASE_SECS, 1.0)]).await;
+        let locked = tmp.path().join("sts/LOCKED");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + h * 3600);
+        exec.run_once(at(1)).await.unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(exec.failures().len(), 1);
+
+        std::fs::remove_dir_all(tmp.path().join("sts")).unwrap();
+        exec.run_once(at(2)).await.unwrap();
+        assert!(exec.failures().is_empty(), "{:?}", exec.failures());
     }
 
     /// A PV whose ETL cannot progress is reported though no move failed:
