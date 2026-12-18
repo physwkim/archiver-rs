@@ -901,6 +901,35 @@ async fn test_mgmt_requests_refuse_while_a_peer_does_not_answer() {
         let status = json[0]["status"].as_str().unwrap_or_default();
         assert!(status.contains(said), "{uri}: {json}");
     }
+
+    // A name this appliance answers alone is answered, in bulk as alone.
+    local_reg
+        .register_pv(
+            "HERE:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    for pv in ["HERE:PV", "HERE:PV.HIHI"] {
+        let alone = app
+            .clone()
+            .oneshot(get_request(&format!(
+                "/mgmt/bpl/getPVStatus?pv={pv}&cluster=true"
+            )))
+            .await
+            .unwrap();
+        let alone = body_to_json(alone.into_body()).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/getPVStatus?cluster=true")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!([pv]).to_string()))
+            .unwrap();
+        let bulk = body_to_json(app.clone().oneshot(req).await.unwrap().into_body()).await;
+        assert_eq!(alone["status"], "Being archived", "{pv}: {alone}");
+        assert_eq!(bulk[0], alone, "{pv}");
+    }
 }
 
 /// A peer holding a request for every `REQ:` name and archiving every

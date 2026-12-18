@@ -142,23 +142,15 @@ pub async fn get_matching_pvs(
     Ok(axum::Json(pvs))
 }
 
-/// Resolve a single PV's status (Java parity c84c12a — factored out of
-/// `get_pv_status` so the GET (single-PV) and POST (list-of-PVs)
-/// handlers share one code path). The returned `pv_name` always echoes
-/// the user-supplied input so request → response matching by name is
-/// stable across alias resolution.
-async fn resolve_pv_status(
-    state: &AppState,
-    requested: &str,
-    cluster_enabled: bool,
-) -> PvStatusResponse {
+/// The name `requested`'s status is kept under.
+fn status_name(state: &AppState, requested: &str) -> String {
     let canonical = state
         .pv_query
         .canonical_name(requested)
         .unwrap_or_else(|_| requested.to_string());
     // Four-path lookup (Java parity bc6f477): bare PV / alias / field-
     // stripped / alias-of-field.
-    let canonical = match state.pv_query.get_pv(&canonical).ok().flatten() {
+    match state.pv_query.get_pv(&canonical).ok().flatten() {
         Some(_) => canonical,
         None => archiver_core::registry::strip_field_suffix(&canonical)
             .map(|base| {
@@ -168,9 +160,13 @@ async fn resolve_pv_status(
                     .unwrap_or_else(|_| base.to_string())
             })
             .unwrap_or(canonical),
-    };
+    }
+}
 
-    if let Ok(Some(record)) = state.pv_query.get_pv(&canonical) {
+/// `requested`'s status as this appliance alone knows it, under the name
+/// [`status_name`] gives.
+fn local_pv_status(state: &AppState, requested: &str, canonical: &str) -> Option<PvStatusResponse> {
+    if let Ok(Some(record)) = state.pv_query.get_pv(canonical) {
         let status_str = match record.status {
             PvStatus::Active => "Being archived",
             PvStatus::Paused => "Paused",
@@ -185,27 +181,44 @@ async fn resolve_pv_status(
         let last_ts = record
             .last_timestamp
             .map(|ts| chrono::DateTime::<chrono::Utc>::from(ts).to_rfc3339());
-        return PvStatusResponse {
+        return Some(PvStatusResponse {
             pv_name: requested.to_string(),
             status: status_str.to_string(),
             dbr_type: Some(record.dbr_type as i32),
             sample_mode: Some(sample_mode_str),
             element_count: Some(record.element_count),
             last_event_timestamp: last_ts,
-        };
+        });
     }
 
     // Java GetPVStatusAction: a peer probing before it archives the PV
     // takes this as claimed.
-    if state.archiver_query.archive_requested(&canonical) {
-        return PvStatusResponse {
+    if state.archiver_query.archive_requested(canonical) {
+        return Some(PvStatusResponse {
             pv_name: requested.to_string(),
             status: "Initial sampling".to_string(),
             dbr_type: None,
             sample_mode: None,
             element_count: None,
             last_event_timestamp: None,
-        };
+        });
+    }
+    None
+}
+
+/// Resolve a single PV's status (Java parity c84c12a — factored out of
+/// `get_pv_status` so the GET (single-PV) and POST (list-of-PVs)
+/// handlers share one code path). The returned `pv_name` always echoes
+/// the user-supplied input so request → response matching by name is
+/// stable across alias resolution.
+async fn resolve_pv_status(
+    state: &AppState,
+    requested: &str,
+    cluster_enabled: bool,
+) -> PvStatusResponse {
+    let canonical = status_name(state, requested);
+    if let Some(status) = local_pv_status(state, requested, &canonical) {
+        return status;
     }
 
     // Java parity (c2d9f9e): unreachable peer surfaces as "Appliance
@@ -277,11 +290,19 @@ pub async fn get_pv_status_post(
     // proxied dispatch from a peer), group peer-owned PVs by appliance
     // and issue ONE POST per peer instead of N×M HTTP probes.
     let local_pvs = if cluster_enabled && !is_proxied && state.cluster.is_some() {
+        // What this appliance answers alone it answers as a GET would.
+        let mut elsewhere = Vec::new();
+        for pv in pvs {
+            match local_pv_status(&state, &pv, &status_name(&state, &pv)) {
+                Some(status) => out.push(status),
+                None => elsewhere.push(pv),
+            }
+        }
         let super::Routed {
             local,
             remote: by_peer,
             silent,
-        } = super::route_pvs(&state, &pvs, false).await;
+        } = super::route_pvs(&state, &elsewhere, false).await;
         out.extend(silent.into_iter().map(|pv| PvStatusResponse {
             pv_name: pv,
             status: "Appliance Down".to_string(),
