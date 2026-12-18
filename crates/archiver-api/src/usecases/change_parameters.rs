@@ -12,6 +12,12 @@ pub async fn change_parameters(
     sampling_method: Option<&str>,
     sampling_period: Option<f64>,
 ) -> Result<String, ApiError> {
+    // One operation on the PV from the status read to the restart, so a
+    // pause or resume cannot land in between and be undone.
+    let held = archiver_cmd
+        .hold_pvs(&[pv])
+        .await
+        .map_err(ApiError::internal)?;
     let record = match pv_query.get_pv(pv) {
         Ok(Some(r)) => r,
         Ok(None) => return Err(ApiError::NotFound(format!("PV {pv} not found"))),
@@ -35,10 +41,14 @@ pub async fn change_parameters(
     }
 
     if record.status == PvStatus::Active {
-        if let Err(e) = archiver_cmd.pause_pv(pv).await {
-            tracing::warn!(pv, "Failed to pause before parameter change: {e}");
-        }
-        archiver_cmd.resume_pv(pv).await.map_err(|e| {
+        // A stop that failed may still be draining the old task, which a
+        // restart would run beside.
+        archiver_cmd.pause_held_pv(&held, pv).await.map_err(|e| {
+            ApiError::Internal(format!(
+                "Updated parameters but could not stop {pv} to apply them: {e}"
+            ))
+        })?;
+        archiver_cmd.resume_held_pv(&held, pv).await.map_err(|e| {
             ApiError::Internal(format!(
                 "Updated parameters but failed to restart {pv}: {e}"
             ))

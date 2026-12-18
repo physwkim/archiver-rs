@@ -168,6 +168,7 @@ pub trait ArchiverCommand: Send + Sync {
     /// hold drops, but those done through it.
     async fn hold_pvs(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld>;
     async fn pause_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
+    async fn resume_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
     async fn destroy_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
     /// Replace the set of EPICS metadata fields (.HIHI, .LOLO, .EGU, ...)
     /// that the engine samples alongside the main value for `pv`. Persists

@@ -2175,7 +2175,19 @@ impl ChannelManager {
     /// calling resume on an already-active PV is a no-op (returns Ok).
     pub async fn resume_pv(&self, pv_name: &str) -> anyhow::Result<()> {
         let guard = Arc::new(self.lock_op(pv_name).await?);
+        self.resume_pv_under(pv_name, guard).await
+    }
 
+    /// [`Self::resume_pv`] for a PV whose op lock `held` holds.
+    pub async fn resume_pv_held(&self, held: &PvOpsHeld, pv_name: &str) -> anyhow::Result<()> {
+        self.resume_pv_under(pv_name, held.guard(pv_name)?).await
+    }
+
+    async fn resume_pv_under(
+        &self,
+        pv_name: &str,
+        guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> anyhow::Result<()> {
         let record = self
             .registry
             .get_pv(pv_name)?

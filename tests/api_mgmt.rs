@@ -2006,6 +2006,71 @@ async fn test_a_pv_resumed_while_a_change_waits_on_its_files_is_left_unchanged()
     assert_eq!(renamed.status(), StatusCode::NOT_FOUND);
 }
 
+/// A PV paused while changeArchivalParameters waits on its operation
+/// stays paused: the change reads the status once it holds the PV.
+#[tokio::test]
+async fn test_a_pv_paused_while_a_parameter_change_waits_stays_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "SIM:Sine",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_pv("SIM:Sine").unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let channel_mgr = Arc::new(channel_mgr);
+    let repo = Arc::new(RegistryRepository::new(registry.clone()));
+    let archiver = Arc::new(ChannelArchiverControl::new(channel_mgr.clone()));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+
+    let held = channel_mgr.hold_ops(&["SIM:Sine"]).await.unwrap();
+    let request = tokio::spawn(app.oneshot(get_request(
+        "/mgmt/bpl/changeArchivalParameters?pv=SIM:Sine&samplingperiod=2&samplingmethod=SCAN",
+    )));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished(), "answered while the PV was held");
+    channel_mgr.pause_pv_held(&held, "SIM:Sine").await.unwrap();
+    drop(held);
+    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("answered once the PV is free")
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let record = registry.get_pv("SIM:Sine").unwrap().unwrap();
+    assert_eq!(record.status, PvStatus::Paused);
+    assert_eq!(record.sample_mode, SampleMode::Scan { period_secs: 2.0 });
+}
+
 /// Every partition file under `dir`.
 fn pb_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
