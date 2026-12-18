@@ -405,7 +405,7 @@ pub async fn reassign_appliance(
                 .pause_held_pv(&held.ops, &pv)
                 .await
                 .map_err(ApiError::internal)?;
-            let count = migrate_held(
+            let migrated = migrate_held(
                 st.storage.as_ref(),
                 cluster.as_ref(),
                 &peer_url,
@@ -413,7 +413,19 @@ pub async fn reassign_appliance(
                 &record,
                 &aliases,
             )
-            .await?;
+            .await;
+            let count = match migrated {
+                Ok(count) => count,
+                Err(HandOverFailed::Kept(e)) => {
+                    if record.status == PvStatus::Active
+                        && let Err(resume) = st.archiver_cmd.resume_held_pv(&held.ops, &pv).await
+                    {
+                        tracing::error!(pv, "reassign failed ({e}); it stays paused: {resume:#}");
+                    }
+                    return Err(e);
+                }
+                Err(HandOverFailed::Unsettled(e)) => return Err(e),
+            };
             // The peer holds the PV and its aliases now.
             let forgotten = async {
                 for alias in &aliases {
@@ -446,6 +458,14 @@ pub async fn reassign_appliance(
     .into_response()
 }
 
+/// How a hand-over that did not finish left the PV: `Kept` when the
+/// peer took none of it, so it is only here still and archives again as
+/// it did; `Unsettled` when the peer may hold it, so it stays paused here.
+enum HandOverFailed {
+    Kept(ApiError),
+    Unsettled(ApiError),
+}
+
 /// Re-read `pv`'s samples, hand them to the peer at `peer_url`, and
 /// delete them here; the number handed over.
 async fn migrate_held(
@@ -455,12 +475,14 @@ async fn migrate_held(
     pv: &str,
     record: &PvRecord,
     aliases: &[String],
-) -> Result<usize, ApiError> {
+) -> Result<usize, HandOverFailed> {
+    let kept = |e: ApiError| HandOverFailed::Kept(e);
+    let unsettled = |e: ApiError| HandOverFailed::Unsettled(e);
     // What is handed over is what is deleted after.
     let streams = storage
         .read_all_pv_data(pv)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|e| kept(ApiError::internal(e)))?;
 
     let (owned_pv, dbr_type) = (pv.to_string(), record.dbr_type);
     let read = tokio::task::spawn_blocking(move || {
@@ -472,8 +494,8 @@ async fn migrate_held(
     .await;
     let samples_json = match read {
         Ok(Ok(samples)) => samples,
-        Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(ApiError::internal(e)),
+        Ok(Err(e)) => return Err(kept(e)),
+        Err(e) => return Err(kept(ApiError::internal(e))),
     };
 
     let bundle = serde_json::json!({
@@ -505,7 +527,7 @@ async fn migrate_held(
         .await
     {
         Ok(r) => r,
-        Err(e) => return Err(ApiError::bad_gateway(e)),
+        Err(e) => return Err(unsettled(ApiError::bad_gateway(e))),
     };
     let status = resp.status();
     let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
@@ -513,9 +535,9 @@ async fn migrate_held(
         .unwrap_or_default();
     if !status.is_success() {
         let body_str = String::from_utf8_lossy(&body_bytes);
-        return Err(ApiError::bad_gateway(anyhow::anyhow!(
+        return Err(kept(ApiError::bad_gateway(anyhow::anyhow!(
             "peer rejected migration ({status}): {body_str}"
-        )));
+        ))));
     }
     // The delete below leaves the peer's copy the only one: it must hold
     // every sample, which an older peer, skipping what it could not
@@ -524,23 +546,23 @@ async fn migrate_held(
     let answer: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
     let stored = answer["samplesReceived"].as_u64();
     if stored != Some(count as u64) {
-        return Err(ApiError::bad_gateway(anyhow::anyhow!(
-            "peer stored {stored:?} of {count} samples; the source keeps its data"
-        )));
+        return Err(unsettled(ApiError::bad_gateway(anyhow::anyhow!(
+            "peer stored {stored:?} of {count} samples; the source keeps its data, paused"
+        ))));
     }
     // An older peer takes no alias, which would go with the source.
     if !aliases.is_empty() && answer["aliases"] != serde_json::json!(aliases) {
-        return Err(ApiError::bad_gateway(anyhow::anyhow!(
-            "peer took the aliases {} of {aliases:?}; the source keeps its data",
+        return Err(unsettled(ApiError::bad_gateway(anyhow::anyhow!(
+            "peer took the aliases {} of {aliases:?}; the source keeps its data, paused",
             answer["aliases"]
-        )));
+        ))));
     }
     // The row stays with the files: without it nothing could delete them.
     storage.delete_pv_data(pv).await.map_err(|e| {
-        ApiError::internal(format!(
+        unsettled(ApiError::internal(format!(
             "'{pv}' was handed over, but its data here was not deleted ({e:#}); \
              it stays registered here, paused, for deletePV"
-        ))
+        )))
     })?;
     Ok(count)
 }

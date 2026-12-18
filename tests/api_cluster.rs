@@ -1945,7 +1945,50 @@ async fn test_reassign_appliance_keeps_the_data_a_peer_did_not_store() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert!(local_storage.file_path_for("MOVE:Kept", at).exists());
-    assert!(local_reg.get_pv("MOVE:Kept").unwrap().is_some());
+    // The peer holds what it stored: the PV stays paused here.
+    let row = local_reg.get_pv("MOVE:Kept").unwrap().unwrap();
+    assert_eq!(row.status, archiver_core::registry::PvStatus::Paused);
+}
+
+/// A peer that refuses a reassign took none of the PV: it archives here
+/// again as it did, not left paused.
+#[tokio::test]
+async fn test_reassign_appliance_a_peer_refused_resumes_the_pv() {
+    let peer = axum::Router::new().route(
+        "/mgmt/bpl/receivePVMigration",
+        axum::routing::post(|| async {
+            (
+                StatusCode::CONFLICT,
+                "'MOVE:Refused' already exists on this appliance",
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let _peer = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv(
+            "MOVE:Refused",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app =
+        build_cluster_test_app_with(local_reg.clone(), local_storage.clone(), &peer_url, true)
+            .await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Refused&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let row = local_reg.get_pv("MOVE:Refused").unwrap().unwrap();
+    assert_eq!(row.status, archiver_core::registry::PvStatus::Active);
 }
 
 /// A reassigned PV's aliases go with it: the peer has them, this
