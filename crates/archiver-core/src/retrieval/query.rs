@@ -218,8 +218,9 @@ pub fn parse_post_processor(
     start: SystemTime,
     end: SystemTime,
 ) -> Result<Option<Box<dyn PostProcessor>>, String> {
+    // Java reads `split("_")[1]`, the argument before any further one.
     let (name, arg) = match spec.split_once('_') {
-        Some((name, arg)) => match arg.parse::<u64>() {
+        Some((name, args)) => match args.split('_').next().unwrap_or(args).parse::<u64>() {
             Ok(arg) => (name, Some(arg)),
             Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => (name, Some(u64::MAX)),
             Err(_) => return Ok(None),
@@ -464,6 +465,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A post-processor reads its first argument, as Java's
+    /// `split("_")[1]`; any after it are not its.
+    #[test]
+    fn a_post_processor_reads_its_first_argument() {
+        let t = SystemTime::UNIX_EPOCH;
+        let interval = |spec| {
+            parse_post_processor(spec, t, t)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{spec}"))
+                .interval_secs()
+        };
+        assert_eq!(interval("mean_600_7"), 600);
+        assert_eq!(interval("firstSample_60_x"), 60);
+        assert!(parse_post_processor("optimized_1000001_5", t, t).is_err());
     }
 
     /// `optimized` holds its window whole until it is counted: past an
