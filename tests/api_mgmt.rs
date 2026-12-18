@@ -1315,6 +1315,19 @@ async fn test_consolidate_data_for_pv() {
     assert!(body["tiers"].is_array());
 }
 
+/// A target tier the chain does not reach is refused before any file
+/// moves.
+#[tokio::test]
+async fn test_consolidate_data_for_pv_refuses_an_unknown_tier_moving_nothing() {
+    let (app, _locks, dir) = app_with_etl_pv_locks().await;
+    let req = get_request("/mgmt/bpl/consolidateDataForPV?pv=SIM:Sine&storage=xts");
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert!(sts.file_path_for("SIM:Sine", ts).exists());
+}
+
 #[tokio::test]
 async fn test_consolidate_data_for_pv_rejects_unpaused() {
     let (app, _reg, _dir) = build_test_app_with_pvs().await;

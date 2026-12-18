@@ -257,10 +257,28 @@ pub async fn consolidate_data_for_pv(
     // the one whose dest matches the requested tier. The chain is
     // [STS→MTS, MTS→LTS]; consolidating to MTS runs only the first, to LTS
     // runs both.
+    let through = state
+        .etl_chain
+        .iter()
+        .position(|e| e.dest_name().to_ascii_uppercase() == target);
+    let chain = match through {
+        Some(last) => &state.etl_chain[..=last],
+        None if state.etl_chain.is_empty() => &[][..],
+        None => {
+            return ApiError::BadRequest(format!(
+                "unknown target tier '{target}'; expected one of: {}",
+                state
+                    .etl_chain
+                    .iter()
+                    .map(|e| e.dest_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .into_response();
+        }
+    };
     let mut moved: Vec<serde_json::Value> = Vec::new();
-    let mut found_target = false;
-    for executor in &state.etl_chain {
-        let dest_name = executor.dest_name().to_ascii_uppercase();
+    for executor in chain {
         let count = match executor.consolidate_pv(&canonical).await {
             Ok(c) => c,
             Err(e) => return ApiError::internal(e).into_response(),
@@ -270,22 +288,6 @@ pub async fn consolidate_data_for_pv(
             "dest": executor.dest_name(),
             "files_moved": count,
         }));
-        if dest_name == target {
-            found_target = true;
-            break;
-        }
-    }
-    if !found_target && !state.etl_chain.is_empty() {
-        return ApiError::BadRequest(format!(
-            "unknown target tier '{target}'; expected one of: {}",
-            state
-                .etl_chain
-                .iter()
-                .map(|e| e.dest_name())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-        .into_response();
     }
 
     let stores = match state.storage.stores_for_pv(&canonical) {
