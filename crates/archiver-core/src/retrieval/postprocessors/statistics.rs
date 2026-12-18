@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::etl::decimation::bin_of;
 use crate::storage::traits::{EventStream, PostProcessor};
-use crate::types::{ArchDbType, ArchiverSample, ArchiverValue, EventStreamDesc};
+use crate::types::{ArchDbType, ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stat {
@@ -115,9 +115,14 @@ impl PostProcessor for Optimized {
         "optimized"
     }
 
+    /// Java's `(end.getEpochSecond() - start.getEpochSecond()) / N`, from
+    /// 1 up to an `int`'s most.
     fn interval_secs(&self) -> u64 {
-        let range = self.end.duration_since(self.start).unwrap_or_default();
-        range.as_secs().checked_div(self.points).unwrap_or(1).max(1)
+        let secs = |at| epoch_parts(at).map_or(0, |(secs, _)| secs);
+        let range = secs(self.end).saturating_sub(secs(self.start));
+        let points = i64::try_from(self.points).unwrap_or(i64::MAX);
+        let interval = range.checked_div(points).unwrap_or(1);
+        interval.clamp(1, i64::from(i32::MAX)) as u64
     }
 
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
@@ -616,6 +621,20 @@ mod tests {
         assert_eq!(
             optimized(2, sparse).unwrap(),
             [(250.0, 1.0), (750.0, 3.0), (1250.0, 3.0)]
+        );
+    }
+
+    /// `optimized_N`'s bins are Java's: the window's whole epoch seconds cut
+    /// in N, up to an `int`'s most.
+    #[test]
+    fn optimized_bins_are_javas() {
+        let at_millis = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        let pp = Optimized::new(1, at_millis(10_900), at_millis(20_100));
+        assert_eq!(pp.interval_secs(), 10);
+        let century = at(100 * 365 * 86400);
+        assert_eq!(
+            Optimized::new(1, UNIX_EPOCH, century).interval_secs(),
+            i32::MAX as u64
         );
     }
 
