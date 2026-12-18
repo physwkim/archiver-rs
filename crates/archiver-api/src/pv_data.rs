@@ -10,7 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
 use archiver_core::retrieval::time::{instant_or, request_window};
-use archiver_core::storage::traits::EventStream;
+use archiver_core::storage::traits::{EventStream, PostProcessor};
 use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
 
 use crate::AppState;
@@ -323,8 +323,6 @@ struct RetrievalParams {
     /// callers that match request → response by name still succeed
     /// when querying via an alias (Java parity, d54fbdc6 / 6ac139d0).
     requested_name: String,
-    pp_spec: Option<String>,
-    use_reduced: bool,
     start: SystemTime,
     end: SystemTime,
     limit: Option<usize>,
@@ -346,12 +344,11 @@ fn resolve_alias(state: &AppState, name: &str) -> String {
 async fn build_retrieval_stream(
     state: &AppState,
     rp: &RetrievalParams,
+    post: Option<Box<dyn PostProcessor>>,
     headers: &HeaderMap,
 ) -> anyhow::Result<Box<dyn archiver_core::storage::traits::EventStream>> {
     use archiver_core::retrieval::merge::MergedEventStream;
     use archiver_core::retrieval::query::{query_data, up_to};
-
-    let post = resolve_post_processor(rp);
 
     // A peer's own failover fetch is answered from local storage alone;
     // two archivers naming each other as peers would fetch without end.
@@ -438,9 +435,11 @@ async fn fetch_peer_raw_stream(
     Ok(Box::new(reader))
 }
 
-/// Parse and validate common retrieval parameters; the reason when the
-/// window is not one.
-fn parse_retrieval_params(params: &GetDataParams) -> Result<RetrievalParams, ApiError> {
+/// Parse and validate common retrieval parameters, and the post-processor
+/// they name; the reason when they are refused.
+fn parse_retrieval_params(
+    params: &GetDataParams,
+) -> Result<(RetrievalParams, Option<Box<dyn PostProcessor>>), ApiError> {
     let (pv_name, pp_spec) =
         requested_pv(&params.pv, params.pp.as_deref()).map_err(ApiError::BadRequest)?;
     let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())
@@ -450,34 +449,27 @@ fn parse_retrieval_params(params: &GetDataParams) -> Result<RetrievalParams, Api
         .usereduced
         .as_deref()
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    // An explicit post-processor (e.g. `mean_600(PV)`) before usereduced.
+    let post = match pp_spec {
+        Some(spec) => parse_post_processor(&spec, start, end).map_err(ApiError::BadRequest)?,
+        None if use_reduced => Some(Box::new(TwoWeekRawProcessor) as Box<dyn PostProcessor>),
+        None => None,
+    };
     // Java parity (3f2ea60): strip protocol prefix (`ca://`, `pva://`) and
     // trailing `.VAL` from the lookup name so a Phoebus / CSS request with
     // a protocol-qualified name resolves to the bare-name registry entry.
     // The original requested name is preserved for response echo.
     let lookup_name = archiver_core::registry::normalize_pv_name(&pv_name).to_string();
-    Ok(RetrievalParams {
-        requested_name: pv_name,
-        pv_name: lookup_name,
-        pp_spec,
-        use_reduced,
-        start,
-        end,
-        limit,
-    })
-}
-
-/// Resolve the post-processor for a retrieval request.
-/// Priority: explicit PV spec (e.g. `mean_600(PV)`) > usereduced toggle > none.
-fn resolve_post_processor(
-    rp: &RetrievalParams,
-) -> Option<Box<dyn archiver_core::storage::traits::PostProcessor>> {
-    if let Some(ref spec) = rp.pp_spec {
-        return parse_post_processor(spec, rp.start, rp.end);
-    }
-    if rp.use_reduced {
-        return Some(Box::new(TwoWeekRawProcessor));
-    }
-    None
+    Ok((
+        RetrievalParams {
+            requested_name: pv_name,
+            pv_name: lookup_name,
+            start,
+            end,
+            limit,
+        },
+        post,
+    ))
 }
 
 fn sample_to_json(s: &ArchiverSample) -> JsonSample {
@@ -720,8 +712,8 @@ async fn get_data_json(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    let mut rp = match parse_retrieval_params(&params) {
-        Ok(rp) => rp,
+    let (mut rp, post) = match parse_retrieval_params(&params) {
+        Ok(parsed) => parsed,
         Err(e) => return e.into_response(),
     };
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
@@ -732,7 +724,7 @@ async fn get_data_json(
         return resp;
     }
 
-    let stream = match build_retrieval_stream(&state, &rp, &headers).await {
+    let stream = match build_retrieval_stream(&state, &rp, post, &headers).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();
@@ -814,8 +806,8 @@ async fn get_data_csv(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    let mut rp = match parse_retrieval_params(&params) {
-        Ok(rp) => rp,
+    let (mut rp, post) = match parse_retrieval_params(&params) {
+        Ok(parsed) => parsed,
         Err(e) => return e.into_response(),
     };
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
@@ -826,7 +818,7 @@ async fn get_data_csv(
         return resp;
     }
 
-    let stream = match build_retrieval_stream(&state, &rp, &headers).await {
+    let stream = match build_retrieval_stream(&state, &rp, post, &headers).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();
@@ -933,8 +925,8 @@ async fn get_data_raw(
     headers: HeaderMap,
     Query(params): Query<GetDataParams>,
 ) -> Response {
-    let mut rp = match parse_retrieval_params(&params) {
-        Ok(rp) => rp,
+    let (mut rp, post) = match parse_retrieval_params(&params) {
+        Ok(parsed) => parsed,
         Err(e) => return e.into_response(),
     };
     rp.pv_name = resolve_alias(&state, &rp.pv_name);
@@ -945,7 +937,7 @@ async fn get_data_raw(
         return resp;
     }
 
-    let stream = match build_retrieval_stream(&state, &rp, &headers).await {
+    let stream = match build_retrieval_stream(&state, &rp, post, &headers).await {
         Ok(s) => s,
         Err(e) => {
             return ApiError::internal(e).into_response();

@@ -210,26 +210,42 @@ impl EventStream for SingleSampleStream {
 /// and risks divide-by-zero in any future `epoch_secs / interval_secs`
 /// path. Reject `_0` here so the API surface is consistent. The interval
 /// is Java's `int`; a larger one would overflow a bin's time.
+///
+/// `None` sends the samples raw; the reason the request is refused for
+/// `optimized` over [`MAX_OPTIMIZED_POINTS`].
 pub fn parse_post_processor(
     spec: &str,
     start: SystemTime,
     end: SystemTime,
-) -> Option<Box<dyn PostProcessor>> {
+) -> Result<Option<Box<dyn PostProcessor>>, String> {
     let (name, arg) = match spec.split_once('_') {
-        Some((name, arg)) => (name, Some(u64::try_from(arg.parse::<i32>().ok()?).ok()?)),
+        Some((name, arg)) => match arg.parse::<u64>() {
+            Ok(arg) => (name, Some(arg)),
+            Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => (name, Some(u64::MAX)),
+            Err(_) => return Ok(None),
+        },
         None => (spec, None),
     };
     if arg == Some(0) {
-        return None;
+        return Ok(None);
+    }
+    use crate::retrieval::postprocessors::{counts, last_sample, statistics};
+    if name == "optimized" {
+        let points = arg.unwrap_or(1000);
+        if points > MAX_OPTIMIZED_POINTS {
+            return Err(format!(
+                "{spec}: optimized bins a window in at most {MAX_OPTIMIZED_POINTS} points"
+            ));
+        }
+        return Ok(Some(Box::new(statistics::Optimized::new(
+            points, start, end,
+        ))));
+    }
+    if arg.is_some_and(|arg| arg > i32::MAX as u64) {
+        return Ok(None);
     }
     let interval = arg.unwrap_or(DEFAULT_SUMMARIZING_INTERVAL_SECS);
-    use crate::retrieval::postprocessors::{counts, last_sample, statistics};
-    match name {
-        "optimized" => Some(Box::new(statistics::Optimized::new(
-            arg.unwrap_or(1000),
-            start,
-            end,
-        ))),
+    Ok(match name {
         "firstSample" => Some(Box::new(
             crate::etl::decimation::FirstSampleDecimation::new(interval),
         )),
@@ -237,13 +253,10 @@ pub fn parse_post_processor(
         "lastSample" => Some(Box::new(last_sample::LastSamplePostProcessor::new(
             interval,
         ))),
-        name => {
-            let stat = statistics::Stat::from_name(name)?;
-            Some(Box::new(statistics::Summary::new(
-                stat, interval, start, end,
-            )))
-        }
-    }
+        name => statistics::Stat::from_name(name).map(|stat| -> Box<dyn PostProcessor> {
+            Box::new(statistics::Summary::new(stat, interval, start, end))
+        }),
+    })
 }
 
 use chrono::Datelike;
@@ -256,6 +269,10 @@ use chrono::Datelike;
 const TWO_WEEKS_SECS: u64 = 2 * 7 * 86400;
 /// Java's `PostProcessors.DEFAULT_SUMMARIZING_INTERVAL`, 15 minutes.
 pub const DEFAULT_SUMMARIZING_INTERVAL_SECS: u64 = 900;
+
+/// The most points `optimized_N` takes: the most samples an answer sends,
+/// as its raw window is held whole until it is counted.
+pub const MAX_OPTIMIZED_POINTS: u64 = 1_000_000;
 
 pub struct TwoWeekRawProcessor;
 
@@ -397,14 +414,22 @@ mod tests {
     #[test]
     fn a_post_processor_interval_is_a_java_int() {
         let t = SystemTime::UNIX_EPOCH;
-        assert!(parse_post_processor("mean_2147483647", t, t).is_some());
+        assert!(
+            parse_post_processor("mean_2147483647", t, t)
+                .unwrap()
+                .is_some()
+        );
         for spec in [
             "mean_2147483648",
             "mean_40000000000000000",
+            "mean_400000000000000000000",
             "mean_-5",
             "mean_0",
         ] {
-            assert!(parse_post_processor(spec, t, t).is_none(), "{spec}");
+            assert!(
+                parse_post_processor(spec, t, t).unwrap().is_none(),
+                "{spec}"
+            );
         }
     }
 
@@ -414,20 +439,47 @@ mod tests {
     fn a_post_processor_without_an_interval_takes_javas_default() {
         let t = SystemTime::UNIX_EPOCH;
         for spec in ["mean", "max", "count", "firstSample", "lastSample"] {
-            let pp = parse_post_processor(spec, t, t).unwrap_or_else(|| panic!("{spec}"));
+            let pp = parse_post_processor(spec, t, t)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{spec}"));
             assert_eq!(
                 pp.interval_secs(),
                 DEFAULT_SUMMARIZING_INTERVAL_SECS,
                 "{spec}"
             );
         }
-        assert!(parse_post_processor("ncount", t, t).is_some());
-        assert!(parse_post_processor("nosuch", t, t).is_none());
+        assert!(parse_post_processor("ncount", t, t).unwrap().is_some());
+        assert!(parse_post_processor("nosuch", t, t).unwrap().is_none());
         let week = t + Duration::from_secs(7 * 86400);
-        let optimized = |spec| parse_post_processor(spec, t, week).unwrap().interval_secs();
+        let optimized = |spec| {
+            parse_post_processor(spec, t, week)
+                .unwrap()
+                .unwrap()
+                .interval_secs()
+        };
         assert_eq!(optimized("optimized"), 7 * 86400 / 1000);
         assert_eq!(optimized("optimized_7"), 86400);
-        assert!(parse_post_processor("optimized_0", t, week).is_none());
+        assert!(
+            parse_post_processor("optimized_0", t, week)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// `optimized` holds its window whole until it is counted: past an
+    /// answer's most samples it is refused, not sent raw.
+    #[test]
+    fn optimized_takes_at_most_an_answers_samples() {
+        let t = SystemTime::UNIX_EPOCH;
+        let max = format!("optimized_{MAX_OPTIMIZED_POINTS}");
+        assert!(parse_post_processor(&max, t, t).unwrap().is_some());
+        for spec in [
+            format!("optimized_{}", MAX_OPTIMIZED_POINTS + 1),
+            "optimized_3000000000".to_string(),
+            "optimized_400000000000000000000".to_string(),
+        ] {
+            assert!(parse_post_processor(&spec, t, t).is_err(), "{spec}");
+        }
     }
 
     #[test]

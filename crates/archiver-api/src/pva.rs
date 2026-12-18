@@ -187,7 +187,10 @@ fn run_get_data_rpc(
 
     let (start, end) = request_window(Some(&from), Some(&to))?;
 
-    let post = pp.and_then(|spec| parse_post_processor(&spec, start, end));
+    let post = match pp {
+        Some(spec) => parse_post_processor(&spec, start, end)?,
+        None => None,
+    };
 
     let samples =
         collect_samples(storage, &canonical, start, end, post).map_err(|e| format!("{e}"))?;
@@ -595,6 +598,27 @@ mod tests {
         };
         assert_eq!(values(&[("pv", "PV:Test.VAL")]), [1.5, 2.5]);
         assert_eq!(values(&[("pv", "mean_60(PV:Test.VAL)")]), [2.0]);
+
+        let mut q = PvStructure::new("");
+        for (name, value) in [
+            ("pv", "optimized_1000001(PV:Test)".to_string()),
+            ("from", year_start.to_rfc3339()),
+            (
+                "to",
+                (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+            ),
+        ] {
+            q.fields.push((
+                name.into(),
+                PvField::Scalar(ScalarValue::String(value.into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        assert!(
+            run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(root)).is_err(),
+            "optimized past an answer's most samples"
+        );
         assert_eq!(values(&[("pv", "mean(PV:Test,60)")]), [2.0]);
         assert_eq!(values(&[("pv", "PV:Test"), ("pp", "mean_60")]), [2.0]);
     }

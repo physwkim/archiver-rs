@@ -608,6 +608,19 @@ async fn test_get_data_raw_applies_the_post_processor_reduction_and_limit() {
         [0.0, 1.0, 2.0, 3.0, 4.0]
     );
     assert_eq!(raw(format!("pv=T:Pp&{range}&usereduced=true")).await, [0.0]);
+
+    // optimized past an answer's most samples is refused, in any format
+    // and however it is named.
+    for pv in ["optimized_1000001(T:Pp)", "optimized(T:Pp,1000001)"] {
+        for format in ["json", "csv", "raw"] {
+            let uri = format!("/retrieval/data/getData.{format}?pv={pv}&{range}");
+            let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+    let uri = format!("/retrieval/data/getData.raw?pv=T:Pp&pp=optimized_1000001&{range}");
+    let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 /// A sample exactly at `at` is the one at or before it
