@@ -2105,26 +2105,49 @@ async fn test_a_pv_resumed_while_a_delete_waits_is_kept() {
     assert_eq!(info.status(), StatusCode::OK);
 }
 
-/// changeTypeForPV and renamePV refuse a PV whose ETL move is
-/// unfinished, its checkpoint naming offsets the change would move.
+/// changeTypeForPV and renamePV refuse a PV whose ETL move is unfinished:
+/// a dest checkpoint whose owner is still in the source, or a v0.4.0
+/// marker whose source is still there. A torn checkpoint, one whose owner
+/// is gone and a marker whose source is gone leave no move and refuse
+/// nothing.
 #[tokio::test]
 async fn test_a_change_waits_for_an_unfinished_move_of_the_pv() {
     let (app, _locks, dir) = app_with_etl_pv_locks().await;
-    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let tier =
+        |name, granularity| PlainPbStoragePlugin::new(name, dir.path().join(name), granularity);
     let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let ckpt = sts
-        .file_path_for("SIM:Sine", ts)
-        .with_extension("pb.etl_ckpt");
-    std::fs::write(&ckpt, "copying\n0\nSine:2023_11_14_22.pb\n\n").unwrap();
+    let source = tier("sts", PartitionGranularity::Hour).file_path_for("SIM:Sine", ts);
+    assert!(source.exists());
+    let dest = tier("mts", PartitionGranularity::Day).file_path_for("SIM:Sine", ts);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let ckpt = dest.with_extension("pb.etl_ckpt");
+    let marker = |source: &std::path::Path| source.with_extension("pb.etl_done");
+    let gone = source.with_file_name("Sine:2023_11_14_21.pb");
+    let checkpoint = |owner: &std::path::Path| {
+        let owner = owner.file_name().unwrap().to_str().unwrap();
+        format!("copying\n0\n{owner}\n0\n")
+    };
+
     let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
     let call = |uri: String| app.clone().oneshot(get_request(&uri));
     let uris = [
         format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
         "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed".to_string(),
     ];
-    for uri in &uris {
-        let resp = call(uri.clone()).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+    for (sidecar, contents) in [
+        (ckpt.clone(), checkpoint(&source)),
+        (marker(&source), String::new()),
+    ] {
+        std::fs::write(&sidecar, contents).unwrap();
+        for uri in &uris {
+            let resp = call(uri.clone()).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CONFLICT,
+                "{uri} over {sidecar:?}"
+            );
+        }
+        std::fs::remove_file(&sidecar).unwrap();
     }
     let info = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine".to_string())
         .await
@@ -2134,11 +2157,20 @@ async fn test_a_change_waits_for_an_unfinished_move_of_the_pv() {
         archiver_core::types::ArchDbType::ScalarDouble as i32
     );
 
-    std::fs::remove_file(&ckpt).unwrap();
+    std::fs::write(&ckpt, checkpoint(&gone)).unwrap();
+    std::fs::write(marker(&gone), "").unwrap();
     for uri in &uris {
         let resp = call(uri.clone()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
     }
+    std::fs::write(&ckpt, "torn").unwrap();
+    let resp = call(format!(
+        "/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={}",
+        archiver_core::types::ArchDbType::ScalarDouble as i32
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 /// Every partition file under `dir`.

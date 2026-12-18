@@ -2036,6 +2036,11 @@ pub fn list_pv_ckpt_files(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>>
     list_key_files(root, &pv_name_to_key(pv), ".pb.etl_ckpt")
 }
 
+/// One PV's v0.4.0 ETL markers (`.pb.etl_done`) in a tier.
+pub fn list_pv_done_markers(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
+    list_key_files(root, &pv_name_to_key(pv), ".pb.etl_done")
+}
+
 fn list_pv_pb_files(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = list_key_files(root, &pv_name_to_key(pv), ".pb")?;
     files.sort();
@@ -2719,15 +2724,6 @@ impl StoragePlugin for PlainPbStoragePlugin {
 
     fn store_roots(&self) -> Vec<(String, PathBuf)> {
         vec![(self.plugin_name.clone(), self.root_folder.clone())]
-    }
-
-    fn unfinished_moves(&self, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
-        let key = pv_name_to_key(pv);
-        let mut sidecars = Vec::new();
-        for ext in [".pb.etl_ckpt", ".pb.etl_done"] {
-            sidecars.extend(list_key_files(&self.root_folder, &key, ext)?);
-        }
-        Ok(sidecars)
     }
 
     async fn convert_pv_type(&self, pv: &str, new_type: ArchDbType) -> anyhow::Result<u64> {

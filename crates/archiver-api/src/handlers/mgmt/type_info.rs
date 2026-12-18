@@ -498,7 +498,7 @@ pub async fn rename_pv(
     // are done.
     let (st, from, to) = (state.clone(), q.pv.clone(), q.newname.clone());
     let copied = state
-        .with_pvs_held(&[&q.pv, &q.newname], move |_| async move {
+        .with_pvs_held(&[&q.pv, &q.newname], move |held| async move {
             let source = st
                 .pv_query
                 .get_pv(&from)
@@ -521,7 +521,7 @@ pub async fn rename_pv(
                 )));
             }
             for pv in [&from, &to] {
-                super::refuse_unfinished_moves(st.storage.as_ref(), pv)?;
+                super::refuse_unfinished_moves(&st, &held, pv).await?;
             }
 
             // Insert the destination row mirroring source. Both sides remain

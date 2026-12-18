@@ -334,13 +334,16 @@ const MIGRATION_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// Refuse a change to `pv`'s files while an ETL move of it is unfinished:
 /// the move resumes from byte offsets and file names the change would
 /// make wrong.
-pub(super) fn refuse_unfinished_moves(
-    storage: &dyn archiver_core::storage::traits::StoragePlugin,
+pub(super) async fn refuse_unfinished_moves(
+    state: &AppState,
+    _held: &crate::state::PvsHeld,
     pv: &str,
 ) -> Result<(), crate::errors::ApiError> {
-    let unfinished = storage
-        .unfinished_moves(pv)
-        .map_err(crate::errors::ApiError::internal)?;
+    let mut unfinished = Vec::new();
+    for stage in &state.etl_chain {
+        let moves = stage.unfinished_moves(pv).await;
+        unfinished.extend(moves.map_err(crate::errors::ApiError::internal)?);
+    }
     if unfinished.is_empty() {
         return Ok(());
     }

@@ -14,7 +14,9 @@ use crate::etl::pv_locks::{PvFileLocks, PvFilesHeld};
 use crate::registry::{PvRegistry, PvStatus};
 use crate::storage::partition::{PartitionGranularity, partition_start};
 use crate::storage::plainpb::reader::PbFileReader;
-use crate::storage::plainpb::{PlainPbStoragePlugin, list_pv_ckpt_files, list_pv_pb_files_pub};
+use crate::storage::plainpb::{
+    PlainPbStoragePlugin, list_pv_ckpt_files, list_pv_done_markers, list_pv_pb_files_pub,
+};
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin};
 
 /// A PV whose ETL failed in the latest run: its error, and how many runs
@@ -389,16 +391,7 @@ impl EtlExecutor {
                 }
             };
 
-            // Reconstruct the owner's path in the source tier by mirroring the
-            // checkpoint's sub-directory (relative to the dest root) under the
-            // source root.
-            let owner_path = match ckpt_path
-                .parent()
-                .and_then(|p| p.strip_prefix(dest_root).ok())
-            {
-                Some(rel) => source_root.join(rel).join(&ck.owner),
-                None => source_root.join(&ck.owner),
-            };
+            let owner_path = owner_path(&ckpt_path, &ck.owner, source_root, dest_root);
             // Only reap when the owner is DEFINITIVELY absent. `exists()`
             // coerces a transient stat error (ESTALE / EIO on a flaky mount) to
             // `false`; reaping on that would drop a LIVE owner's checkpoint and
@@ -440,6 +433,42 @@ impl EtlExecutor {
             true => Ok(()),
             false => Err(anyhow::anyhow!("{}", unreadable.join("; "))),
         }
+    }
+
+    /// The sidecars of `pv`'s moves out of this stage's source that a
+    /// later run resumes: a dest checkpoint whose owner is still in the
+    /// source, or cannot be told gone, and a v0.4.0 `.etl_done` marker
+    /// whose source is still there. A torn checkpoint, one whose owner is
+    /// gone and a marker whose source is gone leave no move: a run drops
+    /// them without touching D. The answer holds while `pv`'s files are
+    /// held.
+    pub async fn unfinished_moves(&self, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
+        let (source, dest, pv) = (self.source.clone(), self.dest.clone(), pv.to_string());
+        tokio::task::spawn_blocking(move || {
+            let (source_root, dest_root) = (source.root_folder(), dest.root_folder());
+            let present = |path: &Path| !matches!(path.try_exists(), Ok(false));
+            let mut unfinished = Vec::new();
+            for ckpt in list_pv_ckpt_files(dest_root, &pv)? {
+                let owner = match read_ckpt(&ckpt) {
+                    Ok(CkptRead::Valid(ck)) => owner_path(&ckpt, &ck.owner, source_root, dest_root),
+                    Ok(CkptRead::Absent | CkptRead::Torn) => continue,
+                    Err(_) => {
+                        unfinished.push(ckpt);
+                        continue;
+                    }
+                };
+                if present(&owner) {
+                    unfinished.push(ckpt);
+                }
+            }
+            for marker in list_pv_done_markers(source_root, &pv)? {
+                if present(&marker.with_extension("")) {
+                    unfinished.push(marker);
+                }
+            }
+            Ok(unfinished)
+        })
+        .await?
     }
 
     pub fn source_name(&self) -> &str {
@@ -1224,6 +1253,16 @@ impl CkptState {
             "committed" => Some(CkptState::Committed),
             _ => None,
         }
+    }
+}
+
+/// Where a dest checkpoint's owner lives: the checkpoint's directory under
+/// the dest root, mirrored under the source root, as both tiers lay a PV's
+/// partitions out under one relative path.
+fn owner_path(ckpt: &Path, owner: &str, source_root: &Path, dest_root: &Path) -> PathBuf {
+    match ckpt.parent().and_then(|p| p.strip_prefix(dest_root).ok()) {
+        Some(rel) => source_root.join(rel).join(owner),
+        None => source_root.join(owner),
     }
 }
 

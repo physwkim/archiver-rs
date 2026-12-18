@@ -221,13 +221,6 @@ pub trait StoragePlugin: Send + Sync {
     /// Each store's name and root folder, reading no file.
     fn store_roots(&self) -> Vec<(String, PathBuf)>;
 
-    /// The sidecars of `pv`'s ETL moves not yet finished: an interrupted
-    /// move resumes from them, and they name byte offsets and files of
-    /// `pv`'s partitions as they are now.
-    fn unfinished_moves(&self, _pv: &str) -> anyhow::Result<Vec<PathBuf>> {
-        Ok(Vec::new())
-    }
-
     /// Copy `from`'s data to `to` (Java renamePV is a copy): after a
     /// successful return, reads for `to` see all data stored under `from`,
     /// and `from` keeps its data until the caller deletes it. Returns the

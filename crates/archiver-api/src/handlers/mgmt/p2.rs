@@ -236,7 +236,7 @@ pub async fn change_type_for_pv(
     // new type.
     let (st, pv, named) = (state.clone(), canonical.clone(), q.pv.clone());
     let converted = state
-        .with_pvs_held(&[&canonical], move |_| async move {
+        .with_pvs_held(&[&canonical], move |held| async move {
             let status = st
                 .pv_query
                 .get_pv(&pv)
@@ -248,7 +248,7 @@ pub async fn change_type_for_pv(
                     "PV '{named}' must be paused before retype (current: {status:?})"
                 )));
             }
-            super::refuse_unfinished_moves(st.storage.as_ref(), &pv)?;
+            super::refuse_unfinished_moves(&st, &held, &pv).await?;
             let converted = st
                 .storage
                 .convert_pv_type(&pv, new_type)
