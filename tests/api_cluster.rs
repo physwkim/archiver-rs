@@ -638,6 +638,68 @@ async fn test_retrieval_sends_a_dotted_pv_to_the_peer_archiving_it() {
     assert!(location.starts_with(&peer_url), "{location}");
 }
 
+/// A PV nothing here archives is not called unknown while a peer that
+/// might archive it did not answer, nor when its owner could not be
+/// read.
+#[tokio::test]
+async fn test_retrieval_does_not_call_a_pv_unknown_that_a_peer_might_hold() {
+    let silent_url = start_refusing_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &silent_url).await;
+    let resp = app
+        .oneshot(get_request("/retrieval/data/getData.json?pv=SILENT:PV"))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = body_to_string(resp.into_body()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+
+    // An owner whose retrieval fails mid-request.
+    async fn owns(body: String) -> axum::Json<serde_json::Value> {
+        let pvs: Vec<String> = serde_json::from_str(&body).unwrap_or_default();
+        axum::Json(serde_json::json!(
+            pvs.iter()
+                .map(|pv| serde_json::json!({"pvName": pv, "status": "Being archived"}))
+                .collect::<Vec<_>>()
+        ))
+    }
+    #[derive(serde::Deserialize)]
+    struct Pv {
+        pv: String,
+    }
+    let owns_one = |axum::extract::Query(q): axum::extract::Query<Pv>| async move {
+        axum::Json(serde_json::json!({"pvName": q.pv, "status": "Being archived"}))
+    };
+    let peer = axum::Router::new()
+        .route(
+            "/mgmt/bpl/getPVStatus",
+            axum::routing::get(owns_one).post(owns),
+        )
+        .route(
+            "/retrieval/data/getData.json",
+            axum::routing::get(|| async {
+                if true {
+                    panic!("the owner fails");
+                }
+                StatusCode::OK
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let _peer = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+    let req = Request::builder()
+        .uri("/retrieval/data/getData.json?pv=OWNED:PV")
+        .header("redirect", "false")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let text = body_to_string(resp.into_body()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+}
+
 #[tokio::test]
 async fn test_bulk_pause_splits_by_peer() {
     let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();

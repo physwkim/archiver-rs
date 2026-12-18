@@ -20,10 +20,6 @@ impl ClusterClientRouter {
 
 #[async_trait]
 impl ClusterRouter for ClusterClientRouter {
-    async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.inner.resolve_peer(pv).await.map(resolved_dto)
-    }
-
     async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
         let owners = self.inner.resolve_peers(pvs).await;
         owners.into_iter().map(|r| r.map(resolved_dto)).collect()

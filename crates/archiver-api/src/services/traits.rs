@@ -225,9 +225,8 @@ pub struct ApplianceIdentityDto {
 
 #[async_trait]
 pub trait ClusterRouter: Send + Sync {
-    async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto>;
-    /// `resolve_peer` for each of `pvs`, in their order, asking each peer
-    /// once.
+    /// The peer archiving each of `pvs`, in their order, asking each peer
+    /// once; none also where a peer that might did not answer.
     async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>>;
     /// Which peer archives `pv`, with "none does" kept apart from "one
     /// that might did not answer".

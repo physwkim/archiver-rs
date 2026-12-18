@@ -42,10 +42,10 @@ use archiver_core::types::{ArchiverSample, epoch_parts};
 
 use crate::FailoverState;
 use crate::pv_data::{
-    GetDataParams, RetrievalParams, parse_retrieval_params, read_request, resolve_requested,
-    stored_here, unknown_pv,
+    GetDataParams, RetrievalParams, parse_retrieval_params, peer_silent, read_request,
+    resolve_requested, stored_here, unknown_pv,
 };
-use crate::services::traits::{ClusterRouter, PvQueryRepository};
+use crate::services::traits::{ClusterRouter, PeerLookupDto, PvQueryRepository, ResolvedPeerDto};
 
 /// Maximum samples a single PVA RPC call may return.
 const PVA_RPC_LIMIT: usize = 1_000_000;
@@ -232,31 +232,36 @@ async fn answer(
     post: Option<Box<dyn PostProcessor>>,
 ) -> anyhow::Result<Vec<ArchiverSample>> {
     if !resolve_requested(pv_query, rp) {
-        if let Some(cluster) = cluster
-            && let Some(samples) = read_from_owner(cluster, params, rp).await?
-        {
-            return Ok(samples);
+        let mut silent = false;
+        if let Some(cluster) = cluster {
+            match cluster.locate_peer(&rp.pv_name).await {
+                PeerLookupDto::Owner(owner) => {
+                    return read_from_owner(cluster, &owner, params, rp).await;
+                }
+                PeerLookupDto::NotArchived => {}
+                PeerLookupDto::Unknown => silent = true,
+            }
         }
         if !stored_here(storage.as_ref(), &rp.pv_name)? {
-            anyhow::bail!(unknown_pv(&rp.pv_name));
+            anyhow::bail!(match silent {
+                true => peer_silent(&rp.pv_name),
+                false => unknown_pv(&rp.pv_name),
+            });
         }
     }
     let stream = read_request(storage.as_ref(), failover, rp, post).await?;
     Ok(drained(stream, rp))
 }
 
-/// `params` answered by the appliance that archives `rp`'s PV, whose
-/// `getData.raw` this one reads as Java's PvaGetPVData reads it; none
-/// when no other appliance archives the PV.
+/// `params` answered by `owner`, the appliance that archives `rp`'s PV,
+/// whose `getData.raw` this one reads as Java's PvaGetPVData reads it.
 async fn read_from_owner(
     cluster: &dyn ClusterRouter,
+    owner: &ResolvedPeerDto,
     params: &GetDataParams,
     rp: &RetrievalParams,
-) -> anyhow::Result<Option<Vec<ArchiverSample>>> {
+) -> anyhow::Result<Vec<ArchiverSample>> {
     let pv = rp.pv_name.as_str();
-    let Some(owner) = cluster.resolve_peer(pv).await else {
-        return Ok(None);
-    };
     let query = [
         ("pv", Some(&params.pv)),
         ("from", params.from.as_ref()),
@@ -281,10 +286,10 @@ async fn read_from_owner(
         );
     }
     if body.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Vec::new());
     }
     let reader = PbBytesReader::from_bytes(body.to_vec())?;
-    Ok(Some(drained(Box::new(reader), rp)))
+    Ok(drained(Box::new(reader), rp))
 }
 
 /// `archappl/getDataAtTime` handler. Returns one row containing the last
@@ -780,6 +785,23 @@ mod tests {
             values_answered(&storage, &pv_query, None, &query("NONEXIST:PV")).unwrap_err();
         assert!(refused.contains("Unable to find typeinfo"), "{refused}");
         let values = values_answered(&storage, &pv_query, None, &query("RETIRED:PV")).unwrap();
+        assert_eq!(values, [1.0]);
+
+        // Not while a peer that might archive it did not answer.
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let silent =
+            crate::services::fakes::FakeClusterRouter::new(identity, Vec::new()).with_silent_peer();
+        let refused =
+            values_answered(&storage, &pv_query, Some(&silent), &query("NONEXIST:PV")).unwrap_err();
+        assert!(refused.contains("did not answer"), "{refused}");
+        let values =
+            values_answered(&storage, &pv_query, Some(&silent), &query("RETIRED:PV")).unwrap();
         assert_eq!(values, [1.0]);
     }
 

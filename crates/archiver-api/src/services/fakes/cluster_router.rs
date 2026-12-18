@@ -18,6 +18,8 @@ pub struct FakeClusterRouter {
     retrieval_answer: Option<Bytes>,
     /// Each retrieval proxied, as `<peer url>/<path>?<query>`.
     retrievals: std::sync::Mutex<Vec<String>>,
+    /// Whether a peer did not answer for a PV routed to none.
+    silent: bool,
 }
 
 impl FakeClusterRouter {
@@ -28,7 +30,13 @@ impl FakeClusterRouter {
             peer_pvs: HashMap::new(),
             retrieval_answer: None,
             retrievals: std::sync::Mutex::new(Vec::new()),
+            silent: false,
         }
+    }
+
+    pub fn with_silent_peer(mut self) -> Self {
+        self.silent = true;
+        self
     }
 
     pub fn with_pv_routing(mut self, pv: &str, resolved: ResolvedPeerDto) -> Self {
@@ -59,10 +67,6 @@ impl FakeClusterRouter {
 
 #[async_trait]
 impl ClusterRouter for FakeClusterRouter {
-    async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.owner_of(pv)
-    }
-
     async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
         pvs.iter().map(|pv| self.owner_of(pv)).collect()
     }
@@ -70,6 +74,7 @@ impl ClusterRouter for FakeClusterRouter {
     async fn locate_peer(&self, pv: &str) -> PeerLookupDto {
         match self.owner_of(pv) {
             Some(peer) => PeerLookupDto::Owner(peer),
+            None if self.silent => PeerLookupDto::Unknown,
             None => PeerLookupDto::NotArchived,
         }
     }

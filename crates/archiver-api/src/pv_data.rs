@@ -15,35 +15,21 @@ use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch
 
 use crate::AppState;
 use crate::errors::ApiError;
-use crate::services::traits::PvQueryRepository;
+use crate::services::traits::{ClusterRouter, PeerLookupDto, PvQueryRepository, ResolvedPeerDto};
 
 /// Maximum number of samples a single retrieval request can return.
 const MAX_RETRIEVAL_LIMIT: usize = 1_000_000;
 
-/// Try to proxy a data request to the correct cluster peer.
-/// Returns Some(Response) if proxied, None if should handle locally.
-async fn try_cluster_proxy(
-    state: &AppState,
-    pv_name: &str,
+/// The answer of `owner`, the peer archiving `pv`: a 302 to it, as Java
+/// sends one, or, for a client that asked for no redirect, its answer.
+async fn send_to_owner(
+    cluster: &dyn ClusterRouter,
+    owner: &ResolvedPeerDto,
+    pv: &str,
     path: &str,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-) -> Option<Response> {
-    // Don't proxy if already proxied (circular prevention).
-    if headers.get("X-Archiver-Proxied").is_some() {
-        return None;
-    }
-
-    // Don't proxy if no cluster configured.
-    let cluster = state.cluster.as_ref()?;
-
-    // Don't proxy if PV is local.
-    if state.pv_query.get_pv(pv_name).ok().flatten().is_some() {
-        return None;
-    }
-
-    // Resolve the peer that archives this PV.
-    let resolved = cluster.resolve_peer(pv_name).await?;
+) -> Response {
     let qs = uri.query().unwrap_or("");
 
     // Java parity (d1d436d): default to a 302 Found redirect to the
@@ -56,29 +42,29 @@ async fn try_cluster_proxy(
     if prefer_redirect {
         let mut location = format!(
             "{}/{}",
-            resolved.retrieval_url.trim_end_matches('/'),
+            owner.retrieval_url.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
         if !qs.is_empty() {
             location.push('?');
             location.push_str(qs);
         }
-        return axum::http::Response::builder()
-            .status(axum::http::StatusCode::FOUND)
-            .header(axum::http::header::LOCATION, location)
-            .body(axum::body::Body::empty())
-            .ok();
+        return (
+            StatusCode::FOUND,
+            [(axum::http::header::LOCATION, location)],
+        )
+            .into_response();
     }
 
     match cluster
-        .proxy_retrieval(&resolved.retrieval_url, path, qs)
+        .proxy_retrieval(&owner.retrieval_url, path, qs)
         .await
     {
-        Ok(resp) => Some(resp),
-        Err(e) => {
-            tracing::warn!(pv = pv_name, "Cluster proxy failed: {e}");
-            None
-        }
+        Ok(resp) => resp,
+        Err(e) => ApiError::bad_gateway(format!(
+            "the appliance archiving {pv} did not answer: {e:#}"
+        ))
+        .into_response(),
     }
 }
 
@@ -451,7 +437,8 @@ fn requested_here(
 
 /// Point `rp` at the PV here it names, or answer it: from the peer that
 /// archives it, or 404 when nothing does, as Java answers a PV it has no
-/// type info for. A name whose data is still stored is read, as Java's
+/// type info for, but not while a peer that might did not answer. A name
+/// whose data is still stored is read, as Java's
 /// `SearchStoreForRetiredPvs` reads a retired PV's.
 async fn locate(
     state: &AppState,
@@ -463,13 +450,26 @@ async fn locate(
     if resolve_requested(state.pv_query.as_ref(), rp) {
         return None;
     }
-    // A peer finds the name as this appliance would: a PV of it whole, or
-    // its PV, with its field.
-    if let Some(resp) = try_cluster_proxy(state, &rp.pv_name, path, headers, uri).await {
-        return Some(resp);
+    // A request a peer sent is not sent on, so none goes round.
+    let from_peer = headers.get("X-Archiver-Proxied").is_some();
+    let mut silent = false;
+    if let Some(cluster) = state.cluster.as_deref().filter(|_| !from_peer) {
+        // A peer finds the name as this appliance would: a PV of it
+        // whole, or its PV, with its field.
+        match cluster.locate_peer(&rp.pv_name).await {
+            PeerLookupDto::Owner(owner) => {
+                let pv = &rp.pv_name;
+                return Some(send_to_owner(cluster, &owner, pv, path, headers, uri).await);
+            }
+            PeerLookupDto::NotArchived => {}
+            PeerLookupDto::Unknown => silent = true,
+        }
     }
     match stored_here(state.storage.as_ref(), &rp.pv_name) {
         Ok(true) => None,
+        Ok(false) if silent => {
+            Some(ApiError::bad_gateway(peer_silent(&rp.pv_name)).into_response())
+        }
         Ok(false) => Some(ApiError::NotFound(unknown_pv(&rp.pv_name)).into_response()),
         Err(e) => Some(ApiError::internal(e).into_response()),
     }
@@ -488,6 +488,12 @@ pub(crate) fn stored_here(
 /// The refusal of a PV nothing here archives or stores, Java's words.
 pub(crate) fn unknown_pv(pv: &str) -> String {
     format!("Unable to find typeinfo for pv {pv}")
+}
+
+/// The refusal of a PV nothing here archives or stores while a peer that
+/// might did not answer.
+pub(crate) fn peer_silent(pv: &str) -> String {
+    format!("a cluster peer that might archive {pv} did not answer")
 }
 
 /// The values of `field` that `inner`'s samples carry, as samples of the
