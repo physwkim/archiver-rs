@@ -57,7 +57,7 @@ impl PvPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
-    #[serde(rename = "policy")]
+    #[serde(rename = "policy", default)]
     pub policies: Vec<PvPolicy>,
 }
 
@@ -143,6 +143,14 @@ mod tests {
             std::fs::write(&path, typo).unwrap();
             assert!(PolicyConfig::load(&path).is_err(), "{typo}");
         }
+    }
+
+    #[test]
+    fn a_policy_file_with_no_policy_loads_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.toml");
+        std::fs::write(&path, "# [[policy]]\n# pv = \"SIM:*\"\n").unwrap();
+        assert!(PolicyConfig::load(&path).unwrap().policies.is_empty());
     }
 
     #[test]
