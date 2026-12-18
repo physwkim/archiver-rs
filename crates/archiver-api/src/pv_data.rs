@@ -767,7 +767,7 @@ async fn get_data_json(
         }
     };
 
-    let drain = Drain::new(stream, rp.start, rp.limit.or(Some(MAX_RETRIEVAL_LIMIT)));
+    let drain = Drain::new(stream, rp.start, rp.limit);
 
     // Stream JSON: [{"meta":...,"data":[sample,sample,...]}]
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
@@ -861,7 +861,7 @@ async fn get_data_csv(
         }
     };
 
-    let drain = Drain::new(stream, rp.start, rp.limit.or(Some(MAX_RETRIEVAL_LIMIT)));
+    let drain = Drain::new(stream, rp.start, rp.limit);
 
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
 
@@ -981,8 +981,7 @@ async fn get_data_raw(
     };
     let desc = stream.description().clone();
 
-    // Uncapped but for a limit the client names, as Java caps no answer:
-    // this is what a peer fetches to fill a failover gap.
+    // This is what a peer fetches to fill a failover gap.
     let drain = Drain::new(stream, rp.start, rp.limit);
 
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);

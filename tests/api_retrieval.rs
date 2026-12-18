@@ -1410,10 +1410,24 @@ async fn get_data_reads_the_store_only_as_far_ahead_as_the_client() {
     }
 }
 
-/// A raw answer, what a peer fetches to fill a failover gap, is not cut
-/// at the JSON and CSV default cap of a million samples.
+/// An answer with no limit named is not cut at a million samples, the
+/// most a named limit can ask for, in any format: Java caps no answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_data_raw_sends_past_the_default_cap() {
+async fn get_data_json_sends_past_a_million_samples() {
+    get_data_sends_past_a_million_samples("json").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_data_csv_sends_past_a_million_samples() {
+    get_data_sends_past_a_million_samples("csv").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_data_raw_sends_past_a_million_samples() {
+    get_data_sends_past_a_million_samples("raw").await;
+}
+
+async fn get_data_sends_past_a_million_samples(format: &str) {
     const LEN: usize = 1_000_010;
     let from = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let registry = Arc::new(PvRegistry::in_memory().unwrap());
@@ -1442,7 +1456,7 @@ async fn get_data_raw_sends_past_the_default_cap() {
     };
     let app = build_router(state, &SecurityConfig::default());
     let uri = format!(
-        "/retrieval/data/getData.raw?pv=PLENTY:PV&from={}&to={}",
+        "/retrieval/data/getData.{format}?pv=PLENTY:PV&from={}&to={}",
         to_rfc3339(from),
         to_rfc3339(from + Duration::from_secs(3600)),
     );
@@ -1451,9 +1465,13 @@ async fn get_data_raw_sends_past_the_default_cap() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    // One header line, then a line per sample.
     let lines = body.iter().filter(|&&b| b == b'\n').count();
-    assert_eq!(lines - 1, LEN);
+    let sent = match format {
+        "json" => body.windows(7).filter(|w| w == b"\"secs\":").count(),
+        // The raw answer opens with a header line, CSV ends with an empty one.
+        _ => lines - 1,
+    };
+    assert_eq!(sent, LEN, "{format}");
 }
 
 /// A summary of a text PV sends no bins: Java's `getValue` throws for text,
