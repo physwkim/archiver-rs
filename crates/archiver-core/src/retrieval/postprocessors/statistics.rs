@@ -104,6 +104,80 @@ impl PostProcessor for Summary {
     }
 }
 
+/// Java's `optimized_N` (Optimized.java:118-124): the raw samples when
+/// the window holds `points` or fewer, else the mean of the window cut in
+/// `points` bins. Java's bins carry mean, std, min, max and count; these
+/// carry the mean alone.
+pub struct Optimized {
+    points: u64,
+    start: SystemTime,
+    end: SystemTime,
+}
+
+impl Optimized {
+    pub fn new(points: u64, start: SystemTime, end: SystemTime) -> Self {
+        Self { points, start, end }
+    }
+}
+
+impl PostProcessor for Optimized {
+    fn name(&self) -> &str {
+        "optimized"
+    }
+
+    fn interval_secs(&self) -> u64 {
+        let range = self.end.duration_since(self.start).unwrap_or_default();
+        range.as_secs().checked_div(self.points).unwrap_or(1).max(1)
+    }
+
+    fn process(&self, mut input: Box<dyn EventStream>) -> Box<dyn EventStream> {
+        let mut head = std::collections::VecDeque::new();
+        let mut error = None;
+        let mut ended = false;
+        while head.len() as u64 <= self.points {
+            match input.next_event() {
+                Ok(Some(sample)) => head.push_back(sample),
+                Ok(None) => {
+                    ended = true;
+                    break;
+                }
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        let read = Box::new(Prefetched { head, error, input });
+        if ended {
+            return read;
+        }
+        Summary::new(Stat::Mean, self.interval_secs(), self.start, self.end).process(read)
+    }
+}
+
+/// `input` after the samples, or the error, read from it ahead.
+struct Prefetched {
+    head: std::collections::VecDeque<ArchiverSample>,
+    error: Option<anyhow::Error>,
+    input: Box<dyn EventStream>,
+}
+
+impl EventStream for Prefetched {
+    fn description(&self) -> &EventStreamDesc {
+        self.input.description()
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+        if let Some(sample) = self.head.pop_front() {
+            return Ok(Some(sample));
+        }
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => self.input.next_event(),
+        }
+    }
+}
+
 /// What a bin sends: Java's `SummaryValue`.
 #[derive(Clone)]
 struct BinValue {
@@ -422,6 +496,41 @@ mod tests {
 
     fn sample(offset: u64, value: f64) -> ArchiverSample {
         ArchiverSample::new(at(T0 + offset), ArchiverValue::ScalarDouble(value))
+    }
+
+    /// `optimized_N` sends a window of N samples or fewer raw, and bins
+    /// one with more.
+    #[test]
+    fn optimized_sends_a_sparse_window_raw() {
+        let run = |points, items: Vec<ArchiverSample>| {
+            let pp = Optimized::new(points, at(T0), at(T0 + 1000));
+            let mut stream = pp.process(Box::new(VecStream {
+                desc: EventStreamDesc {
+                    pv_name: "TEST".to_string(),
+                    db_type: ArchDbType::ScalarDouble,
+                    year: 2023,
+                    element_count: Some(1),
+                    headers: Vec::new(),
+                },
+                items: items.into_iter(),
+            }));
+            let mut out = Vec::new();
+            while let Some(s) = stream.next_event().unwrap() {
+                out.push((
+                    s.timestamp.duration_since(at(T0)).unwrap().as_secs_f64(),
+                    s.value.as_f64().unwrap(),
+                ));
+            }
+            out
+        };
+        let sparse = vec![sample(10, 1.0), sample(500, 2.0), sample(990, 4.0)];
+        assert_eq!(
+            run(3, sparse.clone()),
+            [(10.0, 1.0), (500.0, 2.0), (990.0, 4.0)]
+        );
+        // Past N samples, 500 s bins through `end`'s: the means, at the
+        // bins' middles.
+        assert_eq!(run(2, sparse), [(250.0, 1.0), (750.0, 3.0), (1250.0, 3.0)]);
     }
 
     /// The bins `stat` sends for `items` over `[T0 + from, T0 + to]`, as

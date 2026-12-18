@@ -8,7 +8,7 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
-use archiver_core::retrieval::postprocessors::statistics::{Stat, Summary};
+use archiver_core::retrieval::postprocessors::statistics::Optimized;
 use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::EventStream;
@@ -467,22 +467,11 @@ fn resolve_post_processor(
     rp: &RetrievalParams,
 ) -> Option<Box<dyn archiver_core::storage::traits::PostProcessor>> {
     if let Some(ref spec) = rp.pp_spec {
-        if let Some(num_bins) = spec
+        if let Some(points) = spec
             .strip_prefix("optimized_")
             .and_then(|s| s.parse::<u64>().ok())
         {
-            let range_secs = rp
-                .end
-                .duration_since(rp.start)
-                .unwrap_or_default()
-                .as_secs();
-            let interval = range_secs.checked_div(num_bins).unwrap_or(1).max(1);
-            return Some(Box::new(Summary::new(
-                Stat::Mean,
-                interval,
-                rp.start,
-                rp.end,
-            )));
+            return Some(Box::new(Optimized::new(points, rp.start, rp.end)));
         }
         return parse_post_processor(spec, rp.start, rp.end);
     }
