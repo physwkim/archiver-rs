@@ -20,6 +20,19 @@ fn config(dir: &std::path::Path) -> String {
 
 #[test]
 fn sigterm_shuts_down_through_the_drain() {
+    shuts_down_through_the_drain(libc::SIGTERM, "REST API listening");
+}
+
+/// A Ctrl-C while startup is still restoring PVs drains too, rather than
+/// killing the process with samples queued.
+#[test]
+fn sigint_during_startup_shuts_down_through_the_drain() {
+    shuts_down_through_the_drain(libc::SIGINT, "PV registry opened");
+}
+
+/// Starts the archiver, sends it `signal` once it logs `at`, and checks
+/// that it stops in order.
+fn shuts_down_through_the_drain(signal: i32, at: &str) {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("archiver.toml");
     std::fs::write(&config_path, config(dir.path())).unwrap();
@@ -47,8 +60,8 @@ fn sigterm_shuts_down_through_the_drain() {
     loop {
         let line = rx
             .recv_timeout(Duration::from_secs(30))
-            .expect("archiver did not start listening");
-        let ready = line.contains("REST API listening");
+            .unwrap_or_else(|_| panic!("archiver never logged {at:?}"));
+        let ready = line.contains(at);
         log.push(line);
         if ready {
             break;
@@ -56,7 +69,7 @@ fn sigterm_shuts_down_through_the_drain() {
     }
 
     // SAFETY: plain kill(2) on the child we spawned.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
 
     let status = child.wait().unwrap();
     reader.join().unwrap();

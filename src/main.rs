@@ -40,9 +40,11 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
     }
 }
 
-/// Installed before startup: a SIGTERM that arrives while PVs are being
-/// restored must still drain and flush, not kill the process.
+/// Installed before startup: a SIGTERM or Ctrl-C that arrives while PVs
+/// are being restored must still drain and flush, not kill the process.
 struct Termination {
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
 }
@@ -50,6 +52,9 @@ struct Termination {
 impl Termination {
     fn install() -> anyhow::Result<Self> {
         Ok(Self {
+            #[cfg(unix)]
+            int: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .context("Failed to install the SIGINT handler")?,
             #[cfg(unix)]
             term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .context("Failed to install the SIGTERM handler")?,
@@ -59,7 +64,7 @@ impl Termination {
     async fn wait(mut self) -> &'static str {
         #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = self.int.recv() => "SIGINT",
             _ = self.term.recv() => "SIGTERM",
         }
         #[cfg(not(unix))]
