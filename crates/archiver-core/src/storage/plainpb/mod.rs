@@ -2534,22 +2534,9 @@ impl StoragePlugin for PlainPbStoragePlugin {
             deleted += 1;
         }
 
-        // Clean up empty directory + invalidate the known_dirs
-        // cache for it. Without the cache invalidation, a later
-        // re-archive of the same PV would skip create_dir_all
-        // (cache says "exists") and then fail to open with
-        // ENOENT — the directory was deleted out from under the
-        // cache.
-        let (dir_part, _) = pv_file_parts(pv);
-        let pv_dir = self.root_folder.join(&dir_part);
-        if pv_dir.exists() {
-            let is_empty = std::fs::read_dir(&pv_dir)?.next().is_none();
-            if is_empty {
-                let _ = tokio::fs::remove_dir(&pv_dir).await;
-                let mut dirs = self.known_dirs.lock().unwrap_or_else(|e| e.into_inner());
-                dirs.remove(&pv_dir);
-            }
-        }
+        // The directory stays, as Java leaves it: other PVs' keys share
+        // it, and a sibling's move or rename can be between creating it
+        // and opening a file in it.
 
         debug!(pv, deleted, "Deleted PV data files");
         Ok(deleted)

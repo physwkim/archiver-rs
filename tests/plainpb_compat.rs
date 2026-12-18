@@ -1247,6 +1247,26 @@ async fn delete_pv_data_records_loss_and_tombstones() {
         .expect("post-delete append should succeed on a fresh slot");
 }
 
+/// `delete_pv_data` leaves the PV's directory, which other PVs' keys
+/// share, as Java leaves it.
+#[tokio::test]
+async fn delete_pv_data_leaves_the_directory_other_pvs_share() {
+    let dir = temp_dir();
+    let plugin =
+        PlainPbStoragePlugin::new("test", dir.path().to_path_buf(), PartitionGranularity::Hour);
+    let ts: SystemTime = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap().into();
+    let s = ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0));
+    plugin
+        .append_event("SHARED:One", ArchDbType::ScalarDouble, &s)
+        .await
+        .unwrap();
+    plugin.flush_writes().await.unwrap();
+
+    plugin.delete_pv_data("SHARED:One").await.unwrap();
+
+    assert!(dir.path().join("SHARED").is_dir());
+}
+
 /// `rename_pv` source: dirty writer for `from` flushes
 /// successfully (healthy fs), so no loss marker. Verifies the
 /// happy path (loss-on-flush-failure variant requires fault
