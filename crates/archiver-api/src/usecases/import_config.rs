@@ -46,14 +46,17 @@ pub async fn import_config(
                 continue;
             }
         };
-        let status = r
-            .status
-            .as_deref()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(PvStatus::Active);
+        let status = match r.status.as_deref().map(str::parse::<PvStatus>) {
+            None => PvStatus::Active,
+            Some(Ok(status)) => status,
+            Some(Err(e)) => {
+                errors.push(format!("{}: {e}", r.pv_name));
+                continue;
+            }
+        };
         // An active PV is written paused; resume_pv marks it Active only
-        // once its channel has started.
-        let start = status == PvStatus::Active;
+        // once its channel has started. An alias is never started.
+        let start = status == PvStatus::Active && r.alias_for.is_none();
 
         if let Err(e) = pv_cmd.import_pv(
             &r.pv_name,

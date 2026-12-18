@@ -1444,6 +1444,12 @@ impl ChannelManager {
                 record.pv_name
             );
         }
+        if let Some(target) = &record.alias_for {
+            anyhow::bail!(
+                "{} is an alias of {target}; only {target} is archived",
+                record.pv_name
+            );
+        }
         if record.protocol == Protocol::Pva {
             return self.start_archiving_internal_pva(record).await;
         }

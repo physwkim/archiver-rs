@@ -2736,6 +2736,63 @@ async fn test_import_config_refuses_existing_pvs_and_starts_new_ones() {
     assert!(!never_connected.contains(&serde_json::json!("NEW:Kept")));
 }
 
+/// An imported alias is written as an alias and never started, and a
+/// status the archiver does not write is refused, not read as active.
+#[tokio::test]
+async fn test_import_config_starts_no_alias_and_refuses_an_unknown_status() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([
+                {
+                    "pvName": "NEW:Alias",
+                    "DBRType": 6,
+                    "samplingMethod": "Monitor",
+                    "samplingPeriod": 0.0,
+                    "elementCount": 1,
+                    "aliasFor": "SIM:Sine",
+                },
+                {
+                    "pvName": "NEW:Caps",
+                    "DBRType": 6,
+                    "samplingMethod": "Monitor",
+                    "samplingPeriod": 0.0,
+                    "elementCount": 1,
+                    "status": "Paused",
+                },
+            ]),
+        ))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 1);
+    assert_eq!(
+        json["errors"],
+        serde_json::json!(["NEW:Caps: unknown status \"Paused\""])
+    );
+    assert_eq!(
+        reg.get_pv("NEW:Alias").unwrap().unwrap().status,
+        PvStatus::Alias
+    );
+    assert!(reg.get_pv("NEW:Caps").unwrap().is_none());
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/getNeverConnectedPVsForThisAppliance",
+        ))
+        .await
+        .unwrap();
+    let never_connected = body_to_json(resp.into_body()).await;
+    assert!(
+        !never_connected
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("NEW:Alias"))
+    );
+}
+
 /// appendAndAliasPV aliases the stored name, not the `pva://` form the
 /// request gave, and archives over the protocol the prefix named.
 #[tokio::test]

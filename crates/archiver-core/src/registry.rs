@@ -221,7 +221,7 @@ impl PvStatus {
 }
 
 impl std::str::FromStr for PvStatus {
-    type Err = std::convert::Infallible;
+    type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
@@ -230,7 +230,7 @@ impl std::str::FromStr for PvStatus {
             "error" => Self::Error,
             "inactive" => Self::Inactive,
             "alias" => Self::Alias,
-            _ => Self::Active,
+            _ => anyhow::bail!("unknown status {s:?}"),
         })
     }
 }
@@ -801,6 +801,12 @@ impl PvRegistry {
         {
             anyhow::bail!("invalid alias target: {target:?}");
         }
+        // Every other-status query leaves alias rows out by this status.
+        let status = match (alias_for, status) {
+            (Some(_), _) => PvStatus::Alias,
+            (None, PvStatus::Alias) => anyhow::bail!("'{pv_name}' is an alias of no PV"),
+            (None, status) => status,
+        };
         let dbr_type = dbr_type.with_element_count(element_count);
         let conn = self.lock_conn()?;
         if alias_for.is_none() {
@@ -1212,6 +1218,37 @@ mod tests {
             reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode,
             SampleMode::Monitor
         );
+    }
+
+    /// An alias row always has the status every other-status query
+    /// leaves out, and only an alias row has it.
+    #[test]
+    fn an_imported_alias_has_the_alias_status() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let import = |pv: &str, status, alias_for| {
+            reg.import_pv(
+                pv,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                status,
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        import("PV:Real", PvStatus::Active, None).unwrap();
+        import("PV:Alias", PvStatus::Active, Some("PV:Real")).unwrap();
+        assert_eq!(
+            reg.get_pv("PV:Alias").unwrap().unwrap().status,
+            PvStatus::Alias
+        );
+        assert!(import("PV:Lone", PvStatus::Alias, None).is_err());
+        assert!(reg.get_pv("PV:Lone").unwrap().is_none());
     }
 
     /// An older build stored any period; a row read back holds one a scan
