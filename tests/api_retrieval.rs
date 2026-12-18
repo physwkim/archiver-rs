@@ -1139,6 +1139,147 @@ async fn get_data_waits_for_a_slow_store_without_holding_the_runtime() {
     }
 }
 
+/// A store of `left` samples a millisecond apart from `next`, counting
+/// how many a request read.
+struct Plenty {
+    desc: archiver_core::types::EventStreamDesc,
+    next: SystemTime,
+    left: usize,
+    read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl EventStream for Plenty {
+    fn description(&self) -> &archiver_core::types::EventStreamDesc {
+        &self.desc
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.left -= 1;
+        self.read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ts = self.next;
+        self.next += Duration::from_millis(1);
+        Ok(Some(ArchiverSample::new(
+            ts,
+            ArchiverValue::ScalarDouble(1.0),
+        )))
+    }
+}
+
+struct PlentyStorage {
+    from: SystemTime,
+    len: usize,
+    read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl StoragePlugin for PlentyStorage {
+    fn name(&self) -> &str {
+        "plenty"
+    }
+
+    fn partition_granularity(&self) -> PartitionGranularity {
+        PartitionGranularity::Hour
+    }
+
+    async fn append_event(&self, _: &str, _: ArchDbType, _: &ArchiverSample) -> anyhow::Result<()> {
+        anyhow::bail!("read only")
+    }
+
+    async fn get_data(
+        &self,
+        pv: &str,
+        _: SystemTime,
+        _: SystemTime,
+    ) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        Ok(vec![Box::new(Plenty {
+            desc: archiver_core::types::EventStreamDesc {
+                pv_name: pv.to_string(),
+                db_type: ArchDbType::ScalarDouble,
+                year: 2024,
+                element_count: Some(1),
+                headers: Vec::new(),
+            },
+            next: self.from,
+            left: self.len,
+            read: self.read.clone(),
+        })])
+    }
+
+    async fn get_last_known_event(&self, _: &str) -> anyhow::Result<Option<ArchiverSample>> {
+        Ok(None)
+    }
+
+    fn stores_for_pv(
+        &self,
+        _: &str,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        Ok(Vec::new())
+    }
+
+    fn appliance_metrics(
+        &self,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        Ok(Vec::new())
+    }
+}
+
+/// An answer to a client that reads nothing reads only a bounded run of
+/// the store ahead of it, in every format.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_data_reads_the_store_only_as_far_ahead_as_the_client() {
+    const LEN: usize = 900_000;
+    let from = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for format in ["json", "csv", "raw"] {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+        let repo = Arc::new(RegistryRepository::new(registry));
+        let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+        let state = AppState {
+            storage: Arc::new(PlentyStorage {
+                from,
+                len: LEN,
+                read: read.clone(),
+            }),
+            pv_query: repo.clone(),
+            pv_cmd: repo,
+            archiver_query: archiver.clone(),
+            archiver_cmd: archiver,
+            cluster: None,
+            api_keys: None,
+            cluster_api_key: None,
+            metrics_handle: None,
+            rate_limiter: None,
+            trust_proxy_headers: false,
+            failover: None,
+            etl_chain: Vec::new(),
+            reassign_appliance_enabled: false,
+        };
+        let app = build_router(state, &SecurityConfig::default());
+        let uri = format!(
+            "/retrieval/data/getData.{format}?pv=PLENTY:PV&from={}&to={}",
+            to_rfc3339(from),
+            to_rfc3339(from + Duration::from_secs(3600)),
+        );
+        let resp = app.oneshot(get_request(&uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{format}");
+        let mut settled = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = read.load(std::sync::atomic::Ordering::Relaxed);
+            if now == settled {
+                break;
+            }
+            settled = now;
+        }
+        assert!(settled < LEN / 2, "{format}: read {settled} of {LEN}");
+        drop(resp);
+    }
+}
+
 /// A summary of a text PV sends no bins: Java's `getValue` throws for text,
 /// so a summary of it has no value, not a NaN.
 #[tokio::test]

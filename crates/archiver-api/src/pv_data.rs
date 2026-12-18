@@ -607,6 +607,9 @@ const RETRIEVAL_DEADLINE_SECS: u64 = 300;
 /// Sending batches instead of individual samples reduces channel overhead.
 const DRAIN_BATCH_SIZE: usize = 256;
 
+/// Batches the store may read ahead of the client; past them it waits.
+const DRAIN_QUEUE_BATCHES: usize = 64;
+
 /// Iterate an EventStream, sending batches of samples through the channel:
 /// those [`Leading`] lets out. Runs synchronously (EventStream::next_event
 /// is sync) inside spawn_blocking. Terminates if the deadline is exceeded
@@ -615,7 +618,7 @@ fn drain_stream(
     mut stream: Box<dyn EventStream>,
     start: SystemTime,
     limit: Option<usize>,
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<ArchiverSample>>,
+    tx: tokio::sync::mpsc::Sender<Vec<ArchiverSample>>,
 ) {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS);
@@ -629,7 +632,7 @@ fn drain_stream(
         *count += 1;
         if batch.len() >= DRAIN_BATCH_SIZE
             && tx
-                .send(std::mem::replace(
+                .blocking_send(std::mem::replace(
                     batch,
                     Vec::with_capacity(DRAIN_BATCH_SIZE),
                 ))
@@ -673,7 +676,7 @@ fn drain_stream(
 
     // Send remaining samples.
     if !batch.is_empty() {
-        let _ = tx.send(batch);
+        let _ = tx.blocking_send(batch);
     }
 }
 
@@ -741,7 +744,7 @@ async fn get_data_json(
         }
 
         // Drain the EventStream in batches via a blocking task.
-        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, limit, sample_tx);
         });
@@ -814,7 +817,7 @@ async fn get_data_csv(
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(512);
 
     tokio::spawn(async move {
-        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, limit, sample_tx);
         });
@@ -945,7 +948,7 @@ async fn get_data_raw(
     // matches request → response by it.
     let pv_name = rp.requested_name;
     tokio::spawn(async move {
-        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, limit, sample_tx);
         });
