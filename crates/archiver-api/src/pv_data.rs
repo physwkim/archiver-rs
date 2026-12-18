@@ -292,7 +292,6 @@ struct JsonSample {
     status: i32,
 }
 
-/// Parse PV specification: optionally "postprocessor(pvname)" or just "pvname".
 /// The PV and post-processor a retrieval request names, read as Java's
 /// DataRetrievalServlet and PvaGetPVData read them: `fn(PV,arg...)`
 /// names `fn_arg...` in place of `pp`.

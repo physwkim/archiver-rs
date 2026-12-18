@@ -18,8 +18,9 @@
 //! up a `PvaServer` must use `#[tokio::test(flavor = "multi_thread", ...)]`.
 //!
 //! The two RPC names exposed:
-//! - `archappl/getData` — required: `pv`, `from`, `to`. Optional:
-//!   `processing` (post-processor spec, e.g. `mean_60`).
+//! - `archappl/getData` — required: `pv`, `from`, `to`. Optional: `pp`
+//!   (post-processor spec, e.g. `mean_60`, or named as `mean_60(PV)`) and
+//!   `usereduced`.
 //! - `archappl/getDataAtTime` — single-sample lookup at `at`, returns the
 //!   most recent sample at-or-before that time. Convenience wrapper used
 //!   by Phoebus DataBrowser to populate gauges.
@@ -167,7 +168,7 @@ fn nturi_query(req: &PvField) -> Option<&PvStructure> {
     None
 }
 
-/// `archappl/getData` handler. Pulls pv/from/to/processing out of the NTURI
+/// `archappl/getData` handler. Pulls pv/from/to/pp/usereduced out of the NTURI
 /// query, runs `query_data` synchronously inside a `block_in_place` so we
 /// don't deadlock the runtime, and returns the columnar response.
 fn run_get_data_rpc(
