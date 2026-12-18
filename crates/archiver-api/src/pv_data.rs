@@ -164,14 +164,26 @@ async fn get_data_at_time(
             .collect();
         let mut by_peer: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for pv in pvs {
-            let name = archiver_core::registry::normalize_pv_name(&pv);
-            let canonical = alias_map.get(name).map_or(name, String::as_str);
-            if local_set.contains(canonical) {
-                local_pvs.push(pv);
-                continue;
-            }
-            match cluster.resolve_peer(canonical).await {
+        let canonicals: Vec<String> = pvs
+            .iter()
+            .map(|pv| {
+                let name = archiver_core::registry::normalize_pv_name(pv);
+                alias_map.get(name).map_or(name, String::as_str).to_string()
+            })
+            .collect();
+        let asked: Vec<String> = canonicals
+            .iter()
+            .filter(|c| !local_set.contains(*c))
+            .cloned()
+            .collect();
+        let mut owners = cluster.resolve_peers(&asked).await.into_iter();
+        for (pv, canonical) in pvs.into_iter().zip(canonicals) {
+            let owner = if local_set.contains(&canonical) {
+                None
+            } else {
+                owners.next().flatten()
+            };
+            match owner {
                 Some(resolved) => by_peer.entry(resolved.retrieval_url).or_default().push(pv),
                 None => local_pvs.push(pv),
             }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::cluster::{ClusterClient, RemoteStatusOutcome};
+use crate::cluster::{ClusterClient, RemoteStatusOutcome, ResolvedPeer};
 use crate::services::traits::{
     ApplianceIdentityDto, ClusterRouter, PeerDto, RemoteStatusOutcomeDto, ResolvedPeerDto,
 };
@@ -20,10 +20,12 @@ impl ClusterClientRouter {
 #[async_trait]
 impl ClusterRouter for ClusterClientRouter {
     async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.inner.resolve_peer(pv).await.map(|r| ResolvedPeerDto {
-            mgmt_url: r.mgmt_url,
-            retrieval_url: r.retrieval_url,
-        })
+        self.inner.resolve_peer(pv).await.map(resolved_dto)
+    }
+
+    async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
+        let owners = self.inner.resolve_peers(pvs).await;
+        owners.into_iter().map(|r| r.map(resolved_dto)).collect()
     }
 
     fn identity_name(&self) -> &str {
@@ -122,11 +124,12 @@ impl ClusterRouter for ClusterClientRouter {
     }
 
     async fn remote_pv_status_detailed(&self, pv: &str) -> RemoteStatusOutcomeDto {
-        match self.inner.remote_pv_status_detailed(pv).await {
-            RemoteStatusOutcome::Found(v) => RemoteStatusOutcomeDto::Found(v),
-            RemoteStatusOutcome::NotArchived => RemoteStatusOutcomeDto::NotArchived,
-            RemoteStatusOutcome::ApplianceDown => RemoteStatusOutcomeDto::ApplianceDown,
-        }
+        outcome_dto(self.inner.remote_pv_status_detailed(pv).await)
+    }
+
+    async fn remote_pv_statuses_detailed(&self, pvs: &[String]) -> Vec<RemoteStatusOutcomeDto> {
+        let outcomes = self.inner.remote_pv_statuses_detailed(pvs).await;
+        outcomes.into_iter().map(outcome_dto).collect()
     }
 
     async fn proxy_retrieval(
@@ -149,5 +152,20 @@ impl ClusterRouter for ClusterClientRouter {
         self.inner
             .proxy_data_at_time(peer_retrieval_url, at, pvs)
             .await
+    }
+}
+
+fn resolved_dto(r: ResolvedPeer) -> ResolvedPeerDto {
+    ResolvedPeerDto {
+        mgmt_url: r.mgmt_url,
+        retrieval_url: r.retrieval_url,
+    }
+}
+
+fn outcome_dto(outcome: RemoteStatusOutcome) -> RemoteStatusOutcomeDto {
+    match outcome {
+        RemoteStatusOutcome::Found(v) => RemoteStatusOutcomeDto::Found(v),
+        RemoteStatusOutcome::NotArchived => RemoteStatusOutcomeDto::NotArchived,
+        RemoteStatusOutcome::ApplianceDown => RemoteStatusOutcomeDto::ApplianceDown,
     }
 }

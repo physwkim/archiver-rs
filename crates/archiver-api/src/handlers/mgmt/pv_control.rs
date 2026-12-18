@@ -137,6 +137,20 @@ async fn bulk_archive_requests(
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
     let mut results = Vec::with_capacity(reqs.len());
 
+    let mut elsewhere = std::collections::HashMap::new();
+    if !is_proxied && let Some(ref cluster) = state.cluster {
+        let asked: Vec<String> = reqs
+            .iter()
+            .filter(|req| req.appliance.is_none())
+            .filter_map(|req| req.pv.as_deref())
+            .map(|raw| archiver_core::registry::parse_pv_with_protocol(raw).1)
+            .filter(|pv| !held_here(state, pv))
+            .map(str::to_string)
+            .collect();
+        let outcomes = cluster.remote_pv_statuses_detailed(&asked).await;
+        elsewhere.extend(asked.into_iter().zip(outcomes));
+    }
+
     // Group requests by target: None = local, Some(name) = peer appliance.
     let mut local_reqs = Vec::new();
     let mut peer_batches: std::collections::HashMap<String, Vec<&ArchivePvRequest>> =
@@ -170,15 +184,13 @@ async fn bulk_archive_requests(
             } else {
                 None
             }
-        } else if let Some(ref cluster) = state.cluster
-            && !held_here(state, pv)
-        {
-            let elsewhere = match cluster.remote_pv_status_detailed(pv).await {
+        } else if let Some(outcome) = elsewhere.get(pv) {
+            let refusal = match outcome {
                 RemoteStatusOutcomeDto::NotArchived => None,
                 RemoteStatusOutcomeDto::Found(_) => Some("Already archived on peer".to_string()),
                 RemoteStatusOutcomeDto::ApplianceDown => Some(PEER_SILENT.to_string()),
             };
-            if let Some(status) = elsewhere {
+            if let Some(status) = refusal {
                 results.push(BulkResult {
                     pv_name: pv.to_string(),
                     status,

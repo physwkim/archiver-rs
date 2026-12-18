@@ -900,6 +900,88 @@ async fn test_archive_pv_answers_a_pv_held_here_while_a_peer_does_not_answer() {
     }
 }
 
+/// A peer that gives `status` for every PV it is asked about: for a list
+/// in a getPVStatus POST each time, for one PV in a GET once, then
+/// refusing as a peer's rate limit does.
+async fn start_peer_answering_lists(status: &'static str) -> String {
+    let answered_one = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let one = move || {
+        let answered_one = answered_one.clone();
+        async move {
+            if answered_one.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(serde_json::Value::Null),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({"status": status})),
+                )
+            }
+        }
+    };
+    let list = move |axum::Json(pvs): axum::Json<Vec<String>>| async move {
+        let statuses: Vec<_> = pvs
+            .iter()
+            .map(|pv| serde_json::json!({"pvName": pv, "status": status}))
+            .collect();
+        axum::Json(statuses)
+    };
+    let app =
+        axum::Router::new().route("/mgmt/bpl/getPVStatus", axum::routing::get(one).post(list));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A batch asks a peer once about all its PVs, so a peer that refuses
+/// all but one request still has each of them found as its own.
+#[tokio::test]
+async fn test_archive_pv_batch_asks_a_peer_once() {
+    let peer_url = start_peer_answering_lists("Being archived").await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    let body = serde_json::json!([{"pv": "BATCH:A"}, {"pv": "BATCH:B"}, {"pv": "BATCH:C"}]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/archivePV")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let text = body_to_string(resp.into_body()).await;
+    let results: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(results.len(), 3, "{text}");
+    for r in &results {
+        assert_eq!(r["status"], "Already archived on peer", "{text}");
+    }
+}
+
+/// Routing a list by owner asks a peer once about all of it.
+#[tokio::test]
+async fn test_pv_status_list_asks_a_peer_once() {
+    let peer_url = start_peer_answering_lists("Being archived").await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/getPVStatus?cluster=true")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["PEER:A","PEER:B","PEER:C"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let text = body_to_string(resp.into_body()).await;
+    let results: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(results.len(), 3, "{text}");
+    for r in &results {
+        assert_eq!(r["status"], "Being archived", "{text}");
+    }
+}
+
 // --- Cluster + Auth tests ---
 
 /// Shared cluster internal key used by both local and peer in auth tests.

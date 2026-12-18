@@ -461,17 +461,28 @@ pub(super) async fn route_pvs(
         .into_iter()
         .collect();
 
-    for pv in pvs {
-        let canonical = alias_map.get(pv).cloned().unwrap_or_else(|| pv.clone());
-        if local_set.contains(&canonical) {
-            local.push(pv.clone());
-        } else if let Some(resolved) = cluster.resolve_peer(&canonical).await {
-            remote
+    let canonicals: Vec<String> = pvs
+        .iter()
+        .map(|pv| alias_map.get(pv).cloned().unwrap_or_else(|| pv.clone()))
+        .collect();
+    let asked: Vec<String> = canonicals
+        .iter()
+        .filter(|c| !local_set.contains(*c))
+        .cloned()
+        .collect();
+    let mut owners = cluster.resolve_peers(&asked).await.into_iter();
+    for (pv, canonical) in pvs.iter().zip(&canonicals) {
+        let owner = if local_set.contains(canonical) {
+            None
+        } else {
+            owners.next().flatten()
+        };
+        match owner {
+            Some(resolved) => remote
                 .entry(resolved.mgmt_url)
                 .or_default()
-                .push(pv.clone());
-        } else {
-            local.push(pv.clone());
+                .push(pv.clone()),
+            None => local.push(pv.clone()),
         }
     }
 

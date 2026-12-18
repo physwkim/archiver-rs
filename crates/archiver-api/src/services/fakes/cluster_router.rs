@@ -35,6 +35,12 @@ impl ClusterRouter for FakeClusterRouter {
         self.peer_pvs.get(pv).cloned()
     }
 
+    async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
+        pvs.iter()
+            .map(|pv| self.peer_pvs.get(pv).cloned())
+            .collect()
+    }
+
     fn identity_name(&self) -> &str {
         &self.identity.name
     }
@@ -109,6 +115,12 @@ impl ClusterRouter for FakeClusterRouter {
 
     async fn remote_pv_status_detailed(&self, _pv: &str) -> RemoteStatusOutcomeDto {
         RemoteStatusOutcomeDto::NotArchived
+    }
+
+    async fn remote_pv_statuses_detailed(&self, pvs: &[String]) -> Vec<RemoteStatusOutcomeDto> {
+        pvs.iter()
+            .map(|_| RemoteStatusOutcomeDto::NotArchived)
+            .collect()
     }
 
     async fn proxy_retrieval(

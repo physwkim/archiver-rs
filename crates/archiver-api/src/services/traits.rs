@@ -216,6 +216,9 @@ pub struct ApplianceIdentityDto {
 #[async_trait]
 pub trait ClusterRouter: Send + Sync {
     async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto>;
+    /// `resolve_peer` for each of `pvs`, in their order, asking each peer
+    /// once.
+    async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>>;
     fn identity_name(&self) -> &str;
     fn identity(&self) -> ApplianceIdentityDto;
     fn peers(&self) -> Vec<PeerDto>;
@@ -259,6 +262,9 @@ pub trait ClusterRouter: Send + Sync {
     /// negatively" from "at least one peer was unreachable" so callers
     /// can surface `Appliance Down` for the latter (Java parity c2d9f9e).
     async fn remote_pv_status_detailed(&self, pv: &str) -> RemoteStatusOutcomeDto;
+    /// `remote_pv_status_detailed` for each of `pvs`, in their order,
+    /// asking each peer once.
+    async fn remote_pv_statuses_detailed(&self, pvs: &[String]) -> Vec<RemoteStatusOutcomeDto>;
     async fn proxy_retrieval(
         &self,
         peer_retrieval_url: &str,
