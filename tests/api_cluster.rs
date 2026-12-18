@@ -452,6 +452,9 @@ async fn test_delete_dispatches_to_peer() {
             1,
         )
         .unwrap();
+    peer_reg
+        .set_status("PEER:Del", archiver_core::registry::PvStatus::Paused)
+        .unwrap();
     let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage).await;
 
     let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
@@ -481,6 +484,9 @@ async fn test_bulk_delete_with_data_deletes_a_peers_data() {
             &SampleMode::Monitor,
             1,
         )
+        .unwrap();
+    peer_reg
+        .set_status("PEER:Del", archiver_core::registry::PvStatus::Paused)
         .unwrap();
     let sample = archiver_core::types::ArchiverSample::new(
         SystemTime::now(),

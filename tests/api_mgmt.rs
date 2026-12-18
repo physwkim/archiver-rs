@@ -342,10 +342,17 @@ async fn test_delete_pv() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
     assert!(reg.get_pv("TEST:Counter").unwrap().is_some());
 
-    let resp = app
-        .oneshot(get_request("/mgmt/bpl/deletePV?pv=TEST:Counter"))
+    // As Java's DeletePV, a PV is deleted only once paused.
+    let call = |uri| app.clone().oneshot(get_request(uri));
+    let refused = call("/mgmt/bpl/deletePV?pv=TEST:Counter").await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(reg.get_pv("TEST:Counter").unwrap().is_some());
+    let paused = call("/mgmt/bpl/pauseArchivingPV?pv=TEST:Counter")
         .await
         .unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+
+    let resp = call("/mgmt/bpl/deletePV?pv=TEST:Counter").await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     // PV should be gone from registry.
     assert!(reg.get_pv("TEST:Counter").unwrap().is_none());
@@ -2069,6 +2076,33 @@ async fn test_a_pv_paused_while_a_parameter_change_waits_stays_paused() {
     let record = registry.get_pv("SIM:Sine").unwrap().unwrap();
     assert_eq!(record.status, PvStatus::Paused);
     assert_eq!(record.sample_mode, SampleMode::Scan { period_secs: 2.0 });
+}
+
+/// A PV resumed while deletePV waits on it is not deleted: the delete
+/// reads that the PV is paused once it holds it.
+#[tokio::test]
+async fn test_a_pv_resumed_while_a_delete_waits_is_kept() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let call = |uri: &'static str| {
+        let app = app.clone();
+        async move { app.oneshot(get_request(uri)).await.unwrap() }
+    };
+    let paused = call("/mgmt/bpl/pauseArchivingPV?pv=SIM:Sine").await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    let in_flight_move = locks.lock("SIM:Sine").await;
+    let request = tokio::spawn(call("/mgmt/bpl/deletePV?pv=SIM:Sine"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished(), "answered during the move");
+    let resumed = call("/mgmt/bpl/resumeArchivingPV?pv=SIM:Sine").await;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    drop(in_flight_move);
+    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("answered once the files are free")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let info = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine").await;
+    assert_eq!(info.status(), StatusCode::OK);
 }
 
 /// Every partition file under `dir`.

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -12,7 +10,6 @@ use crate::dto::mgmt::*;
 use crate::errors::ApiError;
 use crate::pv_input::{PvListInput, parse_archive_pv_list};
 use crate::services::traits::RemoteStatusOutcomeDto;
-use crate::state::PvsHeld;
 
 use super::{forward_all_peer_batches, route_pvs, try_mgmt_dispatch};
 
@@ -674,25 +671,20 @@ async fn delete_local_pv(
     delete_data: bool,
 ) -> Result<crate::usecases::delete_pv::DeletePvResult, ApiError> {
     let (st, owned) = (state.clone(), pv.to_string());
-    let delete = move |held: Option<Arc<PvsHeld>>| async move {
-        crate::usecases::delete_pv::delete_pv(
-            st.archiver_cmd.as_ref(),
-            st.pv_query.as_ref(),
-            st.pv_cmd.as_ref(),
-            st.storage.as_ref(),
-            &owned,
-            held.as_deref(),
-        )
+    state
+        .with_pvs_held(&[pv], move |held| async move {
+            crate::usecases::delete_pv::delete_pv(
+                st.archiver_cmd.as_ref(),
+                st.pv_query.as_ref(),
+                st.pv_cmd.as_ref(),
+                st.storage.as_ref(),
+                &owned,
+                &held,
+                delete_data,
+            )
+            .await
+        })
         .await
-    };
-    match delete_data {
-        true => {
-            state
-                .with_pvs_held(&[pv], move |held| delete(Some(held)))
-                .await
-        }
-        false => delete(None).await,
-    }
 }
 
 #[derive(Deserialize)]
