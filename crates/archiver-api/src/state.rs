@@ -54,7 +54,7 @@ pub struct AppState {
 
 /// What a change to PVs' stored files holds: no ETL move or other change
 /// works on their files, as a move reads, copies, then deletes a
-/// partition and the ETL skips a paused PV only when a run starts; and no
+/// partition and the ETL still finishes a paused PV's begun moves; and no
 /// archive, pause, resume, stop or delete of them runs but through `ops`,
 /// so a PV the change found paused stays paused until it ends.
 pub struct PvsHeld {
