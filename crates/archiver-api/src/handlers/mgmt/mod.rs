@@ -212,6 +212,18 @@ pub fn routes() -> Router<AppState> {
             get(p2::dropped_events_type_change_report),
         )
         .route(
+            "/mgmt/bpl/getPVsByDroppedEventsBuffer",
+            get(p2::pvs_by_dropped_events_buffer),
+        )
+        .route(
+            "/mgmt/bpl/getPVsByDroppedEventsTimestamp",
+            get(p2::pvs_by_dropped_events_timestamp),
+        )
+        .route(
+            "/mgmt/bpl/getPVsByDroppedEventsTypeChange",
+            get(p2::pvs_by_dropped_events_type_change),
+        )
+        .route(
             "/mgmt/bpl/getLostConnectionsReport",
             get(p2::lost_connections_report),
         )

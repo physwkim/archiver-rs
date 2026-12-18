@@ -967,6 +967,80 @@ pub async fn dropped_events_type_change_report(State(state): State<AppState>) ->
     axum::Json(entries).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct LimitQuery {
+    pub limit: Option<usize>,
+}
+
+/// Java's engine `DroppedEvents*Report`: `[{pvName, eventsDropped}]`,
+/// the count as a string, most first and by name on a tie, `limit` of
+/// them.
+fn pvs_by_dropped_events(
+    counters: Vec<(String, crate::services::traits::PvCountersDto)>,
+    dropped: impl Fn(&crate::services::traits::PvCountersDto) -> u64,
+    limit: Option<usize>,
+) -> Response {
+    let mut pvs: Vec<(String, u64)> = counters
+        .into_iter()
+        .map(|(pv, c)| {
+            let n = dropped(&c);
+            (pv, n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    pvs.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+    pvs.truncate(limit.unwrap_or(usize::MAX));
+    let entries: Vec<serde_json::Value> = pvs
+        .into_iter()
+        .map(|(pv, n)| serde_json::json!({ "pvName": pv, "eventsDropped": n.to_string() }))
+        .collect();
+    axum::Json(entries).into_response()
+}
+
+/// `GET /mgmt/bpl/getPVsByDroppedEventsBuffer?limit=<n>`
+pub async fn pvs_by_dropped_events_buffer(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    pvs_by_dropped_events(
+        state.archiver_query.all_pv_counters(),
+        |c| c.buffer_overflow_drops,
+        q.limit,
+    )
+}
+
+/// `GET /mgmt/bpl/getPVsByDroppedEventsTimestamp?limit=<n>`
+pub async fn pvs_by_dropped_events_timestamp(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    pvs_by_dropped_events(
+        state.archiver_query.all_pv_counters(),
+        |c| c.timestamp_drops,
+        q.limit,
+    )
+}
+
+/// `GET /mgmt/bpl/getPVsByDroppedEventsTypeChange?limit=<n>`: paused PVs
+/// left out, as Java's report does.
+pub async fn pvs_by_dropped_events_type_change(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let counters = state
+        .archiver_query
+        .all_pv_counters()
+        .into_iter()
+        .filter(|(pv, _)| {
+            !matches!(
+                state.pv_query.get_pv(pv),
+                Ok(Some(r)) if r.status == PvStatus::Paused
+            )
+        })
+        .collect();
+    pvs_by_dropped_events(counters, |c| c.type_change_drops, q.limit)
+}
+
 pub async fn lost_connections_report(State(state): State<AppState>) -> Response {
     let entries: Vec<serde_json::Value> = state
         .archiver_query

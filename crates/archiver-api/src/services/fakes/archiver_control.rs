@@ -12,6 +12,7 @@ struct FakeState {
     requests: HashMap<String, (RequestedSampling, RequestedProtocol)>,
     paused: HashSet<String>,
     stopped: HashSet<String>,
+    counters: HashMap<String, PvCountersDto>,
 }
 
 pub struct FakeArchiverControl {
@@ -26,8 +27,16 @@ impl FakeArchiverControl {
                 requests: HashMap::new(),
                 paused: HashSet::new(),
                 stopped: HashSet::new(),
+                counters: HashMap::new(),
             }),
         }
+    }
+
+    /// Report `counters` for `pv` as an archived PV's.
+    pub fn set_counters(&self, pv: &str, counters: PvCountersDto) {
+        let mut state = self.state.lock().unwrap();
+        state.archived.insert(pv.to_string());
+        state.counters.insert(pv.to_string(), counters);
     }
 
     /// The sampling and protocol of the last `archive_pv` call for `pv`.
@@ -89,35 +98,13 @@ impl ArchiverQuery for FakeArchiverControl {
     }
 
     fn all_pv_counters(&self) -> Vec<(String, PvCountersDto)> {
-        // Fake: return a zeroed counter per archived PV so handlers
-        // exercising this path see a sensible shape under test.
         let state = self.state.lock().unwrap();
         state
             .archived
             .iter()
-            .cloned()
             .map(|pv| {
-                (
-                    pv,
-                    PvCountersDto {
-                        events_received: 0,
-                        events_stored: 0,
-                        first_event_unix_secs: None,
-                        buffer_overflow_drops: 0,
-                        timestamp_drops: 0,
-                        type_change_drops: 0,
-                        disconnect_count: 0,
-                        last_disconnect_unix_secs: None,
-                        transient_error_count: 0,
-                        latest_observed_dbr: None,
-                        metadata_fetch_failures: 0,
-                        storage_append_timeouts: 0,
-                        storage_write_errors: 0,
-                        shard_closed_drops: 0,
-                        shutdown_abandoned_drops: 0,
-                        flush_losses: 0,
-                    },
-                )
+                let counters = state.counters.get(pv).cloned().unwrap_or_default();
+                (pv.clone(), counters)
             })
             .collect()
     }

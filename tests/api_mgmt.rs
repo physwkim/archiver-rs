@@ -733,6 +733,23 @@ async fn test_auth_allows_read_without_key() {
 }
 
 #[tokio::test]
+async fn test_auth_allows_the_dropped_events_reports_without_key() {
+    let (app, _dir) = build_test_app_with_auth().await;
+    for path in [
+        "getPVsByDroppedEventsBuffer",
+        "getPVsByDroppedEventsTimestamp",
+        "getPVsByDroppedEventsTypeChange",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(get_request(&format!("/mgmt/bpl/{path}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn test_auth_rejects_invalid_key() {
     let (app, _dir) = build_test_app_with_auth().await;
     let req = Request::builder()
@@ -2764,5 +2781,60 @@ async fn test_archive_pv_plain_list_keeps_the_protocol_prefix() {
     assert_eq!(
         engine.archive_request("LIST:BARE").map(|(_, p)| p),
         Some(archiver_core::registry::RequestedProtocol::Unnamed)
+    );
+}
+
+/// Java's getPVsByDroppedEvents* reports: `eventsDropped` as a string,
+/// most first and by name on a tie, `limit` of them; the type-change one
+/// leaves paused PVs out.
+#[tokio::test]
+async fn test_pvs_by_dropped_events_reports() {
+    use archiver_api::services::traits::PvCountersDto;
+    let (app, engine, registry, _dir) = build_test_app_with_fake_engine().await;
+    for (pv, drops) in [("PV:A", 3), ("PV:B", 7), ("PV:C", 3), ("PV:None", 0)] {
+        engine.set_counters(
+            pv,
+            PvCountersDto {
+                buffer_overflow_drops: drops,
+                timestamp_drops: drops,
+                type_change_drops: drops,
+                ..Default::default()
+            },
+        );
+        registry
+            .register_pv(
+                pv,
+                archiver_core::types::ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+            )
+            .unwrap();
+    }
+    registry.set_status("PV:C", PvStatus::Paused).unwrap();
+    let report = |path: &str| {
+        let app = app.clone();
+        let uri = format!("/mgmt/bpl/{path}");
+        async move { body_to_json(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await }
+    };
+    let all = serde_json::json!([
+        {"pvName": "PV:B", "eventsDropped": "7"},
+        {"pvName": "PV:A", "eventsDropped": "3"},
+        {"pvName": "PV:C", "eventsDropped": "3"},
+    ]);
+    assert_eq!(report("getPVsByDroppedEventsBuffer").await, all);
+    assert_eq!(report("getPVsByDroppedEventsTimestamp").await, all);
+    assert_eq!(
+        report("getPVsByDroppedEventsBuffer?limit=2").await,
+        serde_json::json!([
+            {"pvName": "PV:B", "eventsDropped": "7"},
+            {"pvName": "PV:A", "eventsDropped": "3"},
+        ])
+    );
+    assert_eq!(
+        report("getPVsByDroppedEventsTypeChange").await,
+        serde_json::json!([
+            {"pvName": "PV:B", "eventsDropped": "7"},
+            {"pvName": "PV:A", "eventsDropped": "3"},
+        ])
     );
 }

@@ -104,7 +104,7 @@ pub trait ArchiverQuery: Send + Sync {
 /// Trait-local counter snapshot. Mirrors `archiver_engine::channel_manager::
 /// PvCountersSnapshot`; we re-declare it here so handlers don't depend
 /// on the engine crate directly.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PvCountersDto {
     pub events_received: u64,
     pub events_stored: u64,
