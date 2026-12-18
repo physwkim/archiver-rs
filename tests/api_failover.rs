@@ -282,6 +282,58 @@ async fn failover_tolerates_unreachable_peer() {
     assert_eq!(arr[0]["val"], 42.0);
 }
 
+/// A window that ends at the earliest date a calendar can name starts a
+/// day before it when `from` is absent; asking a peer for it must not
+/// take the request down.
+#[tokio::test]
+async fn failover_answers_a_window_at_the_earliest_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Year,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "PV:Local",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry.clone()));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: Some(Arc::new(FailoverState {
+            peers: vec!["http://127.0.0.1:1/retrieval".to_string()], // dead port
+            timeout: Duration::from_secs(1),
+        })),
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+
+    let app = build_router(state, &SecurityConfig::default());
+    let req = Request::builder()
+        .uri("/retrieval/data/getData.json?pv=PV:Local&to=-262143-01-01T00:00:00Z")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 /// A failover fetch from a peer is answered from local storage alone: two
 /// archivers naming each other as peers would otherwise fetch from each
 /// other without end. A client's own request still asks the peers.

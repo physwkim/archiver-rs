@@ -64,15 +64,19 @@ pub fn instant_or(s: Option<&str>, default: SystemTime) -> Result<SystemTime, St
 
 /// The window a getData request names, as Java's
 /// `DataRetrievalServlet.getRequestTimes` reads it (l.690-713): `to` is an
-/// hour from now when absent and `from` a day before `to`; one that does
-/// not parse, or a `to` before `from`, is refused with the reason.
+/// hour from now when absent and `from` a day before `to`, though never
+/// before the earliest date a calendar names, so both ends can be written
+/// as dates; one that does not parse, or a `to` before `from`, is refused
+/// with the reason.
 pub fn request_window(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(SystemTime, SystemTime), String> {
     let now = SystemTime::now();
     let end = instant_or(to, now.checked_add(DEFAULT_END_AHEAD).unwrap_or(now))?;
-    let start = instant_or(from, end.checked_sub(DEFAULT_WINDOW).unwrap_or(end))?;
+    let earliest = SystemTime::from(chrono::DateTime::<chrono::Utc>::MIN_UTC);
+    let day_before = end.checked_sub(DEFAULT_WINDOW).unwrap_or(end);
+    let start = instant_or(from, day_before.max(earliest))?;
     if end < start {
         return Err(format!(
             "end {} is before start {}",
