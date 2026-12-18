@@ -3,13 +3,13 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::{Protocol, RequestedSampling};
+use archiver_core::registry::{RequestedProtocol, RequestedSampling};
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
 struct FakeState {
     archived: HashSet<String>,
-    requests: HashMap<String, (RequestedSampling, Protocol)>,
+    requests: HashMap<String, (RequestedSampling, RequestedProtocol)>,
     paused: HashSet<String>,
     stopped: HashSet<String>,
 }
@@ -31,7 +31,7 @@ impl FakeArchiverControl {
     }
 
     /// The sampling and protocol of the last `archive_pv` call for `pv`.
-    pub fn archive_request(&self, pv: &str) -> Option<(RequestedSampling, Protocol)> {
+    pub fn archive_request(&self, pv: &str) -> Option<(RequestedSampling, RequestedProtocol)> {
         self.state.lock().unwrap().requests.get(pv).cloned()
     }
 }
@@ -129,7 +129,7 @@ impl ArchiverCommand for FakeArchiverControl {
         &self,
         pv: &str,
         requested: &RequestedSampling,
-        protocol: Protocol,
+        protocol: RequestedProtocol,
     ) -> anyhow::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.archived.insert(pv.to_string());

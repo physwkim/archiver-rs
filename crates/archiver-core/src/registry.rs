@@ -60,16 +60,41 @@ pub fn normalize_pv_name(name: &str) -> &str {
     name.strip_suffix(".VAL").unwrap_or(name)
 }
 
-/// Like [`normalize_pv_name`] but also reports the protocol the prefix
-/// asked for. Returns `(Protocol::Ca, name)` when no prefix is present.
-pub fn parse_pv_with_protocol(name: &str) -> (Protocol, &str) {
-    if let Some(rest) = name.strip_prefix("pva://") {
-        (Protocol::Pva, rest.strip_suffix(".VAL").unwrap_or(rest))
-    } else if let Some(rest) = name.strip_prefix("ca://") {
-        (Protocol::Ca, rest.strip_suffix(".VAL").unwrap_or(rest))
-    } else {
-        (Protocol::Ca, name.strip_suffix(".VAL").unwrap_or(name))
+/// The protocol an archive request asked for. A bare name names none:
+/// a PV already in the registry keeps its own, a new one uses CA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedProtocol {
+    Named(Protocol),
+    Unnamed,
+}
+
+impl RequestedProtocol {
+    /// The protocol to archive with, given the one the PV's record has.
+    pub fn or_stored(self, stored: Option<Protocol>) -> Protocol {
+        match self {
+            Self::Named(p) => p,
+            Self::Unnamed => stored.unwrap_or_default(),
+        }
     }
+}
+
+impl From<Protocol> for RequestedProtocol {
+    fn from(p: Protocol) -> Self {
+        Self::Named(p)
+    }
+}
+
+/// Like [`normalize_pv_name`] but also reports the protocol the prefix
+/// asked for.
+pub fn parse_pv_with_protocol(name: &str) -> (RequestedProtocol, &str) {
+    let (protocol, rest) = if let Some(rest) = name.strip_prefix("pva://") {
+        (Protocol::Pva.into(), rest)
+    } else if let Some(rest) = name.strip_prefix("ca://") {
+        (Protocol::Ca.into(), rest)
+    } else {
+        (RequestedProtocol::Unnamed, name)
+    };
+    (protocol, rest.strip_suffix(".VAL").unwrap_or(rest))
 }
 
 /// Strip a trailing `.<FIELD>` suffix (e.g. `.HIHI`, `.LOLO`, `.DESC`) from
@@ -1076,6 +1101,20 @@ fn is_duplicate_column_error(e: &rusqlite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_name_leaves_the_protocol_to_the_record() {
+        let (p, name) = parse_pv_with_protocol("PV:A.VAL");
+        assert_eq!((p, name), (RequestedProtocol::Unnamed, "PV:A"));
+        assert_eq!(p.or_stored(Some(Protocol::Pva)), Protocol::Pva);
+        assert_eq!(p.or_stored(None), Protocol::Ca);
+        let (p, name) = parse_pv_with_protocol("ca://PV:A");
+        assert_eq!(name, "PV:A");
+        assert_eq!(p.or_stored(Some(Protocol::Pva)), Protocol::Ca);
+        let (p, name) = parse_pv_with_protocol("pva://PV:A.VAL");
+        assert_eq!(name, "PV:A");
+        assert_eq!(p.or_stored(None), Protocol::Pva);
+    }
 
     /// Re-registering an existing PV updates only the columns
     /// register_pv owns; metadata and the committed last_timestamp

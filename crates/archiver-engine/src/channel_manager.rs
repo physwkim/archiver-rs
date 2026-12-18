@@ -20,7 +20,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
 use archiver_core::registry::{
-    Protocol, PvRecord, PvRegistry, PvStatus, RequestedSampling, SampleMode,
+    Protocol, PvRecord, PvRegistry, PvStatus, RequestedProtocol, RequestedSampling, SampleMode,
 };
 use archiver_core::storage::traits::{AppendMeta, IngestFlushResult, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
@@ -904,7 +904,7 @@ impl ChannelManager {
         &self,
         pv_name: &str,
         requested: &RequestedSampling,
-        protocol: Protocol,
+        protocol: impl Into<RequestedProtocol>,
     ) -> anyhow::Result<()> {
         // Serialise with pause/resume/stop/destroy on the same PV.
         let _g = self.lock_op(pv_name).await?;
@@ -912,6 +912,9 @@ impl ChannelManager {
         if self.channels.contains_key(pv_name) {
             anyhow::bail!("PV {pv_name} is already being archived");
         }
+        let protocol = protocol
+            .into()
+            .or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
 
         // Atomically claim the PV to prevent concurrent archive_pv races.
         // The guard ensures cleanup even if this future is cancelled.

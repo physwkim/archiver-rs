@@ -94,7 +94,7 @@ impl ArchiverCommand for ChannelArchiverControl {
         &self,
         pv: &str,
         requested: &RequestedSampling,
-        protocol: archiver_core::registry::Protocol,
+        protocol: archiver_core::registry::RequestedProtocol,
     ) -> anyhow::Result<()> {
         self.inner.archive_pv(pv, requested, protocol).await
     }

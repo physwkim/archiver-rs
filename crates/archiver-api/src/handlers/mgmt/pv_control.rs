@@ -285,7 +285,7 @@ async fn archive_single_pv(
     pv: &str,
     req: &ArchivePvRequest,
     requested: &RequestedSampling,
-    protocol: archiver_core::registry::Protocol,
+    protocol: archiver_core::registry::RequestedProtocol,
     headers: &HeaderMap,
 ) -> Response {
     let appliance = req.appliance.as_deref();

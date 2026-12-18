@@ -668,3 +668,33 @@ async fn a_field_added_to_a_running_pva_pv_is_read_from_its_structure() {
 
     live.shutdown().await;
 }
+
+/// Re-archiving a paused PVA PV by its bare name keeps it on PVA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_rearchive_of_a_paused_pva_pv_stays_on_pva() {
+    const PV: &str = "SMOKE:PVA:REARCHIVE";
+    let t0 = SystemTime::now();
+    let live = Live::start(PV, nt_double(1.0, t0)).await;
+    live.archive(&SampleMode::Monitor, &[]).await;
+    let from = t0 - Duration::from_secs(60);
+    let to = SystemTime::now() + Duration::from_secs(60);
+    live.wait_stored(from, to, &[1.0], Duration::from_secs(20))
+        .await;
+    live.mgr.pause_pv(PV).await.unwrap();
+
+    let (protocol, name) = archiver_core::registry::parse_pv_with_protocol(PV);
+    live.mgr
+        .archive_pv(
+            name,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            protocol,
+        )
+        .await
+        .unwrap();
+    let rec = live.registry.get_pv(PV).unwrap().unwrap();
+    assert_eq!(rec.protocol, Protocol::Pva);
+    assert_eq!(rec.status, PvStatus::Active);
+    live.wait_connected(true, Duration::from_secs(10)).await;
+
+    live.shutdown().await;
+}

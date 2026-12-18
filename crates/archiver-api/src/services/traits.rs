@@ -148,7 +148,7 @@ pub trait ArchiverCommand: Send + Sync {
         &self,
         pv: &str,
         requested: &RequestedSampling,
-        protocol: archiver_core::registry::Protocol,
+        protocol: archiver_core::registry::RequestedProtocol,
     ) -> anyhow::Result<()>;
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn resume_pv(&self, pv: &str) -> anyhow::Result<()>;
