@@ -41,11 +41,12 @@ use archiver_core::storage::traits::{EventStream, PostProcessor, StoragePlugin};
 use archiver_core::types::{ArchiverSample, epoch_parts};
 
 use crate::FailoverState;
+use crate::cluster::{Elsewhere, OwnerAnswer, ask_owner};
 use crate::pv_data::{
     GetDataParams, RetrievalParams, parse_retrieval_params, peer_silent, read_request,
     resolve_requested, stored_here, unknown_pv,
 };
-use crate::services::traits::{ClusterRouter, PeerLookupDto, PvQueryRepository, ResolvedPeerDto};
+use crate::services::traits::{ClusterRouter, PvQueryRepository, ResolvedPeerDto};
 
 /// Maximum samples a single PVA RPC call may return.
 const PVA_RPC_LIMIT: usize = 1_000_000;
@@ -234,12 +235,12 @@ async fn answer(
     if !resolve_requested(pv_query, rp) {
         let mut silent = false;
         if let Some(cluster) = cluster {
-            match cluster.locate_peer(&rp.pv_name).await {
-                PeerLookupDto::Owner(owner) => {
-                    return read_from_owner(cluster, &owner, params, rp).await;
-                }
-                PeerLookupDto::NotArchived => {}
-                PeerLookupDto::Unknown => silent = true,
+            let asked = &*rp;
+            let read = |owner| async move { read_from_owner(cluster, &owner, params, asked).await };
+            match ask_owner(cluster, &asked.pv_name, read).await {
+                Elsewhere::Answered(samples) => return samples,
+                Elsewhere::NotArchived => {}
+                Elsewhere::Silent => silent = true,
             }
         }
         if !stored_here(storage.as_ref(), &rp.pv_name)? {
@@ -260,8 +261,36 @@ async fn read_from_owner(
     owner: &ResolvedPeerDto,
     params: &GetDataParams,
     rp: &RetrievalParams,
-) -> anyhow::Result<Vec<ArchiverSample>> {
-    let pv = rp.pv_name.as_str();
+) -> OwnerAnswer<anyhow::Result<Vec<ArchiverSample>>> {
+    let resp = match owner_answer(cluster, owner, params).await {
+        Ok(resp) => resp,
+        Err(e) => return OwnerAnswer::Holds(Err(e)),
+    };
+    let status = resp.status();
+    let read = async {
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "the appliance archiving {} answered {status}: {}",
+                rp.pv_name,
+                String::from_utf8_lossy(&body)
+            );
+        }
+        if body.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = PbBytesReader::from_bytes(body.into())?;
+        Ok(drained(Box::new(reader), rp))
+    };
+    OwnerAnswer::by(status, read.await)
+}
+
+/// `owner`'s `getData.raw` answer to `params`.
+async fn owner_answer(
+    cluster: &dyn ClusterRouter,
+    owner: &ResolvedPeerDto,
+    params: &GetDataParams,
+) -> anyhow::Result<axum::response::Response> {
     // The owner sends no more than this answer keeps of it.
     let limit = PVA_RPC_LIMIT.to_string();
     let query = [
@@ -277,22 +306,9 @@ async fn read_from_owner(
     .filter_map(|(name, value)| Some(format!("{name}={}", urlencoding::encode(value?))))
     .collect::<Vec<_>>()
     .join("&");
-    let resp = cluster
+    cluster
         .proxy_retrieval(&owner.retrieval_url, "data/getData.raw", &query)
-        .await?;
-    let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
-    if !status.is_success() {
-        anyhow::bail!(
-            "the appliance archiving {pv} answered {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
-    if body.is_empty() {
-        return Ok(Vec::new());
-    }
-    let reader = PbBytesReader::from_bytes(body.into())?;
-    Ok(drained(Box::new(reader), rp))
+        .await
 }
 
 /// `archappl/getDataAtTime` handler. Returns one row containing the last
@@ -742,6 +758,46 @@ mod tests {
                 "http://owner/retrieval/data/getData.raw?pv=MTR%3AX.RBV&limit={PVA_RPC_LIMIT}"
             )]
         );
+    }
+
+    /// `getData` of a PV whose cached owner has since given it up reads it
+    /// from the appliance holding it now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_pv_its_cached_owner_gave_up_reads_it_where_it_went() {
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let peer = |name: &str| crate::services::traits::ResolvedPeerDto {
+            mgmt_url: format!("http://{name}/mgmt/bpl"),
+            retrieval_url: format!("http://{name}/retrieval"),
+        };
+        let router = crate::services::fakes::FakeClusterRouter::new(identity, Vec::new())
+            .with_moved_pv("MOVED:PV", peer("before"), peer("after"))
+            .with_retrieval_answer(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let pv_query = RegistryRepository::new(Arc::new(PvRegistry::in_memory().unwrap()));
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            Some(&router),
+            &[("pv", "MOVED:PV".to_string())],
+        )
+        .unwrap();
+        assert!(values.is_empty());
+        let asked = |at: &str| {
+            format!("http://{at}/retrieval/data/getData.raw?pv=MOVED%3APV&limit={PVA_RPC_LIMIT}")
+        };
+        assert_eq!(router.retrievals(), [asked("before"), asked("after")]);
     }
 
     /// `getData` of a PV neither registered nor stored is refused, as the

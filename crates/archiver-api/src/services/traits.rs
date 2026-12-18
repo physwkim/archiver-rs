@@ -231,6 +231,8 @@ pub trait ClusterRouter: Send + Sync {
     /// Which peer archives `pv`, with "none does" kept apart from "one
     /// that might did not answer".
     async fn locate_peer(&self, pv: &str) -> PeerLookupDto;
+    /// Forget the owner `locate_peer` may have cached for `pv`.
+    fn forget_owner(&self, pv: &str);
     /// `locate_peer` for each of `pvs`, in their order, asking each peer
     /// once.
     async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto>;

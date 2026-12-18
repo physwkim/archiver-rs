@@ -14,8 +14,9 @@ use archiver_core::storage::traits::{EventStream, PostProcessor};
 use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
 
 use crate::AppState;
+use crate::cluster::{Elsewhere, OwnerAnswer, ask_owner};
 use crate::errors::ApiError;
-use crate::services::traits::{ClusterRouter, PeerLookupDto, PvQueryRepository, ResolvedPeerDto};
+use crate::services::traits::{ClusterRouter, PvQueryRepository, ResolvedPeerDto};
 
 /// Maximum number of samples a single retrieval request can return.
 const MAX_RETRIEVAL_LIMIT: usize = 1_000_000;
@@ -29,7 +30,7 @@ async fn send_to_owner(
     path: &str,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-) -> Response {
+) -> OwnerAnswer<Response> {
     let qs = uri.query().unwrap_or("");
 
     // Java parity (d1d436d): default to a 302 Found redirect to the
@@ -49,22 +50,24 @@ async fn send_to_owner(
             location.push('?');
             location.push_str(qs);
         }
-        return (
+        let redirect = (
             StatusCode::FOUND,
             [(axum::http::header::LOCATION, location)],
-        )
-            .into_response();
+        );
+        return OwnerAnswer::Holds(redirect.into_response());
     }
 
     match cluster
         .proxy_retrieval(&owner.retrieval_url, path, qs)
         .await
     {
-        Ok(resp) => resp,
-        Err(e) => ApiError::bad_gateway(format!(
-            "the appliance archiving {pv} did not answer: {e:#}"
-        ))
-        .into_response(),
+        Ok(resp) => OwnerAnswer::of(resp),
+        Err(e) => OwnerAnswer::Holds(
+            ApiError::bad_gateway(format!(
+                "the appliance archiving {pv} did not answer: {e:#}"
+            ))
+            .into_response(),
+        ),
     }
 }
 
@@ -453,19 +456,22 @@ async fn locate(
     if resolve_requested(state.pv_query.as_ref(), rp) {
         return None;
     }
-    // A request a peer sent is not sent on, so none goes round.
-    let from_peer = headers.get("X-Archiver-Proxied").is_some();
+    // A request a peer sent is not sent on, so none goes round; the peer
+    // sent it here by a lookup the PV has since left.
+    if headers.get("X-Archiver-Proxied").is_some() {
+        return Some(crate::cluster::not_held(unknown_pv(&rp.pv_name)));
+    }
     let mut silent = false;
-    if let Some(cluster) = state.cluster.as_deref().filter(|_| !from_peer) {
+    if let Some(cluster) = state.cluster.as_deref() {
         // A peer finds the name as this appliance would: a PV of it
         // whole, or its PV, with its field.
-        match cluster.locate_peer(&rp.pv_name).await {
-            PeerLookupDto::Owner(owner) => {
-                let pv = &rp.pv_name;
-                return Some(send_to_owner(cluster, &owner, pv, path, headers, uri).await);
-            }
-            PeerLookupDto::NotArchived => {}
-            PeerLookupDto::Unknown => silent = true,
+        let pv = rp.pv_name.as_str();
+        let send =
+            |owner| async move { send_to_owner(cluster, &owner, pv, path, headers, uri).await };
+        match ask_owner(cluster, pv, send).await {
+            Elsewhere::Answered(resp) => return Some(resp),
+            Elsewhere::NotArchived => {}
+            Elsewhere::Silent => silent = true,
         }
     }
     match stored_here(state.storage.as_ref(), &rp.pv_name) {

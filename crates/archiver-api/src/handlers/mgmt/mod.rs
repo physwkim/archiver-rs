@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::AppState;
+use crate::cluster::{Elsewhere, OwnerAnswer, ask_owner};
 use crate::dto::mgmt::BulkResult;
 use crate::errors::ApiError;
 use crate::services::traits::{ClusterRouter, PeerLookupDto, ResolvedPeerDto};
@@ -377,41 +378,71 @@ pub(super) async fn try_mgmt_dispatch(
     qs: &str,
     headers: &HeaderMap,
 ) -> Option<Response> {
-    let (cluster, owner) = match mgmt_owner(state, pv, headers).await? {
-        Ok(owner) => owner,
-        Err(refused) => return Some(refused),
+    let (cluster, canonical) = match dispatch_of(state, pv, headers) {
+        Dispatch::Here => return None,
+        Dispatch::Refused(refused) => return Some(refused),
+        Dispatch::Sent(cluster, canonical) => (cluster, canonical),
     };
-    let forwarded = cluster.proxy_mgmt_get(&owner.mgmt_url, endpoint, qs).await;
-    Some(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+    let cluster_ref = cluster.as_ref();
+    let forward = |owner: ResolvedPeerDto| async move {
+        let forwarded = cluster_ref
+            .proxy_mgmt_get(&owner.mgmt_url, endpoint, qs)
+            .await;
+        OwnerAnswer::of(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+    };
+    answered_elsewhere(
+        ask_owner(cluster.as_ref(), &canonical, forward).await,
+        &canonical,
+    )
 }
 
-/// The peer a management request for `pv` goes to, `None` when it is
-/// answered here; a refusal when a peer that might own it did not
-/// answer, since answering here could make a second owner or deny one.
-async fn mgmt_owner(
-    state: &AppState,
-    pv: &str,
-    headers: &HeaderMap,
-) -> Option<Result<(Arc<dyn ClusterRouter>, ResolvedPeerDto), Response>> {
+/// Where a management request for a PV goes.
+enum Dispatch {
+    Here,
+    Refused(Response),
+    /// To the cluster, by the PV's canonical name.
+    Sent(Arc<dyn ClusterRouter>, String),
+}
+
+/// Where a management request for `pv` goes. A request a peer sent is
+/// not sent on, so none goes round, and is refused when nothing here
+/// holds `pv`.
+fn dispatch_of(state: &AppState, pv: &str, headers: &HeaderMap) -> Dispatch {
     if headers.get("X-Archiver-Proxied").is_some() {
-        return None;
+        let name = archiver_core::registry::normalize_pv_name(pv);
+        return match crate::pv_data::requested_here(state.pv_query.as_ref(), name) {
+            Some(_) => Dispatch::Here,
+            None => Dispatch::Refused(crate::cluster::not_held(format!(
+                "PV {name} is not archived on this appliance"
+            ))),
+        };
     }
-    let cluster = state.cluster.as_ref()?;
-    let canonical = state.pv_query.canonical_name(pv).ok()?;
+    let Some(cluster) = state.cluster.as_ref() else {
+        return Dispatch::Here;
+    };
+    let Ok(canonical) = state.pv_query.canonical_name(pv) else {
+        return Dispatch::Here;
+    };
     // Real PV exists locally → handle locally.
     if let Ok(Some(rec)) = state.pv_query.get_pv(&canonical)
         && rec.alias_for.is_none()
     {
-        return None;
+        return Dispatch::Here;
     }
-    match cluster.locate_peer(&canonical).await {
-        PeerLookupDto::Owner(owner) => Some(Ok((cluster.clone(), owner))),
-        PeerLookupDto::NotArchived => None,
-        PeerLookupDto::Unknown => Some(Err(ApiError::Conflict(format!(
-            "PV {canonical}: {}",
-            pv_control::PEER_SILENT
-        ))
-        .into_response())),
+    Dispatch::Sent(cluster.clone(), canonical)
+}
+
+/// The answer to a management request the cluster gave, `None` when it
+/// is answered here; a refusal when a peer that might own the PV did not
+/// answer, since answering here could make a second owner or deny one.
+fn answered_elsewhere(asked: Elsewhere<Response>, canonical: &str) -> Option<Response> {
+    match asked {
+        Elsewhere::Answered(resp) => Some(resp),
+        Elsewhere::NotArchived => None,
+        Elsewhere::Silent => Some(
+            ApiError::Conflict(format!("PV {canonical}: {}", pv_control::PEER_SILENT))
+                .into_response(),
+        ),
     }
 }
 
@@ -426,19 +457,27 @@ pub(super) async fn try_mgmt_dispatch_post(
     body: axum::body::Bytes,
     headers: &HeaderMap,
 ) -> Option<Response> {
-    let (cluster, owner) = match mgmt_owner(state, pv, headers).await? {
-        Ok(owner) => owner,
-        Err(refused) => return Some(refused),
+    let (cluster, canonical) = match dispatch_of(state, pv, headers) {
+        Dispatch::Here => return None,
+        Dispatch::Refused(refused) => return Some(refused),
+        Dispatch::Sent(cluster, canonical) => (cluster, canonical),
     };
     let endpoint_with_qs = if qs.is_empty() {
         endpoint.to_string()
     } else {
         format!("{endpoint}?{qs}")
     };
-    let forwarded = cluster
-        .proxy_mgmt_post(&owner.mgmt_url, &endpoint_with_qs, body)
-        .await;
-    Some(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+    let (cluster_ref, endpoint_with_qs, body) = (cluster.as_ref(), &endpoint_with_qs, &body);
+    let forward = |owner: ResolvedPeerDto| async move {
+        let forwarded = cluster_ref
+            .proxy_mgmt_post(&owner.mgmt_url, endpoint_with_qs, body.clone())
+            .await;
+        OwnerAnswer::of(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+    };
+    answered_elsewhere(
+        ask_owner(cluster.as_ref(), &canonical, forward).await,
+        &canonical,
+    )
 }
 
 /// Where each PV of a bulk request goes, by cluster ownership.

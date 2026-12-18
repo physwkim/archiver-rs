@@ -84,6 +84,24 @@ async fn build_cluster_test_app_with_etl(
     reassign_appliance_enabled: bool,
     etl_chain: Vec<Arc<archiver_core::etl::executor::EtlExecutor>>,
 ) -> axum::Router {
+    build_cluster_test_app_with_peers(
+        local_registry,
+        local_storage,
+        &[peer_url],
+        reassign_appliance_enabled,
+        etl_chain,
+    )
+    .await
+}
+
+/// An appliance whose peers, `peer0` on, are at `peer_urls`.
+async fn build_cluster_test_app_with_peers(
+    local_registry: Arc<PvRegistry>,
+    local_storage: Arc<dyn archiver_core::storage::traits::StoragePlugin>,
+    peer_urls: &[&str],
+    reassign_appliance_enabled: bool,
+    etl_chain: Vec<Arc<archiver_core::etl::executor::EtlExecutor>>,
+) -> axum::Router {
     let (channel_mgr, _rx) = common::manager(local_registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
 
@@ -97,12 +115,16 @@ async fn build_cluster_test_app_with_etl(
         },
         cache_ttl_secs: 1,
         peer_timeout_secs: 5,
-        peers: vec![PeerConfig {
-            name: "peer0".to_string(),
-            mgmt_url: format!("{peer_url}/mgmt/bpl"),
-            retrieval_url: format!("{peer_url}/retrieval"),
-            api_key: None,
-        }],
+        peers: peer_urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| PeerConfig {
+                name: format!("peer{i}"),
+                mgmt_url: format!("{url}/mgmt/bpl"),
+                retrieval_url: format!("{url}/retrieval"),
+                api_key: None,
+            })
+            .collect(),
         api_key: None,
         reassign_appliance_enabled,
     };
@@ -524,7 +546,8 @@ async fn test_x_archiver_proxied_prevents_loop() {
     let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
 
     // With X-Archiver-Proxied header, should NOT attempt cluster proxy.
-    // It handles the request locally instead and refuses the unknown PV.
+    // It is answered here, where nothing holds the PV the sender's lookup
+    // named this appliance for.
     let resp = app
         .oneshot(get_request_with_header(
             "/mgmt/bpl/pauseArchivingPV?pv=NONEXIST:PV",
@@ -533,7 +556,7 @@ async fn test_x_archiver_proxied_prevents_loop() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
 }
 
 #[tokio::test]
@@ -602,6 +625,90 @@ async fn test_retrieval_proxies_to_peer() {
     let location = resp.headers().get("location").unwrap().to_str().unwrap();
     assert!(location.contains("/retrieval/data/getData.json"));
     assert!(location.contains("PEER%3AData") || location.contains("PEER:Data"));
+}
+
+/// A request sent on to a cached owner the PV has since left reaches the
+/// appliance that holds it now, a management request as a data one, and a
+/// batch too.
+#[tokio::test]
+async fn test_a_request_follows_a_pv_its_cached_owner_gave_up() {
+    use archiver_core::types::ArchDbType;
+    const PV: &str = "MOVED:PV";
+    let (reg0, storage0, _dir0) = new_registry_and_storage();
+    let (reg1, storage1, _dir1) = new_registry_and_storage();
+    reg0.register_pv(PV, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    let (url0, _h0) = start_mock_peer(reg0.clone(), storage0).await;
+    let (url1, _h1) = start_mock_peer(reg1.clone(), storage1).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app_with_peers(
+        local_reg,
+        local_storage,
+        &[&url0, &url1],
+        false,
+        Vec::new(),
+    )
+    .await;
+    let moved = |from: &PvRegistry, to: &PvRegistry| {
+        from.remove_pv(PV).unwrap();
+        to.register_pv(PV, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+    };
+    let data = || {
+        Request::builder()
+            .uri(format!("/retrieval/data/getData.json?pv={PV}"))
+            .header("redirect", "false")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Looked up, and cached, on peer0.
+    let resp = app.clone().oneshot(data()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let paused = |reg: &PvRegistry| {
+        reg.get_pv(PV).unwrap().unwrap().status == archiver_core::registry::PvStatus::Paused
+    };
+
+    moved(&reg0, &reg1);
+    let resp = app
+        .clone()
+        .oneshot(get_request(&format!("/mgmt/bpl/pauseArchivingPV?pv={PV}")))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = body_to_string(resp.into_body()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(paused(&reg1));
+
+    moved(&reg1, &reg0);
+    let batch = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/pauseArchivingPV")
+        .header("content-type", "text/plain")
+        .body(Body::from(PV))
+        .unwrap();
+    let resp = app.clone().oneshot(batch).await.unwrap();
+    let text = body_to_string(resp.into_body()).await;
+    assert!(paused(&reg0), "{text}");
+
+    moved(&reg0, &reg1);
+    let resp = app.clone().oneshot(data()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    moved(&reg1, &reg0);
+    let body = serde_json::json!({"pvName": PV, "archiveFields": ["HIHI"]});
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/mgmt/bpl/putPVTypeInfo?pv={PV}&override=true"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let text = body_to_string(resp.into_body()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(reg0.get_pv(PV).unwrap().unwrap().archive_fields, ["HIHI"]);
 }
 
 /// A field name goes to the peer whose PV archives that field, and to no

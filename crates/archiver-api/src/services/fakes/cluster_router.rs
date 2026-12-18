@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -12,12 +13,16 @@ use crate::services::traits::{
 pub struct FakeClusterRouter {
     identity: ApplianceIdentityDto,
     peers: Vec<PeerDto>,
-    peer_pvs: HashMap<String, ResolvedPeerDto>,
+    peer_pvs: Mutex<HashMap<String, ResolvedPeerDto>>,
+    /// Where a PV is located once its owner is forgotten.
+    moved: Mutex<HashMap<String, ResolvedPeerDto>>,
+    /// Retrieval URLs of peers that disown every PV sent them.
+    disowning: HashSet<String>,
     /// The body every retrieval proxied to a peer answers with; an empty
     /// JSON list when unset.
     retrieval_answer: Option<Bytes>,
     /// Each retrieval proxied, as `<peer url>/<path>?<query>`.
-    retrievals: std::sync::Mutex<Vec<String>>,
+    retrievals: Mutex<Vec<String>>,
     /// Whether a peer did not answer for a PV routed to none.
     silent: bool,
 }
@@ -27,9 +32,11 @@ impl FakeClusterRouter {
         Self {
             identity,
             peers,
-            peer_pvs: HashMap::new(),
+            peer_pvs: Mutex::new(HashMap::new()),
+            moved: Mutex::new(HashMap::new()),
+            disowning: HashSet::new(),
             retrieval_answer: None,
-            retrievals: std::sync::Mutex::new(Vec::new()),
+            retrievals: Mutex::new(Vec::new()),
             silent: false,
         }
     }
@@ -40,8 +47,19 @@ impl FakeClusterRouter {
     }
 
     pub fn with_pv_routing(mut self, pv: &str, resolved: ResolvedPeerDto) -> Self {
-        self.peer_pvs.insert(pv.to_string(), resolved);
+        self.peer_pvs
+            .get_mut()
+            .unwrap()
+            .insert(pv.to_string(), resolved);
         self
+    }
+
+    /// `pv` located on `from`, which disowns it, until its owner is
+    /// forgotten, then on `to`.
+    pub fn with_moved_pv(mut self, pv: &str, from: ResolvedPeerDto, to: ResolvedPeerDto) -> Self {
+        self.disowning.insert(from.retrieval_url.clone());
+        self.moved.get_mut().unwrap().insert(pv.to_string(), to);
+        self.with_pv_routing(pv, from)
     }
 
     pub fn with_retrieval_answer(mut self, body: impl Into<Bytes>) -> Self {
@@ -56,7 +74,7 @@ impl FakeClusterRouter {
     /// The peer that answers for `pv`: a name is routed as given, a field
     /// name too.
     fn owner_of(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.peer_pvs.get(pv).cloned()
+        self.peer_pvs.lock().unwrap().get(pv).cloned()
     }
 }
 
@@ -71,6 +89,12 @@ impl ClusterRouter for FakeClusterRouter {
             Some(peer) => PeerLookupDto::Owner(peer),
             None if self.silent => PeerLookupDto::Unknown,
             None => PeerLookupDto::NotArchived,
+        }
+    }
+
+    fn forget_owner(&self, pv: &str) {
+        if let Some(to) = self.moved.lock().unwrap().remove(pv) {
+            self.peer_pvs.lock().unwrap().insert(pv.to_string(), to);
         }
     }
 
@@ -174,6 +198,9 @@ impl ClusterRouter for FakeClusterRouter {
             .lock()
             .unwrap()
             .push(format!("{peer_retrieval_url}/{path}?{query_string}"));
+        if self.disowning.contains(peer_retrieval_url) {
+            return Ok(crate::cluster::not_held(format!("{path} is not here")));
+        }
         Ok(match &self.retrieval_answer {
             Some(body) => body.clone().into_response(),
             None => axum::Json(serde_json::json!([])).into_response(),

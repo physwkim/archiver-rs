@@ -29,6 +29,10 @@ impl ClusterRouter for ClusterClientRouter {
         lookup_dto(self.inner.locate_pv(pv).await)
     }
 
+    fn forget_owner(&self, pv: &str) {
+        self.inner.forget_owner(pv);
+    }
+
     async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto> {
         let found = self.inner.locate_pvs(pvs).await;
         found.into_iter().map(lookup_dto).collect()

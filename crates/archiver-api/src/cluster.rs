@@ -154,24 +154,20 @@ impl ClusterClient {
         found.into_iter().map(PeerLookup::owner).collect()
     }
 
-    /// [`Self::locate_pv`] for each of `pvs`, in their order.
+    /// [`Self::locate_pv`] for each of `pvs`, in their order, asked
+    /// afresh: an owner a batch was sent to cannot disown one of its PVs
+    /// for it to be located again.
     pub async fn locate_pvs(&self, pvs: &[String]) -> Vec<PeerLookup> {
-        let cached: Vec<Option<ResolvedPeer>> =
-            pvs.iter().map(|pv| self.cached_owner(pv)).collect();
-        let asked: Vec<String> = pvs
-            .iter()
-            .zip(&cached)
-            .filter(|(_, owner)| owner.is_none())
-            .map(|(pv, _)| pv.clone())
-            .collect();
-        let mut probes = self.probe_peers_many(&asked).await.into_iter();
+        let mut probes = self.probe_peers_many(pvs).await.into_iter();
         pvs.iter()
-            .zip(cached)
-            .map(|(pv, owner)| match owner {
-                Some(peer) => PeerLookup::Owner(peer),
-                None => self.lookup_of(pv, probes.next().unwrap_or_default()),
-            })
+            .map(|pv| self.lookup_of(pv, probes.next().unwrap_or_default()))
             .collect()
+    }
+
+    /// Forget the owner cached for `pv`, which answered that it does not
+    /// hold it.
+    pub fn forget_owner(&self, pv: &str) {
+        self.pv_cache.remove(pv);
     }
 
     /// Which peer archives `pv`, with "no peer does" kept apart from "a
@@ -844,6 +840,74 @@ async fn get_appliance_info(
     }
 
     (StatusCode::NOT_FOUND, "Appliance not found").into_response()
+}
+
+/// The answer to a request a peer sent on for a name this appliance does
+/// not hold. A peer sends one on only to the appliance its lookup names,
+/// so this one's lookup is stale.
+pub(crate) fn not_held(message: String) -> Response {
+    (StatusCode::MISDIRECTED_REQUEST, message).into_response()
+}
+
+/// An owner's answer to a request sent on: `Disowns` when it says it does
+/// not hold the PV.
+pub(crate) enum OwnerAnswer<T> {
+    Holds(T),
+    Disowns(T),
+}
+
+impl<T> OwnerAnswer<T> {
+    /// `answer`, from an owner that answered `status`.
+    pub(crate) fn by(status: StatusCode, answer: T) -> Self {
+        match status {
+            StatusCode::MISDIRECTED_REQUEST => Self::Disowns(answer),
+            _ => Self::Holds(answer),
+        }
+    }
+}
+
+impl OwnerAnswer<Response> {
+    pub(crate) fn of(resp: Response) -> Self {
+        Self::by(resp.status(), resp)
+    }
+}
+
+/// How the cluster answers a name this appliance does not.
+pub(crate) enum Elsewhere<T> {
+    Answered(T),
+    NotArchived,
+    /// A peer that might archive it did not answer.
+    Silent,
+}
+
+/// `pv` asked of the appliance archiving it with `ask`. An owner that
+/// disowns it was a cached one the PV has since left: it is forgotten and
+/// the PV located once more, and the next owner's answer stands.
+pub(crate) async fn ask_owner<T, F>(
+    cluster: &dyn crate::services::traits::ClusterRouter,
+    pv: &str,
+    mut ask: impl FnMut(crate::services::traits::ResolvedPeerDto) -> F,
+) -> Elsewhere<T>
+where
+    F: std::future::Future<Output = OwnerAnswer<T>>,
+{
+    use crate::services::traits::PeerLookupDto;
+    let mut relocated = false;
+    loop {
+        let owner = match cluster.locate_peer(pv).await {
+            PeerLookupDto::Owner(owner) => owner,
+            PeerLookupDto::NotArchived => return Elsewhere::NotArchived,
+            PeerLookupDto::Unknown => return Elsewhere::Silent,
+        };
+        match ask(owner).await {
+            OwnerAnswer::Holds(answer) => return Elsewhere::Answered(answer),
+            OwnerAnswer::Disowns(answer) if relocated => return Elsewhere::Answered(answer),
+            OwnerAnswer::Disowns(_) => {
+                cluster.forget_owner(pv);
+                relocated = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
