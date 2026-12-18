@@ -289,6 +289,20 @@ impl PvCommandRepository for InMemoryPvRepository {
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(chrono::Utc::now);
 
+        // As the registry's: an existing row keeps its type, what its name
+        // is, and its committed timestamp.
+        let dbr_type = dbr_type.with_element_count(element_count);
+        let mut pvs = self.pvs.lock().unwrap();
+        let last_timestamp = match pvs.get(pv) {
+            Some(stored) if stored.alias_for.is_some() != alias_for.is_some() => {
+                anyhow::bail!("'{pv}': an import cannot make a PV of an alias or the reverse")
+            }
+            Some(stored) if stored.dbr_type != dbr_type => {
+                anyhow::bail!("'{pv}': an import cannot change its type")
+            }
+            Some(stored) => stored.last_timestamp,
+            None => None,
+        };
         let now = chrono::Utc::now();
         let record = PvRecord {
             pv_name: pv.to_string(),
@@ -298,7 +312,7 @@ impl PvCommandRepository for InMemoryPvRepository {
             status,
             created_at: created,
             updated_at: now,
-            last_timestamp: None,
+            last_timestamp,
             prec: prec.map(|s| s.to_string()),
             egu: egu.map(|s| s.to_string()),
             alias_for: alias_for.map(|s| s.to_string()),
@@ -306,7 +320,7 @@ impl PvCommandRepository for InMemoryPvRepository {
             policy_name: policy_name.map(|s| s.to_string()),
             protocol,
         };
-        self.pvs.lock().unwrap().insert(pv.to_string(), record);
+        pvs.insert(pv.to_string(), record);
         Ok(())
     }
 
@@ -391,5 +405,42 @@ impl PvCommandRepository for InMemoryPvRepository {
         } else {
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archiver_core::registry::Protocol;
+
+    /// An import over a row keeps its committed timestamp and type, as the
+    /// registry's does.
+    #[test]
+    fn an_import_keeps_what_the_registry_keeps() {
+        let repo = InMemoryPvRepository::new();
+        let import = |dbr_type| {
+            repo.import_pv(
+                "PV:Imported",
+                dbr_type,
+                &SampleMode::Monitor,
+                1,
+                PvStatus::Paused,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        import(ArchDbType::ScalarDouble).unwrap();
+        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        repo.update_last_timestamp("PV:Imported", ts).unwrap();
+
+        import(ArchDbType::ScalarDouble).unwrap();
+        let record = repo.get_pv("PV:Imported").unwrap().unwrap();
+        assert_eq!(record.last_timestamp, Some(ts));
+        assert!(import(ArchDbType::ScalarInt).is_err());
     }
 }
