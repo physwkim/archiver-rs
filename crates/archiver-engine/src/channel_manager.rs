@@ -1619,7 +1619,7 @@ impl ChannelManager {
             return Ok(Archived::AlreadySubmitted);
         }
         match self
-            .attempt_archive(pv_name, requested, protocol, &pending)
+            .attempt_archive(pv_name, requested, protocol, &pending, false)
             .await
         {
             Ok(()) => Ok(Archived::Started),
@@ -1681,21 +1681,28 @@ impl ChannelManager {
         Some((pending, claim))
     }
 
-    /// One try at an archive request: connect, register, start.
+    /// One try at an archive request, `kept` or a first: connect,
+    /// register, start.
     async fn attempt_archive(
         &self,
         pv_name: &str,
         requested: &RequestedSampling,
         protocol: RequestedProtocol,
         pending: &PendingArchive,
+        kept: bool,
     ) -> anyhow::Result<()> {
         // Serialise with pause/resume/stop/destroy on the same PV.
         let _g = pending
             .until_aborted(pv_name, self.lock_op(pv_name))
             .await?;
         // Java answers a PV it holds a record of "Already submitted",
-        // paused or not (ArchivePVAction.java:277-300).
-        if self.channels.contains_key(pv_name) || self.registry.get_pv(pv_name)?.is_some() {
+        // paused or not (ArchivePVAction.java:277-300). A row for the
+        // name ends its stored request, so a kept request without one
+        // saw its PV registered here, if since deleted too.
+        if self.channels.contains_key(pv_name)
+            || self.registry.get_pv(pv_name)?.is_some()
+            || (kept && !self.registry.has_archive_request(pv_name)?)
+        {
             return Err(AlreadyArchiving::error(pv_name));
         }
         let protocol = protocol.protocol();
@@ -1707,9 +1714,9 @@ impl ChannelManager {
     }
 
     /// Try a kept archive request each time its PV answers until it is
-    /// archived, the request is aborted, or [`ARCHIVE_GIVE_UP`] passes;
-    /// this task alone then forgets the stored request. At shutdown the
-    /// request stays stored, for the next start.
+    /// archived, registered otherwise, the request is aborted, or
+    /// [`ARCHIVE_GIVE_UP`] passes; then the stored request is forgotten.
+    /// At shutdown the request stays stored, for the next start.
     fn keep_archive_request(
         self: &Arc<Self>,
         request: ArchiveRequest,
@@ -1749,22 +1756,15 @@ impl ChannelManager {
                     () = answered => {}
                 }
                 tried = true;
-                match mgr.registry.get_pv(pv) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => {
-                        info!(pv, "Archive request ended: the PV was registered meanwhile");
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(pv, "Archive request not tried: {e:#}");
-                        continue;
-                    }
-                }
                 match mgr
-                    .attempt_archive(pv, &request.sampling, request.protocol, &pending)
+                    .attempt_archive(pv, &request.sampling, request.protocol, &pending, true)
                     .await
                 {
                     Ok(()) => break,
+                    Err(e) if e.is::<AlreadyArchiving>() => {
+                        info!(pv, "Archive request ended: the PV was registered meanwhile");
+                        break;
+                    }
                     Err(e) if e.is::<NotConnected>() => debug!(pv, "{e:#}; retrying"),
                     Err(e) => {
                         warn!(pv, "Archive request ended: {e:#}");

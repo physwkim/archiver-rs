@@ -1581,6 +1581,57 @@ async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
     s.finish().await;
 }
 
+/// A PV registered and deleted while a request for it is kept is not
+/// archived again when it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_pv_is_not_archived_again_by_a_kept_request() {
+    const PV: &str = "SMOKE:CA:KEPTDELETED";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+
+    // As a migration received here registers it.
+    registry
+        .register_pv(PV, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    mgr.destroy_pv(PV).await.unwrap();
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while mgr.archive_requested(PV) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request never tried the PV"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(registry.get_pv(PV).unwrap().is_none(), "archived again");
+    assert!(registry.archive_requests().unwrap().is_empty());
+    mgr.shutdown().await;
+    server_task.abort();
+}
+
 /// A stored request made more than a day before this start is still
 /// tried: as in Java, a restart starts the request's day again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -170,6 +170,15 @@ pub fn is_valid_pv_name(name: &str) -> bool {
     })
 }
 
+/// A name with a row is no longer waiting to be archived.
+fn end_archive_request(conn: &Connection, pv: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM archive_requests WHERE pv_name = ?1",
+        params![pv],
+    )?;
+    Ok(())
+}
+
 /// Two PVs with one storage key would write the same partition files.
 /// Equal keys imply equal names once the separators are removed, which
 /// is what `idx_pv_key_chars` indexes.
@@ -566,7 +575,7 @@ impl PvRegistry {
                  protocol = excluded.protocol",
             params![pv_name, dbr_type as i32, mode_str, period, element_count, now, protocol.as_str()],
         )?;
-        Ok(())
+        end_archive_request(&conn, pv_name)
     }
 
     /// Update PV status (active, paused, error).
@@ -926,7 +935,7 @@ impl PvRegistry {
                 keep_status,
             ],
         )?;
-        Ok(())
+        end_archive_request(&conn, pv_name)
     }
 
     /// Set or clear the archive_fields list for a PV.
@@ -1013,7 +1022,7 @@ impl PvRegistry {
              VALUES (?1, ?2, ?3, ?4, 'alias', ?5, ?6, ?6, ?7)",
             params![alias, dbr_type, mode, period, ec, now, target],
         )?;
-        Ok(())
+        end_archive_request(&conn, alias)
     }
 
     /// Keep `pv`'s archive request until its PV connects; a request
@@ -1054,6 +1063,19 @@ impl PvRegistry {
             row_to_archive_request,
         )?;
         Ok(request.requested_at)
+    }
+
+    /// Whether an archive request for `pv` is kept.
+    pub fn has_archive_request(&self, pv: &str) -> anyhow::Result<bool> {
+        let kept = self
+            .lock_conn()?
+            .query_row(
+                "SELECT 1 FROM archive_requests WHERE pv_name = ?1",
+                params![pv],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(kept.is_some())
     }
 
     /// Forget `pv`'s archive request: its PV was archived, or the request
@@ -1427,6 +1449,51 @@ mod tests {
         assert_eq!(requests[1].protocol, RequestedProtocol::Unnamed);
         reg.remove_archive_request("PV:Late").unwrap();
         assert_eq!(reg.archive_requests().unwrap().len(), 1);
+    }
+
+    /// Every way a name gets a row ends the request kept for it, so the
+    /// request cannot outlive a PV registered and removed meanwhile.
+    #[test]
+    fn a_row_for_the_name_ends_its_archive_request() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let request = |pv: &str| {
+            reg.put_archive_request(
+                pv,
+                &RequestedSampling::Fallback(SampleMode::Monitor),
+                RequestedProtocol::Unnamed,
+            )
+            .unwrap();
+        };
+        let monitor = SampleMode::Monitor;
+        request("REQ:Registered");
+        reg.register_pv("REQ:Registered", ArchDbType::ScalarDouble, &monitor, 1)
+            .unwrap();
+        assert!(!reg.has_archive_request("REQ:Registered").unwrap());
+
+        request("REQ:Imported");
+        reg.import_pv(
+            "REQ:Imported",
+            ArchDbType::ScalarDouble,
+            &monitor,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            Protocol::Ca,
+        )
+        .unwrap();
+        assert!(!reg.has_archive_request("REQ:Imported").unwrap());
+
+        request("REQ:Alias");
+        reg.add_alias("REQ:Alias", "REQ:Registered").unwrap();
+        assert!(!reg.has_archive_request("REQ:Alias").unwrap());
+
+        request("REQ:Other");
+        assert!(reg.has_archive_request("REQ:Other").unwrap());
     }
 
     /// An alias row always has the status every other-status query
