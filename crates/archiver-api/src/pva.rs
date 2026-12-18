@@ -33,7 +33,7 @@ use epics_rs::pva::server_native::{
     PvaServer, PvaServerConfig, SharedPV, SharedSource, run_pva_server,
 };
 
-use archiver_core::retrieval::query::{Leading, parse_post_processor, query_data, sample_at};
+use archiver_core::retrieval::query::{Leading, query_data, requested_post_processor, sample_at};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, ArchiverValue, epoch_parts};
@@ -187,10 +187,8 @@ fn run_get_data_rpc(
 
     let (start, end) = request_window(Some(&from), Some(&to))?;
 
-    let post = match pp {
-        Some(spec) => parse_post_processor(&spec, start, end)?,
-        None => None,
-    };
+    let usereduced = query_string_field(&req, "usereduced");
+    let post = requested_post_processor(pp.as_deref(), Some(&usereduced), start, end)?;
 
     let samples =
         collect_samples(storage, &canonical, start, end, post).map_err(|e| format!("{e}"))?;
@@ -598,6 +596,8 @@ mod tests {
         };
         assert_eq!(values(&[("pv", "PV:Test.VAL")]), [1.5, 2.5]);
         assert_eq!(values(&[("pv", "mean_60(PV:Test.VAL)")]), [2.0]);
+        // Older than two weeks, usereduced keeps a 15 minute bin's first.
+        assert_eq!(values(&[("pv", "PV:Test"), ("usereduced", "true")]), [1.5]);
 
         let mut q = PvStructure::new("");
         for (name, value) in [

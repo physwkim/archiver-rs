@@ -198,6 +198,28 @@ impl EventStream for SingleSampleStream {
     }
 }
 
+/// The post-processor a request names (`pp`, as [`parse_post_processor`]
+/// reads it), or when it names none Java knows and `usereduced` is true,
+/// Java's `DefaultUseReducedPostProcessor`, TwoWeekRaw
+/// (DataRetrievalServlet.reducePostprocessor, PvaGetPVData.java:260-276).
+pub fn requested_post_processor(
+    pp: Option<&str>,
+    usereduced: Option<&str>,
+    start: SystemTime,
+    end: SystemTime,
+) -> Result<Option<Box<dyn PostProcessor>>, String> {
+    let named = match pp {
+        Some(spec) => parse_post_processor(spec, start, end)?,
+        None => None,
+    };
+    Ok(match named {
+        None if usereduced.is_some_and(|v| v.eq_ignore_ascii_case("true")) => {
+            Some(Box::new(TwoWeekRawProcessor))
+        }
+        named => named,
+    })
+}
+
 /// Parse a post-processor spec like "mean_600" or "firstSample_3600" for
 /// a request over `[start, end]`. Named without an interval, it takes
 /// Java's default of [`DEFAULT_SUMMARIZING_INTERVAL_SECS`]
@@ -465,6 +487,29 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// With no post-processor Java knows, `usereduced` takes TwoWeekRaw; a
+    /// named one comes first.
+    #[test]
+    fn usereduced_stands_in_for_a_post_processor_java_does_not_know() {
+        let t = SystemTime::UNIX_EPOCH;
+        let chosen = |pp, usereduced| {
+            requested_post_processor(pp, usereduced, t, t)
+                .unwrap()
+                .map(|pp| pp.name().to_string())
+        };
+        assert_eq!(chosen(None, Some("TRUE")).as_deref(), Some("twoweek"));
+        assert_eq!(
+            chosen(Some("nosuch_5"), Some("true")).as_deref(),
+            Some("twoweek")
+        );
+        assert_eq!(
+            chosen(Some("mean_600"), Some("true")).as_deref(),
+            Some("mean")
+        );
+        assert_eq!(chosen(None, Some("yes")), None);
+        assert_eq!(chosen(None, None), None);
     }
 
     /// A post-processor reads its first argument, as Java's

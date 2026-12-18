@@ -8,7 +8,7 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
-use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
+use archiver_core::retrieval::query::{Leading, requested_post_processor};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::{EventStream, PostProcessor};
 use archiver_core::types::{ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
@@ -445,16 +445,9 @@ fn parse_retrieval_params(
     let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())
         .map_err(ApiError::BadRequest)?;
     let limit = params.limit.map(|limit| limit.min(MAX_RETRIEVAL_LIMIT));
-    let use_reduced = params
-        .usereduced
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    // An explicit post-processor (e.g. `mean_600(PV)`) before usereduced.
-    let post = match pp_spec {
-        Some(spec) => parse_post_processor(&spec, start, end).map_err(ApiError::BadRequest)?,
-        None if use_reduced => Some(Box::new(TwoWeekRawProcessor) as Box<dyn PostProcessor>),
-        None => None,
-    };
+    let post =
+        requested_post_processor(pp_spec.as_deref(), params.usereduced.as_deref(), start, end)
+            .map_err(ApiError::BadRequest)?;
     // Java parity (3f2ea60): strip protocol prefix (`ca://`, `pva://`) and
     // trailing `.VAL` from the lookup name so a Phoebus / CSS request with
     // a protocol-qualified name resolves to the bare-name registry entry.

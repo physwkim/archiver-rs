@@ -608,6 +608,12 @@ async fn test_get_data_raw_applies_the_post_processor_reduction_and_limit() {
         [0.0, 1.0, 2.0, 3.0, 4.0]
     );
     assert_eq!(raw(format!("pv=T:Pp&{range}&usereduced=true")).await, [0.0]);
+    // As with none named, usereduced stands in for a post-processor Java
+    // does not know.
+    assert_eq!(
+        raw(format!("pv=nosuch_5(T:Pp)&{range}&usereduced=true")).await,
+        [0.0]
+    );
 
     // optimized past an answer's most samples is refused, in any format
     // and however it is named.
