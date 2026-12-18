@@ -646,6 +646,96 @@ async fn test_archive_pv_rejects_duplicate() {
     assert!(text.contains("already archived"));
 }
 
+/// A peer that archives nothing and records every archivePV body.
+async fn start_recording_peer() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let app = axum::Router::new()
+        .route(
+            "/mgmt/bpl/getPVStatus",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"status": "Not being archived"}))
+            }),
+        )
+        .route(
+            "/mgmt/bpl/archivePV",
+            axum::routing::post(move |body: axum::body::Bytes| async move {
+                record
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                axum::Json(serde_json::json!([]))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), seen)
+}
+
+/// A request sent to another appliance keeps its `pva://` prefix, so
+/// the peer archives the PV over PVA.
+#[tokio::test]
+async fn test_archive_pv_forwards_the_protocol_prefix() {
+    let (peer_url, seen) = start_recording_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+
+    for body in [
+        serde_json::json!({"pv": "pva://FWD:ONE", "appliance": "peer0"}),
+        serde_json::json!([{"pv": "pva://FWD:TWO", "appliance": "peer0"}]),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/archivePV")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap();
+    }
+    let names: Vec<serde_json::Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|b| match b {
+            serde_json::Value::Array(items) => items.clone(),
+            one => vec![one.clone()],
+        })
+        .map(|r| r["pv"].clone())
+        .collect();
+    assert_eq!(names, ["pva://FWD:ONE", "pva://FWD:TWO"]);
+}
+
+/// A bulk request asks the peers about the stored name, not the
+/// prefixed one, so a PV a peer archives is not archived here too.
+#[tokio::test]
+async fn test_bulk_archive_pv_finds_a_prefixed_name_on_a_peer() {
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .register_pv(
+            "DUP:PVA",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    let body = serde_json::json!([{"pv": "pva://DUP:PVA"}]);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/archivePV")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json[0]["status"], "Already archived on peer", "{json}");
+    assert!(local_reg.get_pv("DUP:PVA").unwrap().is_none());
+}
+
 /// A peer that refuses every request, as a rate-limited peer does.
 async fn start_refusing_peer() -> String {
     let app = axum::Router::new()

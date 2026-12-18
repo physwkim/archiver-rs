@@ -2618,3 +2618,63 @@ async fn test_import_config_refuses_existing_pvs_and_starts_new_ones() {
     assert!(never_connected.contains(&serde_json::json!("NEW:Imported")));
     assert!(!never_connected.contains(&serde_json::json!("NEW:Kept")));
 }
+
+/// appendAndAliasPV aliases the stored name, not the `pva://` form the
+/// request gave, and archives over the protocol the prefix named.
+#[tokio::test]
+async fn test_append_and_alias_pv_aliases_a_prefixed_name() {
+    let (app, engine, reg, _dir) = build_test_app_with_fake_engine().await;
+    // What the engine's archive_pv leaves in the registry.
+    reg.register_pv(
+        "AA:PVA",
+        archiver_core::types::ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+    )
+    .unwrap();
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/appendAndAliasPV?pv=pva%3A%2F%2FAA%3APVA&aliasname=AA%3AALIAS",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["pv"], "AA:PVA");
+    assert_eq!(
+        reg.get_pv("AA:ALIAS")
+            .unwrap()
+            .unwrap()
+            .alias_for
+            .as_deref(),
+        Some("AA:PVA")
+    );
+    assert_eq!(
+        engine.archive_request("AA:PVA").map(|(_, p)| p),
+        Some(archiver_core::registry::Protocol::Pva.into())
+    );
+}
+
+/// A plain-list archivePV body archives a `pva://` name over PVA.
+#[tokio::test]
+async fn test_archive_pv_plain_list_keeps_the_protocol_prefix() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/archivePV")
+        .header("content-type", "text/plain")
+        .body(Body::from("pva://LIST:PVA\nLIST:BARE"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        engine.archive_request("LIST:PVA").map(|(_, p)| p),
+        Some(archiver_core::registry::Protocol::Pva.into())
+    );
+    assert_eq!(
+        engine.archive_request("LIST:BARE").map(|(_, p)| p),
+        Some(archiver_core::registry::RequestedProtocol::Unnamed)
+    );
+}

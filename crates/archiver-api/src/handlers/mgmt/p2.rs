@@ -63,8 +63,9 @@ pub async fn append_and_alias_pv(
         urlencoding::encode(&q.pv),
         urlencoding::encode(&q.aliasname),
     );
+    let (protocol, pv_norm) = archiver_core::registry::parse_pv_with_protocol(&q.pv);
     if let Some(resp) =
-        super::try_mgmt_dispatch(&state, &q.pv, "appendAndAliasPV", &qs, &headers).await
+        super::try_mgmt_dispatch(&state, pv_norm, "appendAndAliasPV", &qs, &headers).await
     {
         return resp;
     }
@@ -73,7 +74,6 @@ pub async fn append_and_alias_pv(
         Ok(r) => r,
         Err(e) => return ApiError::BadRequest(e).into_response(),
     };
-    let (protocol, pv_norm) = archiver_core::registry::parse_pv_with_protocol(&q.pv);
     if let Err(e) = state
         .archiver_cmd
         .archive_pv(pv_norm, &requested, protocol)
@@ -81,13 +81,13 @@ pub async fn append_and_alias_pv(
     {
         return ApiError::internal(e).into_response();
     }
-    if let Err(e) = state.pv_cmd.add_alias(&q.aliasname, &q.pv) {
+    if let Err(e) = state.pv_cmd.add_alias(&q.aliasname, pv_norm) {
         // Roll back the archive so the caller doesn't end up with a
         // half-applied state — they asked for "atomic archive + alias",
         // not "archive without alias". destroy_pv tears down the
         // monitor task and removes the registry row.
         let alias_err = format!("{e}");
-        if let Err(cleanup_err) = state.archiver_cmd.destroy_pv(&q.pv).await {
+        if let Err(cleanup_err) = state.archiver_cmd.destroy_pv(pv_norm).await {
             // Counter so ops dashboards can trip an alert: this is the
             // "archive started, alias failed, rollback also failed" state
             // that needs a human to either delete the channel or manually
@@ -99,7 +99,7 @@ pub async fn append_and_alias_pv(
                 .map(|c| c.identity().name)
                 .unwrap_or_else(|| "<standalone>".to_string());
             tracing::error!(
-                pv = q.pv,
+                pv = pv_norm,
                 appliance = appliance,
                 "appendAndAliasPV: alias add failed AND archive rollback failed; \
                  PV is now archived without an alias and needs manual cleanup. \
@@ -108,7 +108,7 @@ pub async fn append_and_alias_pv(
             return ApiError::Internal(format!(
                 "alias add failed ({alias_err}) and archive rollback also failed \
                  ({cleanup_err}); manual cleanup needed for PV '{}' on {}",
-                q.pv, appliance
+                pv_norm, appliance
             ))
             .into_response();
         }
@@ -119,7 +119,7 @@ pub async fn append_and_alias_pv(
     }
     axum::Json(serde_json::json!({
         "status": "ok",
-        "pv": q.pv,
+        "pv": pv_norm,
         "aliasname": q.aliasname,
     }))
     .into_response()

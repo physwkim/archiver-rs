@@ -19,6 +19,15 @@ use crate::errors::ApiError;
 /// convention), and deduplicates (preserving order). Normalizing before
 /// dedup means `PV:A` and `PV:A.VAL` collapse to one entry.
 pub fn parse_pv_list(body: &str) -> Vec<String> {
+    parse_archive_pv_list(body)
+        .into_iter()
+        .map(|s| archiver_core::registry::normalize_pv_name(&s).to_string())
+        .collect()
+}
+
+/// As [`parse_pv_list`], but each name keeps the `ca://`/`pva://`
+/// prefix that names its archive protocol.
+pub fn parse_archive_pv_list(body: &str) -> Vec<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -29,14 +38,17 @@ pub fn parse_pv_list(body: &str) -> Vec<String> {
         arr
     } else {
         // Fallback: newline-delimited.
-        trimmed.lines().map(|l| l.trim().to_string()).collect()
+        trimmed.lines().map(|l| l.to_string()).collect()
     };
 
-    // Normalize + deduplicate while preserving order.
+    // Deduplicate by the normalized name while preserving order.
     let mut seen = HashSet::new();
     raw.into_iter()
-        .map(|s| archiver_core::registry::normalize_pv_name(s.trim()).to_string())
-        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            let name = archiver_core::registry::normalize_pv_name(s);
+            !name.is_empty() && seen.insert(name.to_string())
+        })
         .collect()
 }
 
@@ -138,6 +150,16 @@ mod tests {
     fn test_single_pv() {
         let result = parse_pv_list("PV:Single");
         assert_eq!(result, vec!["PV:Single"]);
+    }
+
+    #[test]
+    fn an_archive_list_keeps_the_protocol_prefix() {
+        let input = "pva://PV:A\nPV:A.VAL\nca://PV:B";
+        assert_eq!(
+            parse_archive_pv_list(input),
+            vec!["pva://PV:A", "ca://PV:B"]
+        );
+        assert_eq!(parse_pv_list(input), vec!["PV:A", "PV:B"]);
     }
 
     #[test]
