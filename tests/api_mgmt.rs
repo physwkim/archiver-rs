@@ -2850,3 +2850,62 @@ async fn test_pvs_by_dropped_events_reports() {
         ])
     );
 }
+
+/// getPVsByWriteErrors lists the PVs whose samples the write path lost or
+/// delayed, most first, `limit` of them, readable without a key.
+#[tokio::test]
+async fn test_pvs_by_write_errors_report() {
+    use archiver_api::services::traits::PvCountersDto;
+    let (app, engine, _registry, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_counters(
+        "PV:Disk",
+        PvCountersDto {
+            storage_write_errors: 4,
+            flush_losses: 1,
+            ..Default::default()
+        },
+    );
+    engine.set_counters(
+        "PV:Slow",
+        PvCountersDto {
+            storage_append_timeouts: 2,
+            ..Default::default()
+        },
+    );
+    engine.set_counters("PV:Fine", PvCountersDto::default());
+    let report = |uri: &'static str| {
+        let app = app.clone();
+        async move { body_to_json(app.oneshot(get_request(uri)).await.unwrap().into_body()).await }
+    };
+    let disk = serde_json::json!({
+        "pvName": "PV:Disk",
+        "storageWriteErrors": 4,
+        "storageAppendTimeouts": 0,
+        "flushLosses": 1,
+        "shardClosedDrops": 0,
+        "shutdownAbandonedDrops": 0,
+    });
+    let slow = serde_json::json!({
+        "pvName": "PV:Slow",
+        "storageWriteErrors": 0,
+        "storageAppendTimeouts": 2,
+        "flushLosses": 0,
+        "shardClosedDrops": 0,
+        "shutdownAbandonedDrops": 0,
+    });
+    assert_eq!(
+        report("/mgmt/bpl/getPVsByWriteErrors").await,
+        serde_json::json!([disk.clone(), slow])
+    );
+    assert_eq!(
+        report("/mgmt/bpl/getPVsByWriteErrors?limit=1").await,
+        serde_json::json!([disk])
+    );
+
+    let (app, _dir) = build_test_app_with_auth().await;
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getPVsByWriteErrors"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

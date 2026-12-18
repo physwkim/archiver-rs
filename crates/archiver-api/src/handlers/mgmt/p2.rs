@@ -1041,6 +1041,45 @@ pub async fn pvs_by_dropped_events_type_change(
     pvs_by_dropped_events(counters, |c| c.type_change_drops, q.limit)
 }
 
+/// `GET /mgmt/bpl/getPVsByWriteErrors?limit=<n>`: PVs whose samples the
+/// write path lost or delayed, most first and by name on a tie, `limit`
+/// of them. Java logs these and reports none.
+pub async fn pvs_by_write_errors(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let mut pvs: Vec<(String, crate::services::traits::PvCountersDto, u64)> = state
+        .archiver_query
+        .all_pv_counters()
+        .into_iter()
+        .map(|(pv, c)| {
+            let total = c.storage_write_errors
+                + c.storage_append_timeouts
+                + c.flush_losses
+                + c.shard_closed_drops
+                + c.shutdown_abandoned_drops;
+            (pv, c, total)
+        })
+        .filter(|(_, _, total)| *total > 0)
+        .collect();
+    pvs.sort_by(|(a, _, x), (b, _, y)| y.cmp(x).then_with(|| a.cmp(b)));
+    pvs.truncate(q.limit.unwrap_or(usize::MAX));
+    let entries: Vec<serde_json::Value> = pvs
+        .into_iter()
+        .map(|(pv, c, _)| {
+            serde_json::json!({
+                "pvName": pv,
+                "storageWriteErrors": c.storage_write_errors,
+                "storageAppendTimeouts": c.storage_append_timeouts,
+                "flushLosses": c.flush_losses,
+                "shardClosedDrops": c.shard_closed_drops,
+                "shutdownAbandonedDrops": c.shutdown_abandoned_drops,
+            })
+        })
+        .collect();
+    axum::Json(entries).into_response()
+}
+
 pub async fn lost_connections_report(State(state): State<AppState>) -> Response {
     let entries: Vec<serde_json::Value> = state
         .archiver_query
