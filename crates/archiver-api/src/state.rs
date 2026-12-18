@@ -9,6 +9,7 @@ use subtle::ConstantTimeEq;
 use archiver_core::etl::executor::EtlExecutor;
 use archiver_core::storage::traits::StoragePlugin;
 
+use crate::errors::ApiError;
 use crate::security::RateLimiter;
 use crate::services::traits::{
     ArchiverCommand, ArchiverQuery, ClusterRouter, PvCommandRepository, PvQueryRepository,
@@ -57,9 +58,16 @@ pub struct EtlMovesHeld {
 }
 
 impl AppState {
-    /// Every ETL move gate, taken in chain order; main shares one gate
-    /// across the chain.
-    pub async fn hold_etl_moves(&self) -> EtlMovesHeld {
+    /// Runs `op` with every ETL move gate held, taken in chain order (main
+    /// shares one gate across the chain). `op` runs as its own task: a
+    /// dropped request would otherwise free the gates while `op`'s file
+    /// work went on on the blocking pool, beside the next move.
+    pub async fn with_etl_moves_held<T, F, Fut>(&self, op: F) -> Result<T, ApiError>
+    where
+        F: FnOnce(Arc<EtlMovesHeld>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let mut gates: Vec<Arc<tokio::sync::Mutex<()>>> = Vec::new();
         for exec in &self.etl_chain {
             let gate = exec.move_gate();
@@ -67,11 +75,18 @@ impl AppState {
                 gates.push(gate);
             }
         }
-        let mut held = Vec::with_capacity(gates.len());
-        for gate in gates {
-            held.push(gate.lock_owned().await);
-        }
-        EtlMovesHeld { _gates: held }
+        tokio::spawn(async move {
+            let mut held = Vec::with_capacity(gates.len());
+            for gate in gates {
+                held.push(gate.lock_owned().await);
+            }
+            let held = Arc::new(EtlMovesHeld { _gates: held });
+            let out = op(held.clone()).await;
+            drop(held);
+            out
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("ETL-held operation failed: {e}")))
     }
 }
 

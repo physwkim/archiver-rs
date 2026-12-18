@@ -1899,6 +1899,50 @@ async fn test_rename_and_delete_with_data_wait_for_the_etl_move_gate() {
     }
 }
 
+/// Sends `uri` while the test holds `gate`, as an ETL move in flight
+/// does, drops the request before it is answered, and waits until the
+/// gate is free again.
+async fn dropped_during_the_move(app: &axum::Router, gate: &tokio::sync::Mutex<()>, uri: &str) {
+    let in_flight_move = gate.lock().await;
+    let (app, uri) = (app.clone(), uri.to_string());
+    let request = tokio::spawn(async move { app.oneshot(get_request(&uri)).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    request.abort();
+    drop(in_flight_move);
+    // The gate is fair: this waits for whatever queued on it first.
+    let _after = tokio::time::timeout(Duration::from_secs(5), gate.lock())
+        .await
+        .expect("move gate freed");
+}
+
+/// A rename or a delete with data whose client goes away still runs its
+/// file work whole: it never frees the move gate while that work goes on.
+#[tokio::test]
+async fn test_a_dropped_rename_or_delete_with_data_still_runs_whole() {
+    let (app, gate, dir) = app_with_an_etl_move_gate().await;
+    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let (from, to) = (
+        sts.file_path_for("SIM:Sine", ts),
+        sts.file_path_for("SIM:Renamed", ts),
+    );
+
+    dropped_during_the_move(
+        &app,
+        &gate,
+        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
+    )
+    .await;
+    assert!(to.exists(), "renamed data");
+    dropped_during_the_move(
+        &app,
+        &gate,
+        "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
+    )
+    .await;
+    assert!(!from.exists(), "deleted data");
+}
+
 #[tokio::test]
 async fn test_p2_aggregated_appliance_info_standalone() {
     let (app, _reg, _dir) = build_test_app_with_pvs().await;

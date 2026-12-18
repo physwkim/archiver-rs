@@ -75,6 +75,26 @@ pub struct EtlExecutor {
     failures: std::sync::Mutex<HashMap<String, EtlFailure>>,
 }
 
+/// What the executor's work under `move_gate` needs, owned: that work runs
+/// as its own task, as a dropped caller would otherwise free the gate while
+/// the work's file I/O went on on the blocking pool, beside the next move.
+struct Mover {
+    source: Arc<PlainPbStoragePlugin>,
+    dest: Arc<PlainPbStoragePlugin>,
+    move_gate: Arc<tokio::sync::Mutex<()>>,
+    move_timeout: Duration,
+}
+
+/// Asks the copy to stop once the move waiting on it goes away: at its
+/// timeout, or when the runtime shuts down.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl EtlExecutor {
     pub fn new(
         source: Arc<PlainPbStoragePlugin>,
@@ -298,10 +318,15 @@ impl EtlExecutor {
     /// dest-relative sub-directory into the source tier — both tiers lay a PV's
     /// partitions out under the same relative path.
     async fn reap_orphan_checkpoints(&self, pv: &str) -> anyhow::Result<()> {
-        let _gate = self.move_gate.lock().await;
+        let (this, pv) = (self.mover(), pv.to_string());
+        Self::own_task(async move { Self::reap_owned(this, &pv).await }).await
+    }
 
-        let source_root = self.source.root_folder();
-        let dest_root = self.dest.root_folder();
+    async fn reap_owned(this: Mover, pv: &str) -> anyhow::Result<()> {
+        let _gate = this.move_gate.lock().await;
+
+        let source_root = this.source.root_folder();
+        let dest_root = this.dest.root_folder();
         let mut unreadable = Vec::new();
         let (root, owned_pv) = (dest_root.to_path_buf(), pv.to_string());
         let ckpts = Self::off_worker(move || list_pv_ckpt_files(&root, &owned_pv)).await?;
@@ -316,7 +341,7 @@ impl EtlExecutor {
                     // checkpoint on a terminal partition wedges the next tier
                     // just as an orphan does.
                     warn!(?ckpt_path, "ETL reaping torn dest checkpoint");
-                    Self::remove_ckpt_off_worker(&self.dest, &ckpt_path).await?;
+                    Self::remove_ckpt_off_worker(&this.dest, &ckpt_path).await?;
                     continue;
                 }
                 Err(e) => {
@@ -370,7 +395,7 @@ impl EtlExecutor {
                 state = ck.state.as_str(),
                 "ETL reaping orphaned dest checkpoint (owner source gone)"
             );
-            Self::remove_ckpt_off_worker(&self.dest, &ckpt_path).await?;
+            Self::remove_ckpt_off_worker(&this.dest, &ckpt_path).await?;
         }
         match unreadable.is_empty() {
             true => Ok(()),
@@ -547,11 +572,33 @@ impl EtlExecutor {
     /// tier for a later cycle; callers that report progress must not count it
     /// as moved.
     async fn move_file(&self, pv_name: &str, source_path: &Path) -> anyhow::Result<bool> {
+        let (this, pv, path) = (self.mover(), pv_name.to_string(), source_path.to_path_buf());
+        Self::own_task(async move { Self::move_owned(this, &pv, &path).await }).await
+    }
+
+    fn mover(&self) -> Mover {
+        Mover {
+            source: self.source.clone(),
+            dest: self.dest.clone(),
+            move_gate: self.move_gate.clone(),
+            move_timeout: self.move_timeout,
+        }
+    }
+
+    async fn own_task<T: Send + 'static>(
+        work: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        tokio::spawn(work)
+            .await
+            .map_err(|e| anyhow::anyhow!("ETL task failed: {e}"))?
+    }
+
+    async fn move_owned(this: Mover, pv_name: &str, source_path: &Path) -> anyhow::Result<bool> {
         // Serialize every move so no two run concurrently against the same
         // aggregating dest partition (see `move_gate`). Held across the
         // whole function — recovery included — so a move and a same-source
         // recovery can't race either.
-        let _gate = self.move_gate.lock().await;
+        let _gate = this.move_gate.lock().await;
 
         // A partition with a pending INBOUND checkpoint is mid-aggregation by
         // a FINER tier (an in-flight append, or a crash-left partial). It is
@@ -586,12 +633,12 @@ impl EtlExecutor {
         // timeout, never detached; abandoning it mid-append leaves a partial
         // tail past the checkpoint anchor that the next retry's owner
         // truncate rolls back.
-        let timeout = self.move_timeout;
+        let timeout = this.move_timeout;
         let source_path = source_path.to_path_buf();
-        let dest = self.dest.clone();
-        let source = self.source.clone();
-        let source_name = self.source.name().to_string();
-        let dest_name = self.dest.name().to_string();
+        let dest = this.dest.clone();
+        let source = this.source.clone();
+        let source_name = this.source.name().to_string();
+        let dest_name = this.dest.name().to_string();
 
         // The source length as the copy reads it. The commit deletes the
         // source only if it is STILL exactly this long — proof that D holds
@@ -911,7 +958,7 @@ impl EtlExecutor {
             // the read to `[S_start, S_end)` — the slice that holds exactly this
             // source's prior copy. first_sample is in this source's range, so
             // its partition boundaries at the SOURCE granularity delimit it.
-            let src_g = self.source.partition_granularity();
+            let src_g = this.source.partition_granularity();
             let s_start = crate::storage::partition::partition_start(first_sample.timestamp, src_g);
             let s_end =
                 crate::storage::partition::next_partition_start(first_sample.timestamp, src_g);
@@ -945,9 +992,9 @@ impl EtlExecutor {
         // out-of-range ts would append to a second, unguarded partition —
         // refuse the move), and a partial tail past the anchor is rolled back
         // by the next retry's owner truncate.
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = StopOnDrop(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let copy = {
-            let stop = stop.clone();
+            let stop = stop.0.clone();
             let rt = tokio::runtime::Handle::current();
             let (dest, pv, d_path, source_path) = (
                 dest.clone(),
@@ -971,7 +1018,7 @@ impl EtlExecutor {
                 }
                 while let Some(sample) = reader.next_event()? {
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        anyhow::bail!("ETL copy of {source_path:?} stopped at its timeout");
+                        anyhow::bail!("ETL copy of {source_path:?} stopped");
                     }
                     if dest.file_path_for(&pv, sample.timestamp) != d_path {
                         return Err(anyhow::anyhow!(
@@ -1005,7 +1052,7 @@ impl EtlExecutor {
         let copied = match tokio::time::timeout(timeout, &mut copy).await {
             Ok(copied) => copied,
             Err(_) => {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                drop(stop);
                 let _ = copy.await;
                 anyhow::bail!("ETL move_file copy timed out after {timeout:?} for {source_path:?}");
             }
@@ -1848,6 +1895,39 @@ mod tests {
         assert_eq!(count_samples(&d_path), 50, "dest holds every sample once");
         assert!(!s_path.exists(), "source deleted after durable copy");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
+    }
+
+    /// A move whose caller goes away, as a consolidateDataForPV request
+    /// whose client hangs up, still runs whole: it never frees the move
+    /// gate while its copy goes on, for a retry to copy over it.
+    #[tokio::test]
+    async fn a_move_whose_caller_is_dropped_still_runs_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = Arc::new(EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100));
+
+        let pv = "SimpleSine";
+        let samples: Vec<_> = (0..50)
+            .map(|i| sample_at(BASE_SECS + i, i as f64))
+            .collect();
+        let s_path = write_source_partition(&src, pv, &samples).await;
+        let d_path = dest.file_path_for(pv, samples[0].timestamp);
+
+        let gate = exec.move_gate();
+        let in_flight_move = gate.lock().await;
+        let caller = tokio::spawn({
+            let (exec, s_path) = (exec.clone(), s_path.clone());
+            async move { exec.move_file(pv, &s_path).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        caller.abort();
+        drop(in_flight_move);
+        // The gate is fair: this waits for the move queued on it first.
+        let _moved = gate.lock().await;
+
+        assert_eq!(count_samples(&d_path), 50);
+        assert!(!s_path.exists());
     }
 
     /// A partition's header may name another PV (a file placed under a

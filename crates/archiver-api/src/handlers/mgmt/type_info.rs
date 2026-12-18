@@ -538,12 +538,15 @@ pub async fn rename_pv(
     // owns whatever was copied, so deletePV can remove it.
     // A move in flight would leave its half-copied partition, without its
     // checkpoint, under the new name.
-    let no_moves_in_flight = state.hold_etl_moves().await;
-    let copied = match state.storage.rename_pv(&q.pv, &q.newname).await {
-        Ok(c) => c,
-        Err(e) => return ApiError::internal(e).into_response(),
+    let (storage, from, to) = (state.storage.clone(), q.pv.clone(), q.newname.clone());
+    let copied = match state
+        .with_etl_moves_held(move |_| async move { storage.rename_pv(&from, &to).await })
+        .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return ApiError::internal(e).into_response(),
+        Err(e) => return e.into_response(),
     };
-    drop(no_moves_in_flight);
     // The copied partitions end where the source's committed
     // last_timestamp says; the new row starts there so a resume drops
     // the connect-time redelivery instead of storing it again.

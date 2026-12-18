@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -10,6 +12,7 @@ use crate::dto::mgmt::*;
 use crate::errors::ApiError;
 use crate::pv_input::{PvListInput, parse_archive_pv_list};
 use crate::services::traits::RemoteStatusOutcomeDto;
+use crate::state::EtlMovesHeld;
 
 use super::{forward_all_peer_batches, route_pvs, try_mgmt_dispatch};
 
@@ -615,19 +618,7 @@ pub async fn delete_pv(
     if let Some(resp) = try_mgmt_dispatch(&state, &canonical, "deletePV", &qs, &headers).await {
         return Ok(resp);
     }
-    let held = match params.delete_data.unwrap_or(false) {
-        true => Some(state.hold_etl_moves().await),
-        false => None,
-    };
-    let result = crate::usecases::delete_pv::delete_pv(
-        state.archiver_cmd.as_ref(),
-        state.pv_query.as_ref(),
-        state.pv_cmd.as_ref(),
-        state.storage.as_ref(),
-        &canonical,
-        held.as_ref(),
-    )
-    .await?;
+    let result = delete_local_pv(&state, &canonical, params.delete_data.unwrap_or(false)).await?;
 
     let msg = format!(
         "Successfully deleted PV {} (data files removed: {})",
@@ -663,20 +654,7 @@ pub async fn bulk_delete_pv(
     }
 
     for pv in &local_pvs {
-        let held = match params.delete_data.unwrap_or(false) {
-            true => Some(state.hold_etl_moves().await),
-            false => None,
-        };
-        let status = match crate::usecases::delete_pv::delete_pv(
-            state.archiver_cmd.as_ref(),
-            state.pv_query.as_ref(),
-            state.pv_cmd.as_ref(),
-            state.storage.as_ref(),
-            pv,
-            held.as_ref(),
-        )
-        .await
-        {
+        let status = match delete_local_pv(&state, pv, params.delete_data.unwrap_or(false)).await {
             Ok(r) => format!("Deleted (files: {})", r.files_deleted),
             Err(e) => {
                 tracing::warn!(pv, "Bulk delete failed: {e}");
@@ -690,6 +668,33 @@ pub async fn bulk_delete_pv(
     }
 
     axum::Json(results).into_response()
+}
+
+async fn delete_local_pv(
+    state: &AppState,
+    pv: &str,
+    delete_data: bool,
+) -> Result<crate::usecases::delete_pv::DeletePvResult, ApiError> {
+    let (st, pv) = (state.clone(), pv.to_string());
+    let delete = move |held: Option<Arc<EtlMovesHeld>>| async move {
+        crate::usecases::delete_pv::delete_pv(
+            st.archiver_cmd.as_ref(),
+            st.pv_query.as_ref(),
+            st.pv_cmd.as_ref(),
+            st.storage.as_ref(),
+            &pv,
+            held.as_deref(),
+        )
+        .await
+    };
+    match delete_data {
+        true => {
+            state
+                .with_etl_moves_held(move |held| delete(Some(held)))
+                .await?
+        }
+        false => delete(None).await,
+    }
 }
 
 #[derive(Deserialize)]

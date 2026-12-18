@@ -236,18 +236,21 @@ pub async fn change_type_for_pv(
     // partition after the conversion opened it, and the converted
     // rewrite would then resurrect the partition next to the coarser
     // tier's old-type copy.
-    let no_moves_in_flight = state.hold_etl_moves().await;
-    let converted = match state.storage.convert_pv_type(&canonical, new_type).await {
-        Ok(n) => n,
-        Err(e) => {
+    let (storage, pv) = (state.storage.clone(), canonical.clone());
+    let converted = match state
+        .with_etl_moves_held(move |_| async move { storage.convert_pv_type(&pv, new_type).await })
+        .await
+    {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
             return ApiError::internal(e.context(format!(
                 "converting stored data of '{}' to {new_type:?}",
                 q.pv
             )))
             .into_response();
         }
+        Err(e) => return e.into_response(),
     };
-    drop(no_moves_in_flight);
     if let Err(e) = state.pv_cmd.retype_pv(&canonical, new_type) {
         return ApiError::internal(e).into_response();
     }
@@ -477,11 +480,15 @@ pub async fn reassign_appliance(
     }
 
     let count = samples_json.len();
-    let no_moves_in_flight = state.hold_etl_moves().await;
-    if let Err(e) = state.storage.delete_pv_data(&canonical).await {
-        tracing::warn!(pv = canonical, "failed to delete migrated source data: {e}");
+    let (storage, pv) = (state.storage.clone(), canonical.clone());
+    let deleted = state
+        .with_etl_moves_held(move |_| async move { storage.delete_pv_data(&pv).await })
+        .await;
+    match deleted {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(pv = canonical, "failed to delete migrated source data: {e}"),
+        Err(e) => tracing::warn!(pv = canonical, "failed to delete migrated source data: {e}"),
     }
-    drop(no_moves_in_flight);
     if let Err(e) = state.archiver_cmd.destroy_pv(&canonical).await {
         tracing::warn!(pv = canonical, "failed to destroy source channel: {e}");
     }
