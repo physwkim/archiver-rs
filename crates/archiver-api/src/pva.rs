@@ -237,7 +237,7 @@ fn collect_samples(
         tokio::runtime::Handle::current().block_on(async move {
             let mut stream = query_data(storage.as_ref(), &pv, start, end, post).await?;
             let mut out = Vec::new();
-            let mut leading = Leading::new(start);
+            let mut leading = Leading::before(start);
             'stream: while let Some(sample) = stream.next_event()? {
                 for sample in leading.admit(sample).into_iter().flatten() {
                     out.push(sample);

@@ -127,6 +127,8 @@ pub async fn sample_at(
 /// none comes after; then every sample.
 pub struct Leading {
     start: SystemTime,
+    /// Whether a sample at `start` is one of those only the latest of goes.
+    at_start_leads: bool,
     held: Option<ArchiverSample>,
     past_start: bool,
 }
@@ -135,14 +137,29 @@ impl Leading {
     pub fn new(start: SystemTime) -> Self {
         Self {
             start,
+            at_start_leads: true,
             held: None,
             past_start: false,
         }
     }
 
+    /// As [`Self::new`] but a sample at `start` goes out as one after it,
+    /// as Java's `PvaMergeDedupConsumer.handleEvent` (l.149) sends a PVA
+    /// answer.
+    pub fn before(start: SystemTime) -> Self {
+        Self {
+            at_start_leads: false,
+            ..Self::new(start)
+        }
+    }
+
     /// What goes out for `sample`, in order.
     pub fn admit(&mut self, sample: ArchiverSample) -> [Option<ArchiverSample>; 2] {
-        if !self.past_start && sample.timestamp <= self.start {
+        let leads = match self.at_start_leads {
+            true => sample.timestamp <= self.start,
+            false => sample.timestamp < self.start,
+        };
+        if !self.past_start && leads {
             if self
                 .held
                 .as_ref()
@@ -381,5 +398,10 @@ mod tests {
         );
         assert_eq!(sent(&mut Leading::new(start), &[7, 10, 12]), [10.0, 12.0]);
         assert_eq!(sent(&mut Leading::new(start), &[7, 9, 4]), [9.0]);
+        assert_eq!(
+            sent(&mut Leading::before(start), &[7, 10, 12]),
+            [7.0, 10.0, 12.0]
+        );
+        assert_eq!(sent(&mut Leading::before(start), &[7, 9, 4]), [9.0]);
     }
 }
