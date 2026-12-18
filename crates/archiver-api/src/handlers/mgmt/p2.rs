@@ -287,16 +287,6 @@ pub struct ReassignQuery {
     pub appliance: String,
 }
 
-/// ETL copies before it deletes, so two tiers can hold the same samples.
-fn merged(
-    streams: Vec<Box<dyn EventStream>>,
-) -> Option<archiver_core::retrieval::merge::MergedEventStream> {
-    let desc = streams.first()?.description().clone();
-    Some(archiver_core::retrieval::merge::MergedEventStream::new(
-        desc, streams,
-    ))
-}
-
 pub async fn reassign_appliance(
     State(state): State<AppState>,
     Query(q): Query<ReassignQuery>,
@@ -371,11 +361,11 @@ pub async fn reassign_appliance(
     let preflight_pv = canonical.clone();
     let preflight = tokio::task::spawn_blocking(move || {
         let preflight_deadline = std::time::Instant::now() + PREFLIGHT_MAX_DURATION;
-        walk_capped(
+        pv_samples(
             &preflight_pv,
             preflight_streams,
             MAX_MIGRATION_SAMPLES,
-            |_| {
+            || {
                 if std::time::Instant::now() > preflight_deadline {
                     return Err(ApiError::Internal(format!(
                         "preflight scan for '{}' exceeded {}s; try a narrower \
@@ -387,6 +377,7 @@ pub async fn reassign_appliance(
                 Ok(())
             },
         )
+        .map(drop)
     })
     .await;
     match preflight {
@@ -473,12 +464,10 @@ async fn migrate_held(
 
     let (owned_pv, dbr_type) = (pv.to_string(), record.dbr_type);
     let read = tokio::task::spawn_blocking(move || {
-        let mut samples_json: Vec<serde_json::Value> = Vec::new();
-        walk_capped(&owned_pv, streams, MAX_MIGRATION_SAMPLES, |sample| {
-            samples_json.push(bundle_sample(dbr_type, &sample)?);
-            Ok(())
-        })?;
-        Ok(samples_json)
+        pv_samples(&owned_pv, streams, MAX_MIGRATION_SAMPLES, || Ok(()))?
+            .iter()
+            .map(|sample| bundle_sample(dbr_type, sample))
+            .collect::<Result<Vec<_>, _>>()
     })
     .await;
     let samples_json = match read {
@@ -571,55 +560,64 @@ async fn holds_hand_over(
         archiver_core::storage::plainpb::writer::encode_sample(dbr_type, s)
             .map(|pb| (s.timestamp, pb))
     };
-    let want = decoded
+    let mut want = decoded
         .iter()
         .map(encoded)
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(ApiError::internal)?;
+    // Read back as pv_samples reads them.
+    want.sort_by_key(|(at, _)| *at);
+    want.dedup_by_key(|(at, _)| *at);
     let streams = storage
         .read_all_pv_data(&row.pv_name)
         .await
         .map_err(ApiError::internal)?;
+    let pv = row.pv_name.clone();
     tokio::task::spawn_blocking(move || {
-        let mut want = want.into_iter();
-        if let Some(mut stored) = merged(streams) {
-            while let Some(sample) = stored.next_event()? {
-                if want.next() != Some(encoded(&sample)?) {
-                    return Ok(false);
-                }
-            }
-        }
-        anyhow::Ok(want.next().is_none())
+        let stored = match pv_samples(&pv, streams, want.len(), || Ok(())) {
+            Ok(stored) => stored,
+            Err(ApiError::BadRequest(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let stored = stored
+            .iter()
+            .map(encoded)
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(ApiError::internal)?;
+        Ok(stored == want)
     })
     .await
     .map_err(ApiError::internal)?
-    .map_err(ApiError::internal)
 }
 
-/// Hands each of `pv`'s samples to `each`, failing past `cap` samples:
-/// a migration hands over all of a PV's samples or none, as the source's
-/// are deleted after.
-fn walk_capped(
+/// Every one of `pv`'s samples in `streams`, in time order and each
+/// timestamp once, failing past `cap` samples read: a migration hands
+/// over all of a PV's samples or none, as the source's are deleted after.
+/// ETL copies before it deletes, so two tiers can hold one sample, and a
+/// run can append a partition after later ones, so a file can hold
+/// samples out of order. `on_read` runs on each sample read.
+fn pv_samples(
     pv: &str,
     streams: Vec<Box<dyn EventStream>>,
     cap: usize,
-    mut each: impl FnMut(archiver_core::types::ArchiverSample) -> Result<(), ApiError>,
-) -> Result<(), ApiError> {
-    let Some(mut s) = merged(streams) else {
-        return Ok(());
-    };
-    let mut count = 0usize;
-    while let Some(sample) = s.next_event().map_err(ApiError::internal)? {
-        count += 1;
-        if count > cap {
-            return Err(ApiError::BadRequest(format!(
-                "PV '{pv}' has more than {cap} samples; split the migration \
-                 by time window before retrying",
-            )));
+    mut on_read: impl FnMut() -> Result<(), ApiError>,
+) -> Result<Vec<archiver_core::types::ArchiverSample>, ApiError> {
+    let mut samples = Vec::new();
+    for mut stream in streams {
+        while let Some(sample) = stream.next_event().map_err(ApiError::internal)? {
+            if samples.len() == cap {
+                return Err(ApiError::BadRequest(format!(
+                    "PV '{pv}' has more than {cap} samples; split the migration \
+                     by time window before retrying",
+                )));
+            }
+            on_read()?;
+            samples.push(sample);
         }
-        each(sample)?;
     }
-    Ok(())
+    samples.sort_by_key(|sample| sample.timestamp);
+    samples.dedup_by_key(|sample| sample.timestamp);
+    Ok(samples)
 }
 
 const MAX_MIGRATION_SAMPLES: usize = 500_000;
@@ -1287,7 +1285,7 @@ mod tests {
     /// A PV past the cap fails whole, never cut at the cap: what is not
     /// handed over would be deleted with the rest.
     #[tokio::test]
-    async fn walk_capped_fails_a_pv_past_the_cap() {
+    async fn pv_samples_fails_a_pv_past_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
             PlainPbStoragePlugin::new("sts", dir.path().to_path_buf(), PartitionGranularity::Hour);
@@ -1304,23 +1302,50 @@ mod tests {
         }
         storage.flush_writes().await.unwrap();
         let storage = &storage;
-        let walk = |cap| async move {
-            let streams = storage
-                .get_data(
-                    "PV:Cap",
-                    UNIX_EPOCH,
-                    UNIX_EPOCH + Duration::from_secs(2_000_000_000),
-                )
-                .await
-                .unwrap();
-            let mut seen = 0;
-            walk_capped("PV:Cap", streams, cap, |_| {
-                seen += 1;
-                Ok(())
-            })
-            .map(|()| seen)
+        let read = |cap| async move {
+            let streams = storage.read_all_pv_data("PV:Cap").await.unwrap();
+            pv_samples("PV:Cap", streams, cap, || Ok(())).map(|samples| samples.len())
         };
-        assert_eq!(walk(3).await.unwrap(), 3);
-        assert!(matches!(walk(2).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(read(3).await.unwrap(), 3);
+        assert!(matches!(read(2).await, Err(ApiError::BadRequest(_))));
+    }
+
+    /// A migration hands over a sample a file holds out of order, and one
+    /// sample two tiers hold once.
+    #[test]
+    fn pv_samples_keeps_a_sample_out_of_order_and_one_of_two_copies() {
+        use archiver_core::types::EventStreamDesc;
+        struct Samples(EventStreamDesc, std::vec::IntoIter<ArchiverSample>);
+        impl EventStream for Samples {
+            fn description(&self) -> &EventStreamDesc {
+                &self.0
+            }
+            fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+                Ok(self.1.next())
+            }
+        }
+        let at = |secs: u64| {
+            ArchiverSample::new(
+                UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs),
+                ArchiverValue::ScalarDouble(secs as f64),
+            )
+        };
+        let stream = |samples: Vec<ArchiverSample>| -> Box<dyn EventStream> {
+            let desc = EventStreamDesc {
+                pv_name: "PV:Order".to_string(),
+                db_type: ArchDbType::ScalarDouble,
+                year: 2023,
+                element_count: Some(1),
+                headers: Vec::new(),
+            };
+            Box::new(Samples(desc, samples.into_iter()))
+        };
+        let streams = vec![
+            stream(vec![at(1), at(3), at(2)]),
+            stream(vec![at(3), at(4)]),
+        ];
+        let samples = pv_samples("PV:Order", streams, 5, || Ok(())).unwrap();
+        let secs: Vec<f64> = samples.iter().map(|s| s.value.as_f64().unwrap()).collect();
+        assert_eq!(secs, [1.0, 2.0, 3.0, 4.0]);
     }
 }
