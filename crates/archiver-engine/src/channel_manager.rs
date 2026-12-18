@@ -462,9 +462,14 @@ impl Link {
     /// drift check; `first` as [`Self::sample`] answered for it. `emit`
     /// runs under the lock, so two producers' updates leave in the order
     /// the gate passed them (Java's `synchronized` scan channel), and in
-    /// that order among the losses [`Self::down`] records.
+    /// that order among the losses [`Self::down`] records. A retired
+    /// link emits nothing: its stop waits only for what was emitted
+    /// before.
     fn admit<R>(&self, update: Update, first: bool, emit: impl FnOnce(Admitted) -> R) -> Option<R> {
         let mut state = self.lock();
+        if state.retired {
+            return None;
+        }
         let update = match state.scan.as_mut() {
             Some(gate) => gate.offer(update, first, std::time::Instant::now())?,
             None => update,
@@ -475,6 +480,9 @@ impl Link {
     /// `emit` a held update whose period has passed, as [`Self::admit`].
     fn due<R>(&self, emit: impl FnOnce(Admitted) -> R) -> Option<R> {
         let mut state = self.lock();
+        if state.retired {
+            return None;
+        }
         let update = state.scan.as_mut()?.due(std::time::Instant::now())?;
         Some(emit(self.stamped(update)))
     }
@@ -745,6 +753,26 @@ mod scan_gate_tests {
         g.offer(update(3.0), false, t);
         assert_eq!(ts(g.offer(update(12.0), false, t)), Some(ioc(12.0)));
         assert!(g.due(t + PERIOD * 10).is_none());
+    }
+
+    /// An update a producer reads after its PV's stop began is not
+    /// queued, nor one held for a scan before.
+    #[test]
+    fn a_retired_link_emits_nothing() {
+        let monitored = Link::new(Arc::new(PvCounters::default()), None);
+        monitored.retire();
+        assert!(monitored.admit(update(0.0), true, drop).is_none());
+
+        let scanned = Link::new(
+            Arc::new(PvCounters::default()),
+            Some(Duration::from_millis(1)),
+        );
+        assert!(scanned.admit(update(0.0), true, drop).is_some());
+        assert!(scanned.admit(update(0.0005), false, drop).is_none());
+        scanned.retire();
+        assert!(scanned.admit(update(1.0), true, drop).is_none());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(scanned.due(drop).is_none());
     }
 
     #[test]
