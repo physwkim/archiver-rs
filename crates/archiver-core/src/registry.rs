@@ -286,11 +286,15 @@ impl SampleMode {
         }
     }
 
-    fn from_db(mode: &str, period: f64) -> Self {
+    /// A row an older build wrote may hold a period [`Self::scan`] refuses;
+    /// it is read by the same rule, and one with no finite period as a
+    /// monitor.
+    fn from_db(pv_name: &str, mode: &str, period: f64) -> Self {
         match mode {
-            "scan" => Self::Scan {
-                period_secs: period,
-            },
+            "scan" => Self::scan(period).unwrap_or_else(|e| {
+                tracing::warn!(pv = pv_name, "{e}; archiving it as a monitor");
+                Self::Monitor
+            }),
             _ => Self::Monitor,
         }
     }
@@ -1077,10 +1081,11 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<PvRecord> {
         .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
         .unwrap_or_default();
 
+    let sample_mode = SampleMode::from_db(&pv_name, &sample_mode_str, sample_period);
     Ok(PvRecord {
         pv_name,
         dbr_type: ArchDbType::from_i32(dbr_type_i).unwrap_or(ArchDbType::ScalarDouble),
-        sample_mode: SampleMode::from_db(&sample_mode_str, sample_period),
+        sample_mode,
         status: status_str.parse().unwrap_or(PvStatus::Active),
         element_count,
         last_timestamp,
@@ -1207,6 +1212,32 @@ mod tests {
             reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode,
             SampleMode::Monitor
         );
+    }
+
+    /// An older build stored any period; a row read back holds one a scan
+    /// timer can run, or none.
+    #[test]
+    fn a_stored_scan_period_is_read_by_the_rule_it_is_written_by() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let mode = SampleMode::Scan { period_secs: 1.0 };
+        reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &mode, 1)
+            .unwrap();
+        for (stored, read) in [
+            (0.0, SampleMode::scan(MIN_SCAN_PERIOD_SECS).unwrap()),
+            (-1.0, SampleMode::scan(MIN_SCAN_PERIOD_SECS).unwrap()),
+            (f64::INFINITY, SampleMode::Monitor),
+        ] {
+            reg.lock_conn()
+                .unwrap()
+                .execute(
+                    "UPDATE pv_info SET sample_period = ?1 WHERE pv_name = 'PV:Scan'",
+                    [stored],
+                )
+                .unwrap();
+            let got = reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode;
+            assert_eq!(got, read, "{stored}");
+            let _ = got.scan_period();
+        }
     }
 
     #[test]
