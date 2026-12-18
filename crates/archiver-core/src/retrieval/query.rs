@@ -22,10 +22,7 @@ pub async fn query_data(
     post_processor: Option<Box<dyn PostProcessor>>,
 ) -> anyhow::Result<Box<dyn EventStream>> {
     let streams = storage.get_data(pv, start, end).await?;
-    let prefix = storage
-        .get_last_event_before(pv, start)
-        .await
-        .unwrap_or(None);
+    let prefix = storage.get_last_event_before(pv, start).await?;
 
     if streams.is_empty() && prefix.is_none() {
         let desc = EventStreamDesc {
@@ -327,6 +324,52 @@ mod tests {
         }
         out.extend(leading.finish());
         out.iter().filter_map(|s| s.value.as_f64()).collect()
+    }
+
+    /// A store that cannot read the partition holding the answer fails the
+    /// lookup instead of answering that there is no sample.
+    #[tokio::test]
+    async fn sample_at_fails_on_a_partition_it_cannot_read() {
+        use crate::storage::partition::PartitionGranularity;
+        use crate::storage::plainpb::PlainPbStoragePlugin;
+        use crate::types::ArchDbType;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            PlainPbStoragePlugin::new("sts", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let hour = 1_700_000_000 - 1_700_000_000 % 3600;
+        for secs in [hour + 10, hour + 2 * 3600 + 10] {
+            store
+                .append_event("PV:At", ArchDbType::ScalarDouble, &at(secs))
+                .await
+                .unwrap();
+        }
+        store.flush_writes().await.unwrap();
+        let older = walk(dir.path())
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "pb"))
+            .min()
+            .expect("the older partition");
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&older).is_ok() {
+            eprintln!("skipped: root reads a mode-000 file");
+            return;
+        }
+
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(hour + 3600 + 10);
+        assert!(sample_at(&store, "PV:At", when).await.is_err());
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .flat_map(|e| {
+                let p = e.path();
+                if p.is_dir() { walk(&p) } else { vec![p] }
+            })
+            .collect()
     }
 
     #[test]
