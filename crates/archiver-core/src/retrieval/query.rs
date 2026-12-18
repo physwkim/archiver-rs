@@ -234,25 +234,36 @@ pub fn requested_post_processor(
 /// is Java's `int`; a larger one would overflow a bin's time.
 ///
 /// `None` sends the samples raw; the reason the request is refused for
-/// `optimized` over [`MAX_OPTIMIZED_POINTS`].
+/// `optimized` over [`MAX_OPTIMIZED_POINTS`] and for an interval that is
+/// no number, which Java's `Integer.parseInt` refuses.
 pub fn parse_post_processor(
     spec: &str,
     start: SystemTime,
     end: SystemTime,
 ) -> Result<Option<Box<dyn PostProcessor>>, String> {
-    // Java reads `split("_")[1]`, the argument before any further one.
-    let (name, arg) = match spec.split_once('_') {
-        Some((name, args)) => match args.split('_').next().unwrap_or(args).parse::<u64>() {
-            Ok(arg) => (name, Some(arg)),
-            Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => (name, Some(u64::MAX)),
-            Err(_) => return Ok(None),
-        },
+    use crate::retrieval::postprocessors::{counts, last_sample, statistics};
+    use std::num::IntErrorKind;
+    let (name, args) = match spec.split_once('_') {
+        Some((name, args)) => (name, Some(args)),
         None => (spec, None),
     };
-    if arg == Some(0) {
-        return Ok(None);
+    match name {
+        "ncount" => return Ok(Some(Box::new(counts::NCountPostProcessor::new(start, end)))),
+        "optimized" | "firstSample" | "lastSample" => {}
+        name if statistics::Stat::from_name(name).is_some() => {}
+        _ => return Ok(None),
     }
-    use crate::retrieval::postprocessors::{counts, last_sample, statistics};
+    // Java reads `split("_")[1]`, the argument before any further one.
+    let arg = match args.map(|args| args.split('_').next().unwrap_or(args)) {
+        None => None,
+        Some(arg) => match arg.parse::<i64>() {
+            Ok(n) if n <= 0 => return Ok(None),
+            Ok(n) => Some(n.unsigned_abs()),
+            Err(e) if *e.kind() == IntErrorKind::PosOverflow => Some(u64::MAX),
+            Err(e) if *e.kind() == IntErrorKind::NegOverflow => return Ok(None),
+            Err(_) => return Err(format!("{spec}: {arg:?} is not a number")),
+        },
+    };
     if name == "optimized" {
         let points = arg.unwrap_or(1000);
         if points > MAX_OPTIMIZED_POINTS {
@@ -272,7 +283,6 @@ pub fn parse_post_processor(
         "firstSample" => Some(Box::new(
             crate::etl::decimation::FirstSampleDecimation::new(interval),
         )),
-        "ncount" => Some(Box::new(counts::NCountPostProcessor::new(start, end))),
         "lastSample" => Some(Box::new(last_sample::LastSamplePostProcessor::new(
             interval,
         ))),
@@ -526,6 +536,33 @@ mod tests {
         assert_eq!(interval("mean_600_7"), 600);
         assert_eq!(interval("firstSample_60_x"), 60);
         assert!(parse_post_processor("optimized_1000001_5", t, t).is_err());
+    }
+
+    /// An interval that is no number fails the request, as Java's
+    /// `Integer.parseInt` fails `initialize`; `ncount` takes no argument
+    /// and a name Java does not know sends the samples raw.
+    #[test]
+    fn a_post_processor_refuses_an_interval_that_is_no_number() {
+        let t = SystemTime::UNIX_EPOCH;
+        for spec in [
+            "mean_abc",
+            "mean_",
+            "mean__600",
+            "mean_ 600",
+            "firstSample_x",
+            "lastSample_1.5",
+            "optimized_abc",
+        ] {
+            assert!(parse_post_processor(spec, t, t).is_err(), "{spec}");
+        }
+        for spec in ["ncount_abc", "ncount_0"] {
+            let pp = parse_post_processor(spec, t, t).unwrap();
+            assert_eq!(
+                pp.map(|pp| pp.name().to_string()).as_deref(),
+                Some("ncount")
+            );
+        }
+        assert!(parse_post_processor("nosuch_abc", t, t).unwrap().is_none());
     }
 
     /// `optimized` holds its window whole until it is counted: past an
