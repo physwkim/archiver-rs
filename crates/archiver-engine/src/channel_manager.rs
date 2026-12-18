@@ -1400,6 +1400,12 @@ impl ChannelManager {
         let Some((pending, claim)) = self.claim_archive(pv_name) else {
             return Ok(Archived::AlreadySubmitted);
         };
+        // Java answers a PV it holds "Already submitted" as the request
+        // comes (ArchivePVAction.java:277-300): not after the op lock,
+        // which a reassign or delete may hold until the PV is gone.
+        if self.channels.contains_key(pv_name) || self.registry.get_pv(pv_name)?.is_some() {
+            return Ok(Archived::AlreadySubmitted);
+        }
         match self
             .attempt_archive(pv_name, requested, protocol, &pending)
             .await

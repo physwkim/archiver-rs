@@ -47,9 +47,9 @@ async fn build_test_app() -> (axum::Router, tempfile::TempDir) {
     (build_router(state, &SecurityConfig::default()), dir)
 }
 
-/// archivePV of a PV held here answers at once, as Java does, and does not
-/// wait for the PV's op lock: a reassign that holds it would leave the PV
-/// archived here again once it moved it away.
+/// An archive request of a PV held here answers at once, as Java does,
+/// and does not wait for the PV's op lock: a reassign that holds it would
+/// leave the PV archived here again once it moved it away.
 #[tokio::test]
 async fn test_archive_pv_answers_a_held_pv_without_its_op_lock() {
     use archiver_api::services::traits::ArchiverCommand as _;
@@ -109,6 +109,13 @@ async fn test_archive_pv_answers_a_held_pv_without_its_op_lock() {
         let text = String::from_utf8(body_to_bytes(resp.into_body()).await).unwrap();
         assert!(text.to_lowercase().contains("already submitted"), "{text}");
     }
+
+    let req = get_request("/mgmt/bpl/appendAndAliasPV?pv=HELD:PV&aliasname=HELD:ALIAS");
+    let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+        .await
+        .expect("appendAndAliasPV waited for the op lock")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 async fn build_test_app_with_pvs() -> (axum::Router, Arc<PvRegistry>, tempfile::TempDir) {
