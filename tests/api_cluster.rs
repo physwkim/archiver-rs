@@ -1615,6 +1615,60 @@ async fn test_reassign_appliance_keeps_the_data_a_peer_did_not_store() {
     assert!(local_reg.get_pv("MOVE:Kept").unwrap().is_some());
 }
 
+/// A reassign whose local delete fails keeps the PV registered here, as
+/// nothing could delete its files once the row is gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_reassign_appliance_keeps_the_row_of_data_it_could_not_delete() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage).await;
+
+    let (local_reg, local_storage, local_dir) = new_registry_and_storage();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    local_storage
+        .append_event(
+            "MOVE:Stuck",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
+        )
+        .await
+        .unwrap();
+    local_storage.flush_writes().await.unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Stuck",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let pv_dir = local_dir.path().join("MOVE");
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(pv_dir.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: root writes a mode-555 directory");
+        return;
+    }
+    let app =
+        build_cluster_test_app_with(local_reg.clone(), local_storage.clone(), &peer_url, true)
+            .await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Stuck&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(local_storage.file_path_for("MOVE:Stuck", at).exists());
+    assert!(local_reg.get_pv("MOVE:Stuck").unwrap().is_some());
+}
+
 #[tokio::test]
 async fn test_reassign_appliance_keeps_the_protocol() {
     use archiver_core::registry::Protocol;

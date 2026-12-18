@@ -512,9 +512,13 @@ async fn migrate_held(
             "peer stored {stored:?} of {count} samples; the source keeps its data"
         )));
     }
-    if let Err(e) = storage.delete_pv_data(pv).await {
-        tracing::warn!(pv, "failed to delete migrated source data: {e}");
-    }
+    // The row stays with the files: without it nothing could delete them.
+    storage.delete_pv_data(pv).await.map_err(|e| {
+        ApiError::internal(format!(
+            "'{pv}' was handed over, but its data here was not deleted ({e:#}); \
+             it stays registered here, paused, for deletePV"
+        ))
+    })?;
     Ok(count)
 }
 
