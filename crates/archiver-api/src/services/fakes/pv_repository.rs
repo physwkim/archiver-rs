@@ -293,6 +293,11 @@ impl PvCommandRepository for InMemoryPvRepository {
         // is, and its committed timestamp.
         let dbr_type = dbr_type.with_element_count(element_count);
         let mut pvs = self.pvs.lock().unwrap();
+        if let Some(target) = alias_for
+            && !pvs.get(target).is_some_and(|r| r.alias_for.is_none())
+        {
+            anyhow::bail!("alias target '{target}' is not a PV here");
+        }
         let (last_timestamp, stored_status) = match pvs.get(pv) {
             Some(stored) if stored.alias_for.is_some() != alias_for.is_some() => {
                 anyhow::bail!("'{pv}': an import cannot make a PV of an alias or the reverse")
@@ -413,6 +418,32 @@ impl PvCommandRepository for InMemoryPvRepository {
 mod tests {
     use super::*;
     use archiver_core::registry::Protocol;
+
+    /// An imported alias names a PV here, as the registry's does.
+    #[test]
+    fn an_imported_alias_needs_its_pv() {
+        let repo = InMemoryPvRepository::new();
+        let import = |pv: &str, alias_for| {
+            repo.import_pv(
+                pv,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                None,
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import("PV:Alias", Some("PV:Real")).is_err());
+        import("PV:Real", None).unwrap();
+        import("PV:Alias", Some("PV:Real")).unwrap();
+        assert!(import("PV:Twice", Some("PV:Alias")).is_err());
+    }
 
     /// An import over a row keeps its committed timestamp and type, as the
     /// registry's does.

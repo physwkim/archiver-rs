@@ -3491,6 +3491,54 @@ async fn test_put_pv_type_info_refuses_a_type_change() {
     }
 }
 
+/// An alias is made only of a PV archived here, where removeAlias is sent:
+/// putPVTypeInfo and importConfig refuse one of a PV elsewhere, and an
+/// import takes an alias after the PV it names.
+#[tokio::test]
+async fn test_an_imported_alias_names_a_pv_here() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=NEW:AL&createnew=true",
+            serde_json::json!({"DBRType": 6, "aliasFor": "PEER:T"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(reg.get_pv("NEW:AL").unwrap().is_none());
+
+    let record = |name: &str, alias_for: Option<&str>| {
+        serde_json::json!({
+            "pvName": name,
+            "DBRType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": if alias_for.is_some() { "alias" } else { "inactive" },
+            "aliasFor": alias_for,
+        })
+    };
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([
+                record("NEW:AL2", Some("PEER:T")),
+                record("NEW:AL3", Some("NEW:T")),
+                record("NEW:T", None),
+            ]),
+        ))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 2, "{json}");
+    assert!(reg.get_pv("NEW:AL2").unwrap().is_none());
+    assert_eq!(
+        reg.get_pv("NEW:AL3").unwrap().unwrap().alias_for.as_deref(),
+        Some("NEW:T")
+    );
+}
+
 /// putPVTypeInfo does not make an archived PV an alias: its channel would
 /// keep running under a name pause and delete then route elsewhere.
 #[tokio::test]

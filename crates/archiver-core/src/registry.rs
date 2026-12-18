@@ -891,8 +891,25 @@ impl PvRegistry {
         };
         let dbr_type = dbr_type.with_element_count(element_count);
         let conn = self.lock_conn()?;
-        if alias_for.is_none() {
-            refuse_shared_storage_key(&conn, pv_name)?;
+        match alias_for {
+            None => refuse_shared_storage_key(&conn, pv_name)?,
+            // An alias lives with its PV, where a change to it is sent.
+            Some(target) => {
+                let target_alias: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT alias_for FROM pv_info WHERE pv_name = ?1",
+                        params![target],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match target_alias {
+                    None => anyhow::bail!("alias target '{target}' is not a PV here"),
+                    Some(Some(_)) => anyhow::bail!(
+                        "alias target '{target}' is itself an alias; aliases of aliases are not allowed"
+                    ),
+                    Some(None) => {}
+                }
+            }
         }
         let stored: Option<(i32, bool)> = conn
             .query_row(
@@ -1996,6 +2013,8 @@ mod tests {
     #[test]
     fn test_import_pv_with_alias_and_fields() {
         let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("PV:Real", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
         let fields = vec!["HIHI".to_string(), "LOLO".to_string()];
         reg.import_pv(
             "PV:Aliased",
@@ -2019,6 +2038,35 @@ mod tests {
         assert_eq!(r.policy_name.as_deref(), Some("ring"));
         assert_eq!(r.prec.as_deref(), Some("3"));
         assert_eq!(r.egu.as_deref(), Some("mA"));
+    }
+
+    /// An imported alias names a PV here, not one elsewhere or an alias.
+    #[test]
+    fn import_pv_refuses_an_alias_of_no_pv_here() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("PV:Real", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        reg.add_alias("PV:Alias", "PV:Real").unwrap();
+        let import = |target| {
+            reg.import_pv(
+                "PV:New",
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                None,
+                None,
+                None,
+                None,
+                Some(target),
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import("PV:Elsewhere").is_err());
+        assert!(import("PV:Alias").is_err());
+        assert!(reg.get_pv("PV:New").unwrap().is_none());
+        import("PV:Real").unwrap();
     }
 
     /// An import owns the metadata columns only: the committed

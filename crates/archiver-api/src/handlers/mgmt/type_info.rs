@@ -338,6 +338,17 @@ pub async fn put_pv_type_info(
         .alias_for
         .clone()
         .or_else(|| existing.as_ref().and_then(|r| r.alias_for.clone()));
+    if let Some(target) = &alias_for
+        && !state
+            .pv_query
+            .get_pv(target)
+            .map_err(ApiError::internal)?
+            .is_some_and(|r| r.alias_for.is_none())
+    {
+        return Err(ApiError::BadRequest(format!(
+            "alias target '{target}' is not a PV on this appliance; use addAlias"
+        )));
+    }
     let archive_fields = parsed
         .archive_fields
         .clone()

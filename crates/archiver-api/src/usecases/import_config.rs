@@ -19,7 +19,9 @@ pub async fn import_config(
     let mut imported = 0u64;
     let mut errors = Vec::new();
 
-    for r in records {
+    // An alias is taken after the PVs, one of which may be its target.
+    let (pvs, aliases): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.alias_for.is_none());
+    for r in pvs.into_iter().chain(aliases) {
         if pv_query
             .get_pv(&r.pv_name)
             .map_err(ApiError::internal)?
