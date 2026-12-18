@@ -205,7 +205,8 @@ impl EventStream for SingleSampleStream {
 /// (CSSTUDIO-2134) — without that floor, `mean_0` makes every sample its
 /// own bin (`elapsed >= 0` always true) which both misuses the operator
 /// and risks divide-by-zero in any future `epoch_secs / interval_secs`
-/// path. Reject `_0` here so the API surface is consistent.
+/// path. Reject `_0` here so the API surface is consistent. The interval
+/// is Java's `int`; a larger one would overflow a bin's time.
 pub fn parse_post_processor(
     spec: &str,
     start: SystemTime,
@@ -215,7 +216,7 @@ pub fn parse_post_processor(
     if parts.len() != 2 {
         return None;
     }
-    let interval: u64 = parts[1].parse().ok()?;
+    let interval = u64::try_from(parts[1].parse::<i32>().ok()?).ok()?;
     if interval == 0 {
         return None;
     }
@@ -387,6 +388,20 @@ mod tests {
                 if p.is_dir() { walk(&p) } else { vec![p] }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_post_processor_interval_is_a_java_int() {
+        let t = SystemTime::UNIX_EPOCH;
+        assert!(parse_post_processor("mean_2147483647", t, t).is_some());
+        for spec in [
+            "mean_2147483648",
+            "mean_40000000000000000",
+            "mean_-5",
+            "mean_0",
+        ] {
+            assert!(parse_post_processor(spec, t, t).is_none(), "{spec}");
+        }
     }
 
     #[test]
