@@ -364,29 +364,37 @@ pub async fn reassign_appliance(
         Err(e) => return ApiError::internal(e).into_response(),
     };
     // Wall-clock cap: a stuck/slow LTS shouldn't pin the request indefinitely.
-    let preflight_deadline = std::time::Instant::now() + PREFLIGHT_MAX_DURATION;
-    let mut preflight_count = 0usize;
-    if let Some(mut s) = merged(preflight_streams) {
-        while let Ok(Some(_)) = s.next_event() {
-            preflight_count += 1;
-            if preflight_count > MAX_MIGRATION_SAMPLES {
-                return ApiError::BadRequest(format!(
-                    "PV '{}' has more than {} samples; split the migration \
-                     by time window before retrying",
-                    canonical, MAX_MIGRATION_SAMPLES,
-                ))
-                .into_response();
-            }
-            if std::time::Instant::now() > preflight_deadline {
-                return ApiError::Internal(format!(
-                    "preflight scan for '{}' exceeded {}s; try a narrower \
-                     time window or check storage health",
-                    canonical,
-                    PREFLIGHT_MAX_DURATION.as_secs(),
-                ))
-                .into_response();
+    let preflight_pv = canonical.clone();
+    let preflight = tokio::task::spawn_blocking(move || {
+        let preflight_deadline = std::time::Instant::now() + PREFLIGHT_MAX_DURATION;
+        let mut preflight_count = 0usize;
+        if let Some(mut s) = merged(preflight_streams) {
+            while let Ok(Some(_)) = s.next_event() {
+                preflight_count += 1;
+                if preflight_count > MAX_MIGRATION_SAMPLES {
+                    return Err(ApiError::BadRequest(format!(
+                        "PV '{}' has more than {} samples; split the migration \
+                         by time window before retrying",
+                        preflight_pv, MAX_MIGRATION_SAMPLES,
+                    )));
+                }
+                if std::time::Instant::now() > preflight_deadline {
+                    return Err(ApiError::Internal(format!(
+                        "preflight scan for '{}' exceeded {}s; try a narrower \
+                         time window or check storage health",
+                        preflight_pv,
+                        PREFLIGHT_MAX_DURATION.as_secs(),
+                    )));
+                }
             }
         }
+        Ok(())
+    })
+    .await;
+    match preflight {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return ApiError::internal(e).into_response(),
     }
 
     if let Err(e) = state.archiver_cmd.pause_pv(&canonical).await {
@@ -401,41 +409,44 @@ pub async fn reassign_appliance(
         Err(e) => return ApiError::internal(e).into_response(),
     };
 
-    let mut samples_json: Vec<serde_json::Value> = Vec::new();
-    if let Some(mut s) = merged(streams) {
-        loop {
-            match s.next_event() {
-                Ok(Some(sample)) => {
-                    if samples_json.len() >= MAX_MIGRATION_SAMPLES {
-                        // Reached the cap during the post-pause re-read
-                        // (a few samples landed between preflight and
-                        // pause). Accept what we have — operator can run
-                        // again to migrate the rest.
-                        break;
-                    }
-                    let secs = sample
-                        .timestamp
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let nanos = sample
-                        .timestamp
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.subsec_nanos())
-                        .unwrap_or(0);
-                    samples_json.push(serde_json::json!({
-                        "secs": secs,
-                        "nanos": nanos,
-                        "value": archiver_value_to_json_v4(&sample.value),
-                        "severity": sample.severity,
-                        "status": sample.status,
-                    }));
+    let read = tokio::task::spawn_blocking(move || {
+        let mut samples_json: Vec<serde_json::Value> = Vec::new();
+        if let Some(mut s) = merged(streams) {
+            while let Some(sample) = s.next_event()? {
+                if samples_json.len() >= MAX_MIGRATION_SAMPLES {
+                    // Reached the cap during the post-pause re-read
+                    // (a few samples landed between preflight and
+                    // pause). Accept what we have — operator can run
+                    // again to migrate the rest.
+                    break;
                 }
-                Ok(None) => break,
-                Err(e) => return ApiError::internal(e).into_response(),
+                let secs = sample
+                    .timestamp
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let nanos = sample
+                    .timestamp
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0);
+                samples_json.push(serde_json::json!({
+                    "secs": secs,
+                    "nanos": nanos,
+                    "value": archiver_value_to_json_v4(&sample.value),
+                    "severity": sample.severity,
+                    "status": sample.status,
+                }));
             }
         }
-    }
+        anyhow::Ok(samples_json)
+    })
+    .await;
+    let samples_json = match read {
+        Ok(Ok(samples)) => samples,
+        Ok(Err(e)) => return ApiError::internal(e).into_response(),
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
 
     let bundle = serde_json::json!({
         "pvName": canonical,

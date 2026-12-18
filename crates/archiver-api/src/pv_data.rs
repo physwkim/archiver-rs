@@ -615,7 +615,7 @@ fn drain_stream(
     mut stream: Box<dyn EventStream>,
     start: SystemTime,
     limit: Option<usize>,
-    tx: std::sync::mpsc::Sender<Vec<ArchiverSample>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<ArchiverSample>>,
 ) {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS);
@@ -730,7 +730,7 @@ async fn get_data_json(
         }
 
         // Drain the EventStream in batches via a blocking task.
-        let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
+        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, limit, sample_tx);
         });
@@ -739,7 +739,7 @@ async fn get_data_json(
         // per-sample allocation and channel overhead.
         let mut first = true;
         let mut buf = String::with_capacity(32 * 1024);
-        while let Ok(batch) = sample_rx.recv() {
+        while let Some(batch) = sample_rx.recv().await {
             buf.clear();
             for sample in &batch {
                 let js = sample_to_json(sample);
@@ -803,13 +803,13 @@ async fn get_data_csv(
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(512);
 
     tokio::spawn(async move {
-        let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
+        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, limit, sample_tx);
         });
 
         let mut buf = String::with_capacity(32 * 1024);
-        while let Ok(batch) = sample_rx.recv() {
+        while let Some(batch) = sample_rx.recv().await {
             buf.clear();
             for sample in &batch {
                 buf.push_str(&sample_to_csv_row(sample));
@@ -934,13 +934,13 @@ async fn get_data_raw(
     // matches request → response by it.
     let pv_name = rp.requested_name;
     tokio::spawn(async move {
-        let (sample_tx, sample_rx) = std::sync::mpsc::channel::<Vec<ArchiverSample>>();
+        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::task::spawn_blocking(move || {
             drain_stream(stream, start, limit, sample_tx);
         });
 
         let mut last_header = None;
-        while let Ok(batch) = sample_rx.recv() {
+        while let Some(batch) = sample_rx.recv().await {
             let mut buf = Vec::with_capacity(32 * 1024);
             for sample in &batch {
                 if let Some(lines) = raw_lines(&desc, &pv_name, sample, &mut last_header) {

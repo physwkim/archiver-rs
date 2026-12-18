@@ -970,3 +970,148 @@ async fn test_get_data_seeked_correctness() {
         assert!(s.timestamp <= query_end);
     }
 }
+
+/// A store whose streams take `delay` to give their first sample.
+struct SlowStorage {
+    inner: Arc<PlainPbStoragePlugin>,
+    delay: Duration,
+}
+
+struct SlowStream {
+    inner: Box<dyn EventStream>,
+    delay: Option<Duration>,
+}
+
+impl EventStream for SlowStream {
+    fn description(&self) -> &archiver_core::types::EventStreamDesc {
+        self.inner.description()
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+        if let Some(delay) = self.delay.take() {
+            std::thread::sleep(delay);
+        }
+        self.inner.next_event()
+    }
+}
+
+#[async_trait::async_trait]
+impl StoragePlugin for SlowStorage {
+    fn name(&self) -> &str {
+        "slow"
+    }
+
+    fn partition_granularity(&self) -> PartitionGranularity {
+        self.inner.partition_granularity()
+    }
+
+    async fn append_event(
+        &self,
+        pv: &str,
+        dbr_type: ArchDbType,
+        sample: &ArchiverSample,
+    ) -> anyhow::Result<()> {
+        self.inner.append_event(pv, dbr_type, sample).await
+    }
+
+    async fn get_data(
+        &self,
+        pv: &str,
+        start: SystemTime,
+        end: SystemTime,
+    ) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        Ok(self
+            .inner
+            .get_data(pv, start, end)
+            .await?
+            .into_iter()
+            .map(|inner| {
+                Box::new(SlowStream {
+                    inner,
+                    delay: Some(self.delay),
+                }) as Box<dyn EventStream>
+            })
+            .collect())
+    }
+
+    async fn get_last_known_event(&self, pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
+        self.inner.get_last_known_event(pv).await
+    }
+
+    fn stores_for_pv(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        self.inner.stores_for_pv(pv)
+    }
+
+    fn appliance_metrics(
+        &self,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        self.inner.appliance_metrics()
+    }
+}
+
+/// While a getData answer waits on a slow store, the runtime runs other
+/// work: on a one-thread runtime, a 100 ms sleep wakes on time.
+#[tokio::test(flavor = "current_thread")]
+async fn get_data_waits_for_a_slow_store_without_holding_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let t0 = SystemTime::now() - Duration::from_secs(600);
+    inner
+        .append_event(
+            "SLOW:PV",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(t0, ArchiverValue::ScalarDouble(1.0)),
+        )
+        .await
+        .unwrap();
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage: Arc::new(SlowStorage {
+            inner,
+            delay: Duration::from_secs(2),
+        }),
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+
+    for format in ["json", "csv", "raw"] {
+        let uri = format!(
+            "/retrieval/data/getData.{format}?pv=SLOW:PV&from={}&to={}",
+            to_rfc3339(t0 - Duration::from_secs(10)),
+            to_rfc3339(t0 + Duration::from_secs(10)),
+        );
+        let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{format}");
+        let body = tokio::spawn(axum::body::to_bytes(resp.into_body(), usize::MAX));
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let woke = started.elapsed();
+        assert!(
+            woke < Duration::from_secs(1),
+            "{format}: woke after {woke:?}"
+        );
+        assert!(!body.await.unwrap().unwrap().is_empty(), "{format}");
+    }
+}
