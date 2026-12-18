@@ -38,6 +38,7 @@ use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::StoragePlugin;
 use archiver_core::types::{ArchiverSample, ArchiverValue};
 
+use crate::pv_data::requested_pv;
 use crate::services::traits::PvQueryRepository;
 
 /// Maximum samples a single PVA RPC call may return.
@@ -177,21 +178,16 @@ fn run_get_data_rpc(
     let pv_in = query_string_field(&req, "pv");
     let from = query_string_field(&req, "from");
     let to = query_string_field(&req, "to");
-    let processing = {
-        let s = query_string_field(&req, "processing");
-        if s.is_empty() { None } else { Some(s) }
-    };
 
     if pv_in.is_empty() {
         return Err("pv field is required".to_string());
     }
-    let canonical = pv_query.canonical_name(&pv_in).unwrap_or(pv_in.clone());
+    let (pv_in, pp) = requested_pv(&pv_in, Some(&query_string_field(&req, "pp")))?;
+    let canonical = canonical_name(pv_query, &pv_in);
 
     let (start, end) = request_window(Some(&from), Some(&to))?;
 
-    let post = processing
-        .as_deref()
-        .and_then(|spec| parse_post_processor(spec, start, end));
+    let post = pp.and_then(|spec| parse_post_processor(&spec, start, end));
 
     let samples =
         collect_samples(storage, &canonical, start, end, post).map_err(|e| format!("{e}"))?;
@@ -210,7 +206,7 @@ fn run_get_data_at_time_rpc(
     if pv_in.is_empty() {
         return Err("pv field is required".to_string());
     }
-    let canonical = pv_query.canonical_name(&pv_in).unwrap_or(pv_in.clone());
+    let canonical = canonical_name(pv_query, &pv_in);
     let target = instant_or(Some(&at), SystemTime::now())?;
 
     let sample_opt = tokio::task::block_in_place(|| {
@@ -220,6 +216,15 @@ fn run_get_data_at_time_rpc(
 
     let samples: Vec<ArchiverSample> = sample_opt.into_iter().collect();
     Ok((response_table().build(), build_table_value(&samples)))
+}
+
+/// The archived PV `pv` names: `.VAL` and an alias resolved, as the HTTP
+/// retrieval resolves them.
+fn canonical_name(pv_query: &dyn PvQueryRepository, pv: &str) -> String {
+    let pv = archiver_core::registry::normalize_pv_name(pv);
+    pv_query
+        .canonical_name(pv)
+        .unwrap_or_else(|_| pv.to_string())
 }
 
 /// Drive an EventStream synchronously inside `block_in_place` so we can call
@@ -478,5 +483,92 @@ mod tests {
         query.fields[2].1 = from;
         let refused = run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(backwards));
         assert!(refused.is_err());
+    }
+
+    /// `getData` reads its PV and post-processor as Java's PvaGetPVData
+    /// does: `.VAL` stripped, `fn(PV)` or `pp` naming the post-processor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_reads_the_pv_and_post_processor_as_java_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("PV:Test", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for (offset, val) in [(10i64, 1.5), (20, 2.5)] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let sample = ArchiverSample::new(ts.into(), ArchiverValue::ScalarDouble(val));
+            storage
+                .append_event_with_meta(
+                    "PV:Test",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let pv_query: Arc<dyn PvQueryRepository> =
+            Arc::new(RegistryRepository::new(registry.clone()));
+
+        let values = |fields: &[(&str, &str)]| {
+            let mut q = PvStructure::new("");
+            let window = [
+                ("from", year_start.to_rfc3339()),
+                (
+                    "to",
+                    (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+                ),
+            ];
+            for (name, value) in fields
+                .iter()
+                .map(|(n, v)| (*n, v.to_string()))
+                .chain(window)
+            {
+                q.fields.push((
+                    name.into(),
+                    PvField::Scalar(ScalarValue::String(value.into())),
+                ));
+            }
+            let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+            root.fields.push(("query".into(), PvField::Structure(q)));
+            let (_, value) =
+                run_get_data_rpc(&storage, pv_query.as_ref(), PvField::Structure(root))
+                    .expect("rpc ok");
+            let PvField::Structure(resp) = value else {
+                panic!("expected struct");
+            };
+            let Some((_, PvField::Structure(table))) =
+                resp.fields.iter().find(|(name, _)| name == "value")
+            else {
+                panic!("no value");
+            };
+            let Some((_, PvField::ScalarArray(column))) =
+                table.fields.iter().find(|(name, _)| name == "value")
+            else {
+                panic!("no value column");
+            };
+            column
+                .iter()
+                .map(|v| match v {
+                    ScalarValue::Double(v) => *v,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&[("pv", "PV:Test.VAL")]), [1.5, 2.5]);
+        assert_eq!(values(&[("pv", "mean_60(PV:Test.VAL)")]), [2.0]);
+        assert_eq!(values(&[("pv", "mean(PV:Test,60)")]), [2.0]);
+        assert_eq!(values(&[("pv", "PV:Test"), ("pp", "mean_60")]), [2.0]);
     }
 }

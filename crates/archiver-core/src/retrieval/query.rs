@@ -201,7 +201,8 @@ impl EventStream for SingleSampleStream {
 /// Parse a post-processor spec like "mean_600" or "firstSample_3600" for
 /// a request over `[start, end]`. Named without an interval, it takes
 /// Java's default of [`DEFAULT_SUMMARIZING_INTERVAL_SECS`]
-/// (SummaryStatsPostProcessor.java:117-127); `ncount` takes none.
+/// (SummaryStatsPostProcessor.java:117-127), `optimized` 1000 points
+/// (Optimized.java:36); `ncount` takes none.
 ///
 /// Java's `SummaryStatsPostProcessor` enforces `intervalSecs >= 1`
 /// (CSSTUDIO-2134) — without that floor, `mean_0` makes every sample its
@@ -214,15 +215,21 @@ pub fn parse_post_processor(
     start: SystemTime,
     end: SystemTime,
 ) -> Option<Box<dyn PostProcessor>> {
-    let (name, interval) = match spec.split_once('_') {
-        Some((name, interval)) => (name, u64::try_from(interval.parse::<i32>().ok()?).ok()?),
-        None => (spec, DEFAULT_SUMMARIZING_INTERVAL_SECS),
+    let (name, arg) = match spec.split_once('_') {
+        Some((name, arg)) => (name, Some(u64::try_from(arg.parse::<i32>().ok()?).ok()?)),
+        None => (spec, None),
     };
-    if interval == 0 {
+    if arg == Some(0) {
         return None;
     }
+    let interval = arg.unwrap_or(DEFAULT_SUMMARIZING_INTERVAL_SECS);
     use crate::retrieval::postprocessors::{counts, last_sample, statistics};
     match name {
+        "optimized" => Some(Box::new(statistics::Optimized::new(
+            arg.unwrap_or(1000),
+            start,
+            end,
+        ))),
         "firstSample" => Some(Box::new(
             crate::etl::decimation::FirstSampleDecimation::new(interval),
         )),
@@ -421,6 +428,11 @@ mod tests {
         }
         assert!(parse_post_processor("ncount", t, t).is_some());
         assert!(parse_post_processor("nosuch", t, t).is_none());
+        let week = t + Duration::from_secs(7 * 86400);
+        let optimized = |spec| parse_post_processor(spec, t, week).unwrap().interval_secs();
+        assert_eq!(optimized("optimized"), 7 * 86400 / 1000);
+        assert_eq!(optimized("optimized_7"), 86400);
+        assert!(parse_post_processor("optimized_0", t, week).is_none());
     }
 
     #[test]

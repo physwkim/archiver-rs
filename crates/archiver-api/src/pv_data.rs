@@ -8,7 +8,6 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
-use archiver_core::retrieval::postprocessors::statistics::Optimized;
 use archiver_core::retrieval::query::{Leading, TwoWeekRawProcessor, parse_post_processor};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::EventStream;
@@ -276,6 +275,7 @@ struct GetDataParams {
     /// When "true", applies TwoWeekRaw policy (raw for last 2 weeks,
     /// sparsified for older data). Compatible with Java Archiver Appliance.
     usereduced: Option<String>,
+    pp: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -297,15 +297,26 @@ struct JsonSample {
 }
 
 /// Parse PV specification: optionally "postprocessor(pvname)" or just "pvname".
-fn parse_pv_spec(spec: &str) -> (String, Option<String>) {
-    if let Some(paren_pos) = spec.find('(')
-        && spec.ends_with(')')
-    {
-        let pp = &spec[..paren_pos];
-        let pv = &spec[paren_pos + 1..spec.len() - 1];
-        return (pv.to_string(), Some(pp.to_string()));
+/// The PV and post-processor a retrieval request names, read as Java's
+/// DataRetrievalServlet and PvaGetPVData read them: `fn(PV,arg...)`
+/// names `fn_arg...` in place of `pp`.
+pub(crate) fn requested_pv(pv: &str, pp: Option<&str>) -> Result<(String, Option<String>), String> {
+    if !pv.contains('(') {
+        let pp = pp.filter(|pp| !pp.trim().is_empty());
+        return Ok((pv.to_string(), pp.map(str::to_string)));
     }
-    (spec.to_string(), None)
+    if !pv.contains(')') {
+        return Err(format!("Unbalanced paran {pv}"));
+    }
+    let mut parts: Vec<&str> = pv.split(['(', ',', ')']).collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
+    }
+    let [function, name, args @ ..] = parts.as_slice() else {
+        return Err(format!("no PV named in {pv}"));
+    };
+    let pp = std::iter::once(*function).chain(args.iter().copied());
+    Ok((name.to_string(), Some(pp.collect::<Vec<_>>().join("_"))))
 }
 
 /// Parsed retrieval parameters shared across all getData endpoints.
@@ -434,7 +445,8 @@ async fn fetch_peer_raw_stream(
 /// Parse and validate common retrieval parameters; the reason when the
 /// window is not one.
 fn parse_retrieval_params(params: &GetDataParams) -> Result<RetrievalParams, ApiError> {
-    let (pv_name, pp_spec) = parse_pv_spec(&params.pv);
+    let (pv_name, pp_spec) =
+        requested_pv(&params.pv, params.pp.as_deref()).map_err(ApiError::BadRequest)?;
     let (start, end) = request_window(params.from.as_deref(), params.to.as_deref())
         .map_err(ApiError::BadRequest)?;
     let limit = params.limit.map(|limit| limit.min(MAX_RETRIEVAL_LIMIT));
@@ -460,22 +472,10 @@ fn parse_retrieval_params(params: &GetDataParams) -> Result<RetrievalParams, Api
 
 /// Resolve the post-processor for a retrieval request.
 /// Priority: explicit PV spec (e.g. `mean_600(PV)`) > usereduced toggle > none.
-///
-/// `optimized_N` is handled specially here because it needs the time range
-/// to calculate the bin interval: interval = (end - start) / N.
 fn resolve_post_processor(
     rp: &RetrievalParams,
 ) -> Option<Box<dyn archiver_core::storage::traits::PostProcessor>> {
     if let Some(ref spec) = rp.pp_spec {
-        // Java's default is 1000 points (Optimized.java:36).
-        let points = match spec.strip_prefix("optimized") {
-            Some("") => Some(1000),
-            Some(rest) => rest.strip_prefix('_').and_then(|n| n.parse::<u64>().ok()),
-            None => None,
-        };
-        if let Some(points) = points {
-            return Some(Box::new(Optimized::new(points, rp.start, rp.end)));
-        }
         return parse_post_processor(spec, rp.start, rp.end);
     }
     if rp.use_reduced {
@@ -1107,5 +1107,27 @@ mod drain_tests {
         }
         assert!(answer.await.unwrap());
         assert_eq!(got, LEN);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requested_pv;
+
+    /// A request names its PV and post-processor as Java reads them.
+    #[test]
+    fn a_request_names_its_pv_and_post_processor_as_java_reads_them() {
+        let named = |pv, pp| requested_pv(pv, pp).unwrap();
+        let pv = |name: &str, pp: Option<&str>| (name.to_string(), pp.map(str::to_string));
+        assert_eq!(named("PV:A", None), pv("PV:A", None));
+        assert_eq!(named("PV:A", Some(" ")), pv("PV:A", None));
+        assert_eq!(named("PV:A", Some("max_60")), pv("PV:A", Some("max_60")));
+        assert_eq!(named("mean_600(PV:A)", None), pv("PV:A", Some("mean_600")));
+        assert_eq!(
+            named("mean(PV:A,600)", Some("max_60")),
+            pv("PV:A", Some("mean_600"))
+        );
+        assert!(requested_pv("mean(PV:A", None).is_err());
+        assert!(requested_pv("mean()", None).is_err());
     }
 }

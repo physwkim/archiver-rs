@@ -599,6 +599,10 @@ async fn test_get_data_raw_applies_the_post_processor_reduction_and_limit() {
     assert_eq!(raw(format!("pv=mean_600(T:Pp)&{range}")).await, [9.5]);
     // Java's default 900 s bin, named without an interval.
     assert_eq!(raw(format!("pv=mean(T:Pp)&{range}")).await, [9.5]);
+    // The post-processor as Java also reads it: its arguments after the
+    // PV, or the `pp` parameter.
+    assert_eq!(raw(format!("pv=mean(T:Pp,600)&{range}")).await, [9.5]);
+    assert_eq!(raw(format!("pv=T:Pp&pp=mean_600&{range}")).await, [9.5]);
     assert_eq!(
         raw(format!("pv=T:Pp&{range}&limit=5")).await,
         [0.0, 1.0, 2.0, 3.0, 4.0]
