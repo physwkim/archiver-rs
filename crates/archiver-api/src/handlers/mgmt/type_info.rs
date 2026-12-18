@@ -307,6 +307,16 @@ pub async fn put_pv_type_info(
         )));
     }
 
+    if let Some(r) = &existing
+        && r.alias_for.is_none()
+        && parsed.alias_for.is_some()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "'{}' is a PV; delete it before making it an alias",
+            q.pv
+        )));
+    }
+
     // A new type info starts paused (PutPVTypeInfo.java:81-84, 186); an
     // override keeps the status, which only pause/resume may change.
     let status = existing.as_ref().map_or(PvStatus::Paused, |r| r.status);

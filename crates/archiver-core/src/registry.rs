@@ -839,14 +839,25 @@ impl PvRegistry {
         if alias_for.is_none() {
             refuse_shared_storage_key(&conn, pv_name)?;
         }
-        let stored: Option<i32> = conn
+        let stored: Option<(i32, bool)> = conn
             .query_row(
-                "SELECT dbr_type FROM pv_info WHERE pv_name = ?1",
+                "SELECT dbr_type, alias_for IS NOT NULL FROM pv_info WHERE pv_name = ?1",
                 params![pv_name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(stored) = stored
+        // A PV's channel keeps running under its name, which an alias row
+        // would route elsewhere; only addAlias, removeAlias and deletePV
+        // change what a name is.
+        if let Some((_, stored_alias)) = stored
+            && stored_alias != alias_for.is_some()
+        {
+            match stored_alias {
+                true => anyhow::bail!("'{pv_name}' is an alias; an import cannot make it a PV"),
+                false => anyhow::bail!("'{pv_name}' is a PV; an import cannot make it an alias"),
+            }
+        }
+        if let Some((stored, _)) = stored
             && stored != dbr_type as i32
         {
             anyhow::bail!(
@@ -1332,6 +1343,47 @@ mod tests {
             reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode,
             SampleMode::Monitor
         );
+    }
+
+    /// An import keeps what a name is: it does not make a PV an alias,
+    /// or an alias a PV.
+    #[test]
+    fn an_import_keeps_a_names_kind() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("REAL:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        reg.register_pv(
+            "OTHER:PV",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+        reg.add_alias("OLD:Name", "OTHER:PV").unwrap();
+        let import = |pv: &str, alias_for: Option<&str>| {
+            reg.import_pv(
+                pv,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                PvStatus::Active,
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import("REAL:PV", Some("OTHER:PV")).is_err());
+        assert!(reg.get_pv("REAL:PV").unwrap().unwrap().alias_for.is_none());
+        assert!(import("OLD:Name", None).is_err());
+        assert_eq!(
+            reg.get_pv("OLD:Name").unwrap().unwrap().status,
+            PvStatus::Alias
+        );
+        import("REAL:PV", None).unwrap();
     }
 
     /// A kept archive request reads back as made, keeps the time it was

@@ -2551,6 +2551,24 @@ async fn test_put_pv_type_info_refuses_a_type_change() {
     }
 }
 
+/// putPVTypeInfo does not make an archived PV an alias: its channel would
+/// keep running under a name pause and delete then route elsewhere.
+#[tokio::test]
+async fn test_put_pv_type_info_refuses_to_make_a_pv_an_alias() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=SIM:Sine&override=true",
+            serde_json::json!({"aliasFor": "SIM:Cosine"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let r = reg.get_pv("SIM:Sine").unwrap().unwrap();
+    assert!(r.alias_for.is_none());
+    assert_eq!(r.status, PvStatus::Active);
+}
+
 #[tokio::test]
 async fn test_put_pv_type_info_pauses_only_a_new_type_info() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
