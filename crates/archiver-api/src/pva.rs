@@ -42,8 +42,8 @@ use archiver_core::types::{ArchiverSample, epoch_parts};
 
 use crate::FailoverState;
 use crate::pv_data::{
-    GetDataParams, RetrievalParams, field_of, parse_retrieval_params, read_request,
-    resolve_requested, stored_here, unknown_pv,
+    GetDataParams, RetrievalParams, parse_retrieval_params, read_request, resolve_requested,
+    stored_here, unknown_pv,
 };
 use crate::services::traits::{ClusterRouter, PvQueryRepository};
 
@@ -253,8 +253,7 @@ async fn read_from_owner(
     params: &GetDataParams,
     rp: &RetrievalParams,
 ) -> anyhow::Result<Option<Vec<ArchiverSample>>> {
-    // The owner resolves a field itself; it is found by its PV.
-    let pv = field_of(&rp.pv_name).map_or(rp.pv_name.as_str(), |(pv, _)| pv);
+    let pv = rp.pv_name.as_str();
     let Some(owner) = cluster.resolve_peer(pv).await else {
         return Ok(None);
     };
@@ -686,6 +685,53 @@ mod tests {
             )
         };
         assert_eq!(router.retrievals(), [asked("R:PV"), asked("R:PV.HIHI")]);
+    }
+
+    /// `getData` of a dotted name that another appliance archives as a PV
+    /// of its own is read there, though a PV of the part before the dot
+    /// is archived here, without that field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_dotted_pv_another_appliance_archives_reads_it_there() {
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let router = crate::services::fakes::FakeClusterRouter::new(identity, Vec::new())
+            .with_pv_routing(
+                "MTR:X.RBV",
+                crate::services::traits::ResolvedPeerDto {
+                    mgmt_url: "http://owner/mgmt/bpl".to_string(),
+                    retrieval_url: "http://owner/retrieval".to_string(),
+                },
+            )
+            .with_retrieval_answer(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("MTR:X", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            Some(&router),
+            &[("pv", "MTR:X.RBV".to_string())],
+        )
+        .unwrap();
+        assert!(values.is_empty());
+        assert_eq!(
+            router.retrievals(),
+            ["http://owner/retrieval/data/getData.raw?pv=MTR%3AX.RBV"]
+        );
     }
 
     /// `getData` of a PV neither registered nor stored is refused, as the

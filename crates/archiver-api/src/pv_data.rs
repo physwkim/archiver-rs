@@ -463,9 +463,9 @@ async fn locate(
     if resolve_requested(state.pv_query.as_ref(), rp) {
         return None;
     }
-    // The peer resolves the field itself; it is found by its PV.
-    let routed = field_of(&rp.pv_name).map_or(rp.pv_name.as_str(), |(pv, _)| pv);
-    if let Some(resp) = try_cluster_proxy(state, routed, path, headers, uri).await {
+    // A peer finds the name as this appliance would: a PV of it whole, or
+    // its PV, with its field.
+    if let Some(resp) = try_cluster_proxy(state, &rp.pv_name, path, headers, uri).await {
         return Some(resp);
     }
     match stored_here(state.storage.as_ref(), &rp.pv_name) {

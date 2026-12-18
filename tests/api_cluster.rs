@@ -604,6 +604,40 @@ async fn test_retrieval_proxies_to_peer() {
     assert!(location.contains("PEER%3AData") || location.contains("PEER:Data"));
 }
 
+/// A dotted name a peer archives as a PV of its own is sent there, though
+/// a PV of the part before the dot is archived here, without that field.
+#[tokio::test]
+async fn test_retrieval_sends_a_dotted_pv_to_the_peer_archiving_it() {
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .register_pv(
+            "MTR:X.RBV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (peer_url, _handle) = start_mock_peer(peer_reg, peer_storage).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv(
+            "MTR:X",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+
+    let resp = app
+        .oneshot(get_request("/retrieval/data/getData.json?pv=MTR:X.RBV"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let location = resp.headers().get("location").unwrap().to_str().unwrap();
+    assert!(location.starts_with(&peer_url), "{location}");
+}
+
 #[tokio::test]
 async fn test_bulk_pause_splits_by_peer() {
     let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();

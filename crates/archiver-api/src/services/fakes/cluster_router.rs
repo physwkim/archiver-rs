@@ -44,23 +44,32 @@ impl FakeClusterRouter {
     pub fn retrievals(&self) -> Vec<String> {
         self.retrievals.lock().unwrap().clone()
     }
+
+    /// The peer that answers for `pv`, as a peer's getPVStatus finds it:
+    /// a PV of the whole name, or the PV a field name is of.
+    fn owner_of(&self, pv: &str) -> Option<ResolvedPeerDto> {
+        self.peer_pvs
+            .get(pv)
+            .or_else(|| {
+                archiver_core::registry::strip_field_suffix(pv).and_then(|b| self.peer_pvs.get(b))
+            })
+            .cloned()
+    }
 }
 
 #[async_trait]
 impl ClusterRouter for FakeClusterRouter {
     async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.peer_pvs.get(pv).cloned()
+        self.owner_of(pv)
     }
 
     async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
-        pvs.iter()
-            .map(|pv| self.peer_pvs.get(pv).cloned())
-            .collect()
+        pvs.iter().map(|pv| self.owner_of(pv)).collect()
     }
 
     async fn locate_peer(&self, pv: &str) -> PeerLookupDto {
-        match self.peer_pvs.get(pv) {
-            Some(peer) => PeerLookupDto::Owner(peer.clone()),
+        match self.owner_of(pv) {
+            Some(peer) => PeerLookupDto::Owner(peer),
             None => PeerLookupDto::NotArchived,
         }
     }
