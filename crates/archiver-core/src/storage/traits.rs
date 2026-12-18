@@ -225,12 +225,4 @@ pub trait PostProcessor: Send {
     fn name(&self) -> &str;
     fn interval_secs(&self) -> u64;
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream>;
-
-    /// Whether it is one of Java's `SummaryStatsPostProcessor` kinds (mean,
-    /// min, max, std, median, variance, rms, count): a bin holds only the
-    /// samples in the window, and the last sample before the window makes
-    /// a bin of its own, the one before the window's first.
-    fn summarizes(&self) -> bool {
-        false
-    }
 }
