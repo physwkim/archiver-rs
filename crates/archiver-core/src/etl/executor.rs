@@ -234,11 +234,6 @@ impl EtlExecutor {
             return Ok(failed);
         }
 
-        let root = self.source.root_folder().to_path_buf();
-        if !Self::off_worker(move || Ok(root.exists())).await? {
-            return Ok(failed);
-        }
-
         let Some(registry) = self.pv_registry.as_ref() else {
             debug!("ETL: no PV registry wired; no PVs to move");
             return Ok(failed);
@@ -1645,6 +1640,33 @@ mod tests {
         std::fs::remove_dir_all(tmp.path().join("sts")).unwrap();
         exec.run_once(at(2)).await.unwrap();
         assert!(exec.failures().is_empty(), "{:?}", exec.failures());
+    }
+
+    /// A source tier the ETL cannot look into, as a mount gone stale,
+    /// fails each PV of the run rather than reading as an empty tier.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_source_tier_fails_its_pvs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mount = tmp.path().join("mount");
+        let src = plugin(mount.join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["LOCKED:Pv"]));
+        write_source_partition(&src, "LOCKED:Pv", &[sample_at(BASE_SECS, 1.0)]).await;
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&mount).is_ok() {
+            std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 3600);
+        exec.run_once(at).await.unwrap();
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failed: Vec<_> = exec.failures().into_iter().map(|(pv, _)| pv).collect();
+        assert_eq!(failed, ["LOCKED:Pv"]);
     }
 
     /// A PV whose ETL cannot progress is reported though no move failed:
