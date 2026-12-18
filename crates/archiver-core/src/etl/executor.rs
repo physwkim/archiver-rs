@@ -242,15 +242,16 @@ impl EtlExecutor {
         // checkpoint (its dest) and the tier that holds the owner (its source),
         // so it alone can verify owner-gone. The next tier cannot (it does not
         // know where the finer tier lives).
+        let mut failed = Vec::new();
         if let Err(e) = self.reap_orphan_checkpoints(pv).await {
-            warn!(pv, "ETL checkpoint reap failed: {e:#}");
+            failed.push(format!("reaping checkpoints: {e:#}"));
         }
         // Off the worker: this opens every held partition, and a hung
         // mount would otherwise stall the runtime.
         let (root, owned_pv) = (self.source.root_folder().to_path_buf(), pv.to_string());
         let (granularity, hold, gather) =
             (self.source.partition_granularity(), self.hold, self.gather);
-        let movable = tokio::task::spawn_blocking(move || {
+        let selection = tokio::task::spawn_blocking(move || {
             let files = list_pv_pb_files_pub(&root, &owned_pv)?;
             anyhow::Ok(select_movable(
                 &files,
@@ -263,8 +264,8 @@ impl EtlExecutor {
         })
         .await
         .map_err(|e| anyhow::anyhow!("ETL partition selection panicked: {e}"))??;
-        let mut failed = Vec::new();
-        for file in &movable {
+        failed.extend(selection.unreadable);
+        for file in &selection.movable {
             info!(pv, ?file, dest = self.dest.name(), "ETL moving file");
             if let Err(e) = self.move_file(pv, file).await {
                 failed.push(format!("moving {}: {e:#}", file.display()));
@@ -293,6 +294,7 @@ impl EtlExecutor {
 
         let source_root = self.source.root_folder();
         let dest_root = self.dest.root_folder();
+        let mut unreadable = Vec::new();
         for ckpt_path in list_pv_ckpt_files(dest_root, pv)? {
             let ck = match read_ckpt(&ckpt_path) {
                 Ok(CkptRead::Valid(ck)) => ck,
@@ -307,10 +309,7 @@ impl EtlExecutor {
                     continue;
                 }
                 Err(e) => {
-                    warn!(
-                        ?ckpt_path,
-                        "ETL leaving a dest checkpoint it cannot read: {e}"
-                    );
+                    unreadable.push(format!("reading {}: {e}", ckpt_path.display()));
                     continue;
                 }
             };
@@ -359,7 +358,10 @@ impl EtlExecutor {
             );
             Self::remove_ckpt_off_worker(&self.dest, &ckpt_path).await?;
         }
-        Ok(())
+        match unreadable.is_empty() {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("{}", unreadable.join("; "))),
+        }
     }
 
     pub fn source_name(&self) -> &str {
@@ -1163,7 +1165,7 @@ pub fn etl_period_secs(source: PartitionGranularity) -> u64 {
 /// event is at or before the last second of the partition
 /// `hold - gather + 1` back moves. `hold == gather == 0` moves all. A
 /// partition without samples moves (the move deletes it); one whose
-/// first event cannot be read is skipped.
+/// first event cannot be read stays, and is named in `unreadable`.
 ///
 /// The newest partition never moves: the writer may still be appending
 /// to it.
@@ -1174,12 +1176,14 @@ fn select_movable(
     granularity: PartitionGranularity,
     hold: u32,
     gather: u32,
-) -> Vec<PathBuf> {
+) -> Selection {
+    let mut selection = Selection::default();
     let Some((_live, older)) = sorted.split_last() else {
-        return Vec::new();
+        return selection;
     };
     if hold == 0 && gather == 0 {
-        return older.to_vec();
+        selection.movable = older.to_vec();
+        return selection;
     }
     let last_second_before = |partitions_back: i64| {
         let back_secs = partitions_back * granularity.approx_seconds() as i64;
@@ -1194,19 +1198,17 @@ fn select_movable(
     let gather_time = last_second_before(i64::from(hold) - i64::from(gather) + 1);
 
     let mut hold_ok = false;
-    let mut movable = Vec::new();
     for path in older {
         let first = match first_event(path) {
             Ok(Some(first)) => first,
             Ok(None) => {
-                movable.push(path.clone());
+                selection.movable.push(path.clone());
                 continue;
             }
             Err(e) => {
-                warn!(
-                    ?path,
-                    "ETL: cannot read first event; skipping partition: {e}"
-                );
+                selection
+                    .unreadable
+                    .push(format!("reading {}: {e:#}", path.display()));
                 continue;
             }
         };
@@ -1217,10 +1219,18 @@ fn select_movable(
             hold_ok = true;
         }
         if first <= gather_time {
-            movable.push(path.clone());
+            selection.movable.push(path.clone());
         }
     }
-    movable
+    selection
+}
+
+/// What [`select_movable`] chose: the partitions to move, and those it
+/// could not read, which stay and fail the PV's run.
+#[derive(Debug, Default)]
+struct Selection {
+    movable: Vec<PathBuf>,
+    unreadable: Vec<String>,
 }
 
 fn first_event_time(path: &Path) -> anyhow::Result<Option<SystemTime>> {
@@ -1296,6 +1306,7 @@ mod tests {
             5,
             3,
         )
+        .movable
     }
 
     #[test]
@@ -1346,7 +1357,8 @@ mod tests {
             PartitionGranularity::Day,
             5,
             3,
-        );
+        )
+        .movable;
         assert_eq!(movable, vec![p("2024_03_01")]);
     }
 
@@ -1360,7 +1372,8 @@ mod tests {
             PartitionGranularity::Day,
             0,
             0,
-        );
+        )
+        .movable;
         assert_eq!(movable, files[..2].to_vec());
         assert!(
             select_movable(
@@ -1371,16 +1384,17 @@ mod tests {
                 0,
                 0
             )
+            .movable
             .is_empty()
         );
     }
 
     /// A partition with no sample has no first event to hold it back;
-    /// a partition whose first event cannot be read stays put.
+    /// a partition whose first event cannot be read stays put, named.
     #[test]
     fn select_movable_moves_empty_and_skips_unreadable_partitions() {
         let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
-        let movable = select_movable(
+        let selection = select_movable(
             &files,
             |path| {
                 if path == p("2024_03_01") {
@@ -1394,7 +1408,12 @@ mod tests {
             5,
             3,
         );
-        assert_eq!(movable, vec![p("2024_03_01")]);
+        assert_eq!(selection.movable, vec![p("2024_03_01")]);
+        assert_eq!(selection.unreadable.len(), 1, "{selection:?}");
+        assert!(
+            selection.unreadable[0].contains("2024_03_02"),
+            "{selection:?}"
+        );
     }
 
     #[test]
@@ -1482,6 +1501,40 @@ mod tests {
 
         exec.run_once(at(3)).await.unwrap();
         assert!(exec.failures().is_empty());
+    }
+
+    /// A PV whose ETL cannot progress is reported though no move failed:
+    /// a held partition it cannot read, or a dest checkpoint it cannot
+    /// read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failures_hold_a_pv_whose_etl_cannot_progress() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Corrupt", "ETL:Ckpt"]));
+        let corrupt =
+            write_source_partition(&src, "ETL:Corrupt", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:Corrupt", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        std::fs::write(&corrupt, b"\xff\xff\xff\xff\n").unwrap();
+        let d_path = dest.file_path_for("ETL:Ckpt", sample_at(BASE_SECS, 1.0).timestamp);
+        std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        std::fs::write(&ckpt, b"copying").unwrap();
+        std::fs::set_permissions(&ckpt, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&ckpt).is_ok() {
+            eprintln!("skipped: root reads a mode-000 file");
+            return;
+        }
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 24 * 3600);
+        exec.run_once(now).await.unwrap();
+        std::fs::set_permissions(&ckpt, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let failed: Vec<String> = exec.failures().into_iter().map(|(pv, _)| pv).collect();
+        assert_eq!(failed, ["ETL:Ckpt", "ETL:Corrupt"]);
     }
 
     /// Choosing what to move opens held partitions; one whose open hangs,
