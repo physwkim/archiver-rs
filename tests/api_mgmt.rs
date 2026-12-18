@@ -2742,6 +2742,41 @@ async fn test_receive_pv_migration_answers_a_retry_of_what_it_holds() {
     assert_eq!(send(sent()).await.unwrap().status(), StatusCode::CONFLICT);
 }
 
+/// receivePVMigration refuses a PV whose alias names another PV here,
+/// storing nothing.
+#[tokio::test]
+async fn test_receive_pv_migration_refuses_an_alias_taken_here() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Aliased",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "aliases": ["SIM:Cosine"],
+        "samples": [bundled(1_700_000_000, 1.5)],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(registry.get_pv("MIGRATED:Aliased").unwrap().is_none());
+    assert!(
+        registry
+            .get_pv("SIM:Cosine")
+            .unwrap()
+            .unwrap()
+            .alias_for
+            .is_none()
+    );
+}
+
 /// A migration bundle's sample: its year and its stored bytes, in hex.
 fn bundled(secs: u64, value: f64) -> serde_json::Value {
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};

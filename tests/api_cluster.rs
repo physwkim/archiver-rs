@@ -1758,6 +1758,58 @@ async fn test_reassign_appliance_keeps_the_data_a_peer_did_not_store() {
     assert!(local_reg.get_pv("MOVE:Kept").unwrap().is_some());
 }
 
+/// A reassigned PV's aliases go with it: the peer has them, this
+/// appliance none.
+#[tokio::test]
+async fn test_reassign_appliance_carries_the_pvs_aliases() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage).await;
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    local_storage
+        .append_event(
+            "MOVE:Named",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
+        )
+        .await
+        .unwrap();
+    local_storage.flush_writes().await.unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Named",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    local_reg.add_alias("MOVE:Nick", "MOVE:Named").unwrap();
+    let app =
+        build_cluster_test_app_with(local_reg.clone(), local_storage.clone(), &peer_url, true)
+            .await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Named&appliance=peer0",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    assert_eq!(peer_reg.aliases_for("MOVE:Named").unwrap(), ["MOVE:Nick"]);
+    assert!(local_reg.get_pv("MOVE:Nick").unwrap().is_none());
+    assert!(local_reg.get_pv("MOVE:Named").unwrap().is_none());
+}
+
 /// A reassign whose PV stays registered here, its row not removed, is
 /// not answered as done.
 #[tokio::test]

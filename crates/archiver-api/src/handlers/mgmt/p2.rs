@@ -408,6 +408,7 @@ pub async fn reassign_appliance(
                 .get_pv(&pv)
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("PV '{named}' not found")))?;
+            let aliases = st.pv_query.aliases_for(&pv).map_err(ApiError::internal)?;
             st.archiver_cmd
                 .pause_held_pv(&held.ops, &pv)
                 .await
@@ -418,17 +419,23 @@ pub async fn reassign_appliance(
                 &peer_url,
                 &pv,
                 &record,
+                &aliases,
             )
             .await?;
-            st.archiver_cmd
-                .destroy_held_pv(&held.ops, &pv)
-                .await
-                .map_err(|e| {
-                    ApiError::Internal(format!(
-                        "'{pv}' was handed over and its data here deleted, but it \
-                         stays registered here, paused ({e:#}); deletePV removes it"
-                    ))
-                })?;
+            // The peer holds the PV and its aliases now.
+            let forgotten = async {
+                for alias in &aliases {
+                    st.pv_cmd.remove_alias(alias)?;
+                }
+                st.archiver_cmd.destroy_held_pv(&held.ops, &pv).await
+            }
+            .await;
+            forgotten.map_err(|e| {
+                ApiError::Internal(format!(
+                    "'{pv}' was handed over and its data here deleted, but it \
+                     stays registered here, paused ({e:#}); deletePV removes it"
+                ))
+            })?;
             Ok(count)
         }
     };
@@ -455,6 +462,7 @@ async fn migrate_held(
     peer_url: &str,
     pv: &str,
     record: &PvRecord,
+    aliases: &[String],
 ) -> Result<usize, ApiError> {
     // What is handed over is what is deleted after.
     let streams = storage
@@ -494,6 +502,7 @@ async fn migrate_held(
         "egu": record.egu,
         "archiveFields": record.archive_fields,
         "protocol": record.protocol,
+        "aliases": aliases,
         "samples": samples_json,
     });
     let body = axum::body::Bytes::from(bundle.to_string());
@@ -522,12 +531,18 @@ async fn migrate_held(
     // every sample, which an older peer, skipping what it could not
     // decode, did not.
     let count = samples_json.len();
-    let stored = serde_json::from_slice::<serde_json::Value>(&body_bytes)
-        .ok()
-        .and_then(|b| b["samplesReceived"].as_u64());
+    let answer: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+    let stored = answer["samplesReceived"].as_u64();
     if stored != Some(count as u64) {
         return Err(ApiError::bad_gateway(anyhow::anyhow!(
             "peer stored {stored:?} of {count} samples; the source keeps its data"
+        )));
+    }
+    // An older peer takes no alias, which would go with the source.
+    if !aliases.is_empty() && answer["aliases"] != serde_json::json!(aliases) {
+        return Err(ApiError::bad_gateway(anyhow::anyhow!(
+            "peer took the aliases {} of {aliases:?}; the source keeps its data",
+            answer["aliases"]
         )));
     }
     // The row stays with the files: without it nothing could delete them.
@@ -675,6 +690,14 @@ pub async fn receive_pv_migration(
                 .collect()
         })
         .unwrap_or_default();
+    let aliases: Vec<String> = bundle["aliases"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
     let protocol = match bundle.get("protocol") {
         None => archiver_core::registry::Protocol::Ca,
         Some(v) => match serde_json::from_value(v.clone()) {
@@ -703,14 +726,32 @@ pub async fn receive_pv_migration(
 
     // The import holds the incoming PV: a change to the paused name's
     // files, or an archive of it, waits until its data is all here.
-    let (st, pv) = (state.clone(), pv_name.clone());
+    let (st, pv, taken) = (state.clone(), pv_name.clone(), aliases.clone());
     let received = state
         .with_pvs_held(&[&pv_name], move |held| async move {
+            // The PV's aliases come with it: each must be free here, or
+            // already its.
+            for alias in &aliases {
+                if let Some(r) = st.pv_query.get_pv(alias).map_err(ApiError::internal)?
+                    && r.alias_for.as_deref() != Some(pv.as_str())
+                {
+                    return Err(ApiError::Conflict(format!(
+                        "'{alias}', an alias of '{pv}', names another PV here"
+                    )));
+                }
+            }
+            let add_aliases = || {
+                aliases
+                    .iter()
+                    .try_for_each(|alias| st.pv_cmd.add_alias(alias, &pv))
+                    .map_err(ApiError::internal)
+            };
             if let Some(row) = st.pv_query.get_pv(&pv).map_err(ApiError::internal)? {
                 // The sender, whose answer was lost, sends again what this
                 // appliance already holds; it deletes its copy on an ok.
                 let dbr_type = dbr_type.with_element_count(element_count);
                 if holds_hand_over(st.storage.as_ref(), &row, dbr_type, &decoded).await? {
+                    add_aliases()?;
                     return Ok(decoded.len());
                 }
                 return Err(ApiError::Conflict(format!(
@@ -780,11 +821,22 @@ pub async fn receive_pv_migration(
                         .update_last_timestamp(&pv, ts)
                         .map_err(ApiError::internal)?;
                 }
-                Ok(())
+                add_aliases()
             }
             .await;
             // All or none: the sender keeps its copy, to send again.
             if let Err(e) = stored {
+                // An alias left behind would name no PV once the row goes.
+                let unaliased = st.pv_query.aliases_for(&pv).and_then(|names| {
+                    names
+                        .iter()
+                        .try_for_each(|alias| st.pv_cmd.remove_alias(alias).map(drop))
+                });
+                if let Err(d) = unaliased {
+                    return Err(ApiError::internal(format!(
+                        "{e}; its part stays here, paused, for deletePV ({d:#})"
+                    )));
+                }
                 return Err(match st.storage.delete_pv_data(&pv).await {
                     Ok(_) => match st.archiver_cmd.destroy_held_pv(&held.ops, &pv).await {
                         Ok(()) => e,
@@ -807,6 +859,7 @@ pub async fn receive_pv_migration(
         "status": "ok",
         "pv": pv_name,
         "samplesReceived": received,
+        "aliases": taken,
     }))
     .into_response()
 }
