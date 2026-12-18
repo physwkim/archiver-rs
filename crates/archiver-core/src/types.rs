@@ -429,11 +429,14 @@ pub fn archiver_value_to_json(v: &ArchiverValue) -> serde_json::Value {
         ArchiverValue::ScalarEnum(n) => (*n).into(),
         ArchiverValue::ScalarFloat(f) => finite_or_null(*f as f64),
         ArchiverValue::ScalarDouble(f) => finite_or_null(*f),
-        ArchiverValue::ScalarByte(b) => Value::Array(b.iter().map(|x| (*x).into()).collect()),
+        // Java writes a byte as the signed number it holds.
+        ArchiverValue::ScalarByte(b) => b.first().map_or(Value::Null, |x| (*x as i8).into()),
         ArchiverValue::VectorString(arr) => {
             Value::Array(arr.iter().map(|s| Value::String(s.clone())).collect())
         }
-        ArchiverValue::VectorChar(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
+        ArchiverValue::VectorChar(arr) => {
+            Value::Array(arr.iter().map(|x| (*x as i8).into()).collect())
+        }
         ArchiverValue::VectorShort(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
         ArchiverValue::VectorInt(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
         ArchiverValue::VectorEnum(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
@@ -460,6 +463,20 @@ pub fn finite_or_null(f: f64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A byte is written as Java writes it: a scalar as its signed number,
+    /// a waveform as an array of them.
+    #[test]
+    fn a_byte_is_written_as_its_signed_number() {
+        assert_eq!(
+            archiver_value_to_json(&ArchiverValue::ScalarByte(vec![233])),
+            serde_json::json!(-23)
+        );
+        assert_eq!(
+            archiver_value_to_json(&ArchiverValue::VectorChar(vec![1, 255])),
+            serde_json::json!([1, -1])
+        );
+    }
     use std::time::Duration;
 
     #[test]
