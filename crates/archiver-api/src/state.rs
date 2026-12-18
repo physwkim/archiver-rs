@@ -9,6 +9,7 @@ use subtle::ConstantTimeEq;
 use archiver_core::etl::executor::EtlExecutor;
 use archiver_core::etl::pv_locks::{PvFileLocks, PvFilesHeld};
 use archiver_core::storage::traits::StoragePlugin;
+use archiver_engine::channel_manager::PvOpsHeld;
 
 use crate::errors::ApiError;
 use crate::security::RateLimiter;
@@ -51,23 +52,26 @@ pub struct AppState {
     pub reassign_appliance_enabled: bool,
 }
 
-/// No ETL move or other change works on the named PVs' files while this
-/// is held: what a change to a PV's stored files holds, as a move reads,
-/// copies, then deletes a partition and the ETL skips a paused PV only
-/// when a run starts.
-pub struct PvFilesLocked {
-    _held: Vec<PvFilesHeld>,
+/// What a change to PVs' stored files holds: no ETL move or other change
+/// works on their files, as a move reads, copies, then deletes a
+/// partition and the ETL skips a paused PV only when a run starts; and no
+/// archive, pause, resume, stop or delete of them runs but through `ops`,
+/// so a PV the change found paused stays paused until it ends.
+pub struct PvsHeld {
+    pub ops: PvOpsHeld,
+    _files: Vec<PvFilesHeld>,
 }
 
 impl AppState {
     /// Runs `op` holding `pvs`' files in every lock set of the ETL chain
-    /// (main shares one). `op` runs as its own task: a dropped request
+    /// (main shares one), then their engine operations: always in that
+    /// order, deletePV's. `op` runs as its own task: a dropped request
     /// would otherwise free the locks while `op`'s file work went on on
     /// the blocking pool, beside the next move.
-    pub async fn with_pv_files_locked<T, F, Fut>(&self, pvs: &[&str], op: F) -> Result<T, ApiError>
+    pub async fn with_pvs_held<T, F, Fut>(&self, pvs: &[&str], op: F) -> Result<T, ApiError>
     where
-        F: FnOnce(Arc<PvFilesLocked>) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = T> + Send + 'static,
+        F: FnOnce(Arc<PvsHeld>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
         T: Send + 'static,
     {
         let mut sets: Vec<PvFileLocks> = Vec::new();
@@ -78,19 +82,24 @@ impl AppState {
             }
         }
         let pvs: Vec<String> = pvs.iter().map(|pv| pv.to_string()).collect();
+        let archiver_cmd = self.archiver_cmd.clone();
         tokio::spawn(async move {
             let pvs: Vec<&str> = pvs.iter().map(String::as_str).collect();
-            let mut held = Vec::new();
+            let mut files = Vec::new();
             for locks in &sets {
-                held.extend(locks.lock_all(&pvs).await);
+                files.extend(locks.lock_all(&pvs).await);
             }
-            let held = Arc::new(PvFilesLocked { _held: held });
+            let ops = archiver_cmd
+                .hold_pvs(&pvs)
+                .await
+                .map_err(ApiError::internal)?;
+            let held = Arc::new(PvsHeld { ops, _files: files });
             let out = op(held.clone()).await;
             drop(held);
             out
         })
         .await
-        .map_err(|e| ApiError::internal(format!("operation on PV files failed: {e}")))
+        .map_err(|e| ApiError::internal(format!("operation on PV files failed: {e}")))?
     }
 }
 

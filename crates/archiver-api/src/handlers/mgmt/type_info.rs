@@ -495,72 +495,85 @@ pub async fn rename_pv(
         ))
         .into_response();
     }
-    if source.status != PvStatus::Paused {
-        return ApiError::Conflict(format!(
-            "source PV '{}' must be paused before renaming (current: {:?})",
-            q.pv, source.status,
-        ))
-        .into_response();
-    }
-    match state.pv_query.get_pv(&q.newname) {
-        Ok(Some(_)) => {
-            return ApiError::Conflict(format!("destination '{}' already exists", q.newname))
-                .into_response();
-        }
-        Ok(None) => {}
-        Err(e) => return ApiError::internal(e).into_response(),
-    }
+    // Both names are held from the checks on: a resume of the source, or
+    // an archive of the destination, waits until the copy and both rows
+    // are done.
+    let (st, from, to) = (state.clone(), q.pv.clone(), q.newname.clone());
+    let copied = state
+        .with_pvs_held(&[&q.pv, &q.newname], move |_| async move {
+            let source = st
+                .pv_query
+                .get_pv(&from)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("PV '{from}' not found")))?;
+            if source.status != PvStatus::Paused {
+                return Err(ApiError::Conflict(format!(
+                    "source PV '{from}' must be paused before renaming (current: {:?})",
+                    source.status,
+                )));
+            }
+            if st
+                .pv_query
+                .get_pv(&to)
+                .map_err(ApiError::internal)?
+                .is_some()
+            {
+                return Err(ApiError::Conflict(format!(
+                    "destination '{to}' already exists"
+                )));
+            }
 
-    // Insert the destination row mirroring source. Both sides remain paused
-    // until the caller resumes / deletes. Java parity (9968c378): inherit
-    // the source's `created_at` so age-based reports (silent PVs, recently
-    // added) don't reclassify the renamed PV as brand-new.
-    let created_at_str = source.created_at.to_rfc3339();
-    if let Err(e) = state.pv_cmd.import_pv(
-        &q.newname,
-        source.dbr_type,
-        &source.sample_mode,
-        source.element_count,
-        PvStatus::Paused,
-        Some(&created_at_str),
-        source.prec.as_deref(),
-        source.egu.as_deref(),
-        None, // not an alias
-        &source.archive_fields,
-        source.policy_name.as_deref(),
-        source.protocol,
-    ) {
-        return ApiError::internal(e).into_response();
-    }
-    // The destination row is written before the data, as Java does
-    // (RenamePVAction.java:136-143): storage never writes under a name
-    // the registry refused, and a failed copy leaves a paused row that
-    // owns whatever was copied, so deletePV can remove it.
-    // A move in flight would leave its half-copied partition, without its
-    // checkpoint, under the new name.
-    let (storage, from, to) = (state.storage.clone(), q.pv.clone(), q.newname.clone());
-    let copied = match state
-        .with_pv_files_locked(&[&q.pv, &q.newname], move |_| async move {
-            storage.rename_pv(&from, &to).await
+            // Insert the destination row mirroring source. Both sides remain
+            // paused until the caller resumes / deletes. Java parity
+            // (9968c378): inherit the source's `created_at` so age-based
+            // reports (silent PVs, recently added) don't reclassify the
+            // renamed PV as brand-new.
+            let created_at_str = source.created_at.to_rfc3339();
+            st.pv_cmd
+                .import_pv(
+                    &to,
+                    source.dbr_type,
+                    &source.sample_mode,
+                    source.element_count,
+                    PvStatus::Paused,
+                    Some(&created_at_str),
+                    source.prec.as_deref(),
+                    source.egu.as_deref(),
+                    None, // not an alias
+                    &source.archive_fields,
+                    source.policy_name.as_deref(),
+                    source.protocol,
+                )
+                .map_err(ApiError::internal)?;
+            // The destination row is written before the data, as Java does
+            // (RenamePVAction.java:136-143): storage never writes under a
+            // name the registry refused, and a failed copy leaves a paused
+            // row that owns whatever was copied, so deletePV can remove it.
+            // A move in flight would leave its half-copied partition,
+            // without its checkpoint, under the new name.
+            let copied = st
+                .storage
+                .rename_pv(&from, &to)
+                .await
+                .map_err(ApiError::internal)?;
+            // The copied partitions end where the source's committed
+            // last_timestamp says; the new row starts there so a resume
+            // drops the connect-time redelivery instead of storing it again.
+            if let Some(ts) = source.last_timestamp {
+                st.pv_cmd
+                    .update_last_timestamp(&to, ts)
+                    .map_err(ApiError::internal)?;
+            }
+            st.pv_cmd
+                .set_status(&from, PvStatus::Paused)
+                .map_err(ApiError::internal)?;
+            Ok(copied)
         })
-        .await
-    {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return ApiError::internal(e).into_response(),
+        .await;
+    let copied = match copied {
+        Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    // The copied partitions end where the source's committed
-    // last_timestamp says; the new row starts there so a resume drops
-    // the connect-time redelivery instead of storing it again.
-    if let Some(ts) = source.last_timestamp
-        && let Err(e) = state.pv_cmd.update_last_timestamp(&q.newname, ts)
-    {
-        return ApiError::internal(e).into_response();
-    }
-
-    if let Err(e) = state.pv_cmd.set_status(&q.pv, PvStatus::Paused) {
-        return ApiError::internal(e).into_response();
-    }
 
     axum::Json(serde_json::json!({
         "status": "ok",

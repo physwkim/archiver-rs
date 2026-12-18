@@ -26,6 +26,8 @@
 //! Endpoints that mutate engine state still go through `try_mgmt_dispatch`
 //! so cluster operators don't end up running them on the wrong appliance.
 
+use std::sync::Arc;
+
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -38,6 +40,7 @@ use crate::AppState;
 use crate::dto::mgmt::{MatchingPvsParams, PvNameParam, requested_sampling};
 use crate::errors::ApiError;
 use crate::services::traits::ClusterRouter;
+use crate::state::PvsHeld;
 
 // ─── AppendAndAliasPV ─────────────────────────────────────────────────
 
@@ -199,13 +202,6 @@ pub async fn change_type_for_pv(
         Ok(None) => return ApiError::NotFound(format!("PV '{}' not found", q.pv)).into_response(),
         Err(e) => return ApiError::internal(e).into_response(),
     };
-    if record.status != PvStatus::Paused {
-        return ApiError::Conflict(format!(
-            "PV '{}' must be paused before retype (current: {:?})",
-            q.pv, record.status,
-        ))
-        .into_response();
-    }
     let new_type = match archiver_core::types::ArchDbType::from_i32(q.newtype) {
         Some(t) => t,
         None => {
@@ -236,27 +232,41 @@ pub async fn change_type_for_pv(
     // A move that began before the pause could delete the source
     // partition after the conversion opened it, and the converted
     // rewrite would then resurrect the partition next to the coarser
-    // tier's old-type copy.
-    let (storage, pv) = (state.storage.clone(), canonical.clone());
-    let converted = match state
-        .with_pv_files_locked(&[&canonical], move |_| async move {
-            storage.convert_pv_type(&pv, new_type).await
+    // tier's old-type copy. A resume waits until the registry has the
+    // new type.
+    let (st, pv, named) = (state.clone(), canonical.clone(), q.pv.clone());
+    let converted = state
+        .with_pvs_held(&[&canonical], move |_| async move {
+            let status = st
+                .pv_query
+                .get_pv(&pv)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("PV '{named}' not found")))?
+                .status;
+            if status != PvStatus::Paused {
+                return Err(ApiError::Conflict(format!(
+                    "PV '{named}' must be paused before retype (current: {status:?})"
+                )));
+            }
+            let converted = st
+                .storage
+                .convert_pv_type(&pv, new_type)
+                .await
+                .map_err(|e| {
+                    ApiError::internal(e.context(format!(
+                        "converting stored data of '{named}' to {new_type:?}"
+                    )))
+                })?;
+            st.pv_cmd
+                .retype_pv(&pv, new_type)
+                .map_err(ApiError::internal)?;
+            Ok(converted)
         })
-        .await
-    {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => {
-            return ApiError::internal(e.context(format!(
-                "converting stored data of '{}' to {new_type:?}",
-                q.pv
-            )))
-            .into_response();
-        }
+        .await;
+    let converted = match converted {
+        Ok(n) => n,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = state.pv_cmd.retype_pv(&canonical, new_type) {
-        return ApiError::internal(e).into_response();
-    }
     axum::Json(serde_json::json!({
         "status": "ok",
         "pv": canonical,
@@ -386,23 +396,30 @@ pub async fn reassign_appliance(
         Err(e) => return ApiError::internal(e).into_response(),
     }
 
-    if let Err(e) = state.archiver_cmd.pause_pv(&canonical).await {
-        return ApiError::internal(e).into_response();
-    }
-    if let Err(e) = state.storage.flush_writes().await {
-        return ApiError::internal(e).into_response();
-    }
-
-    // The re-read, the hand-over and the delete hold the PV's files: an
-    // ETL move of the PV in flight could hide samples from the re-read,
-    // between one tier's copy and the other's delete, that the delete
-    // would then remove for good.
+    // The pause, the re-read, the hand-over and the delete hold the PV:
+    // an ETL move of the PV in flight could hide samples from the
+    // re-read, between one tier's copy and the other's delete, that the
+    // delete would then remove for good; a resume, or a second reassign,
+    // waits until the PV is gone from here.
     let migration = {
-        let (storage, cluster) = (state.storage.clone(), cluster.clone());
-        let (peer_url, pv, record) = (peer.mgmt_url.clone(), canonical.clone(), record.clone());
-        move |_| async move {
-            migrate_held(
-                storage.as_ref(),
+        let (st, cluster) = (state.clone(), cluster.clone());
+        let (peer_url, pv, named) = (peer.mgmt_url.clone(), canonical.clone(), q.pv.clone());
+        move |held: Arc<PvsHeld>| async move {
+            let record = st
+                .pv_query
+                .get_pv(&pv)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("PV '{named}' not found")))?;
+            st.archiver_cmd
+                .pause_held_pv(&held.ops, &pv)
+                .await
+                .map_err(ApiError::internal)?;
+            st.storage
+                .flush_writes()
+                .await
+                .map_err(ApiError::internal)?;
+            let count = migrate_held(
+                st.storage.as_ref(),
                 cluster.as_ref(),
                 &peer_url,
                 &pv,
@@ -410,16 +427,17 @@ pub async fn reassign_appliance(
                 start,
                 end,
             )
-            .await
+            .await?;
+            if let Err(e) = st.archiver_cmd.destroy_held_pv(&held.ops, &pv).await {
+                tracing::warn!(pv, "failed to destroy source channel: {e}");
+            }
+            Ok(count)
         }
     };
-    let count = match state.with_pv_files_locked(&[&canonical], migration).await {
-        Ok(Ok(count)) => count,
-        Ok(Err(e)) | Err(e) => return e.into_response(),
+    let count = match state.with_pvs_held(&[&canonical], migration).await {
+        Ok(count) => count,
+        Err(e) => return e.into_response(),
     };
-    if let Err(e) = state.archiver_cmd.destroy_pv(&canonical).await {
-        tracing::warn!(pv = canonical, "failed to destroy source channel: {e}");
-    }
 
     axum::Json(serde_json::json!({
         "status": "ok",
@@ -627,10 +645,6 @@ pub async fn receive_pv_migration(
         None => return ApiError::BadRequest("samples missing".to_string()).into_response(),
     };
 
-    if let Ok(Some(_)) = state.pv_query.get_pv(&pv_name) {
-        return ApiError::Conflict(format!("'{pv_name}' already exists on this appliance"))
-            .into_response();
-    }
     // All or none: the sender deletes its copy on our answer.
     let mut decoded = Vec::with_capacity(samples.len());
     for (i, s) in samples.iter().enumerate() {
@@ -643,60 +657,74 @@ pub async fn receive_pv_migration(
         }
     }
 
-    if let Err(e) = state.pv_cmd.import_pv(
-        &pv_name,
-        dbr_type,
-        &sample_mode,
-        element_count,
-        archiver_core::registry::PvStatus::Paused,
-        None,
-        prec.as_deref(),
-        egu.as_deref(),
-        None,
-        &archive_fields,
-        None,
-        protocol,
-    ) {
-        return ApiError::internal(e).into_response();
-    }
+    // The import holds the incoming PV: a change to the paused name's
+    // files, or an archive of it, waits until its data is all here.
+    let (st, pv) = (state.clone(), pv_name.clone());
+    let received = state
+        .with_pvs_held(&[&pv_name], move |_| async move {
+            if let Ok(Some(_)) = st.pv_query.get_pv(&pv) {
+                return Err(ApiError::Conflict(format!(
+                    "'{pv}' already exists on this appliance"
+                )));
+            }
+            st.pv_cmd
+                .import_pv(
+                    &pv,
+                    dbr_type,
+                    &sample_mode,
+                    element_count,
+                    archiver_core::registry::PvStatus::Paused,
+                    None,
+                    prec.as_deref(),
+                    egu.as_deref(),
+                    None,
+                    &archive_fields,
+                    None,
+                    protocol,
+                )
+                .map_err(ApiError::internal)?;
 
-    let mut newest: Option<std::time::SystemTime> = None;
-    for sample in &decoded {
-        let ts = sample.timestamp;
-        let meta = archiver_core::storage::traits::AppendMeta {
-            element_count: Some(element_count),
-            ..Default::default()
-        };
-        if let Err(e) = state
-            .storage
-            .append_event_with_meta(&pv_name, dbr_type, sample, &meta)
-            .await
-        {
-            tracing::error!(pv = pv_name, "failed to append migrated sample: {e}");
-            return ApiError::internal(e).into_response();
-        }
-        newest = Some(newest.map_or(ts, |n| n.max(ts)));
-    }
-    match state.storage.flush_writes().await {
-        Ok(()) => {
+            let mut newest: Option<std::time::SystemTime> = None;
+            for sample in &decoded {
+                let ts = sample.timestamp;
+                let meta = archiver_core::storage::traits::AppendMeta {
+                    element_count: Some(element_count),
+                    ..Default::default()
+                };
+                if let Err(e) = st
+                    .storage
+                    .append_event_with_meta(&pv, dbr_type, sample, &meta)
+                    .await
+                {
+                    tracing::error!(pv, "failed to append migrated sample: {e}");
+                    return Err(ApiError::internal(e));
+                }
+                newest = Some(newest.map_or(ts, |n| n.max(ts)));
+            }
+            st.storage
+                .flush_writes()
+                .await
+                .map_err(|e| ApiError::internal(e.context("flushing the migrated samples")))?;
             // The migrated tail is on disk; commit it so a resume here
             // drops the connect-time redelivery instead of storing it
             // again.
-            if let Some(ts) = newest
-                && let Err(e) = state.pv_cmd.update_last_timestamp(&pv_name, ts)
-            {
-                return ApiError::internal(e).into_response();
+            if let Some(ts) = newest {
+                st.pv_cmd
+                    .update_last_timestamp(&pv, ts)
+                    .map_err(ApiError::internal)?;
             }
-        }
-        Err(e) => {
-            return ApiError::internal(e.context("flushing the migrated samples")).into_response();
-        }
-    }
+            Ok(decoded.len())
+        })
+        .await;
+    let received = match received {
+        Ok(n) => n,
+        Err(e) => return e.into_response(),
+    };
 
     axum::Json(serde_json::json!({
         "status": "ok",
         "pv": pv_name,
-        "samplesReceived": decoded.len(),
+        "samplesReceived": received,
     }))
     .into_response()
 }

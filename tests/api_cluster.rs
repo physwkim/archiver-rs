@@ -1453,18 +1453,14 @@ async fn test_reassign_appliance_reads_and_deletes_while_no_move_of_the_pv_runs(
         .await
         .unwrap()
     });
-    // Paused comes just before the read; the hand-over gets a moment.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while local_reg.get_pv("MOVE:Held").unwrap().unwrap().status
-            != archiver_core::registry::PvStatus::Paused
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("paused");
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // A pause takes about 1.5 s here.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert!(!request.is_finished(), "answered during the move");
+    assert_ne!(
+        local_reg.get_pv("MOVE:Held").unwrap().unwrap().status,
+        archiver_core::registry::PvStatus::Paused,
+        "paused during the move"
+    );
     assert!(
         peer_reg.get_pv("MOVE:Held").unwrap().is_none(),
         "handed over during the move"

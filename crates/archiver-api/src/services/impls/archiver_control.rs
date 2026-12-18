@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use archiver_core::registry::{Archived, RequestedSampling};
-use archiver_engine::channel_manager::ChannelManager;
+use archiver_engine::channel_manager::{ChannelManager, PvOpsHeld};
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
@@ -122,6 +122,18 @@ impl ArchiverCommand for ChannelArchiverControl {
 
     async fn destroy_pv(&self, pv: &str) -> anyhow::Result<()> {
         self.inner.destroy_pv(pv).await
+    }
+
+    async fn hold_pvs(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld> {
+        self.inner.hold_ops(pvs).await
+    }
+
+    async fn pause_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.pause_pv_held(held, pv).await
+    }
+
+    async fn destroy_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.destroy_pv_held(held, pv).await
     }
 
     async fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<()> {

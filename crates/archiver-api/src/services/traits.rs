@@ -6,6 +6,7 @@ use archiver_core::registry::{
     Archived, Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode,
 };
 use archiver_core::types::ArchDbType;
+use archiver_engine::channel_manager::PvOpsHeld;
 
 // --- PvQueryRepository (sync — read-only operations) ---
 
@@ -163,6 +164,11 @@ pub trait ArchiverCommand: Send + Sync {
     async fn resume_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn stop_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn destroy_pv(&self, pv: &str) -> anyhow::Result<()>;
+    /// Hold `pvs`' archive, pause, resume, stop and delete off until the
+    /// hold drops, but those done through it.
+    async fn hold_pvs(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld>;
+    async fn pause_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
+    async fn destroy_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
     /// Replace the set of EPICS metadata fields (.HIHI, .LOLO, .EGU, ...)
     /// that the engine samples alongside the main value for `pv`. Persists
     /// to the registry and (re)spawns per-field monitor tasks if the PV

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use archiver_core::registry::{Archived, RequestedProtocol, RequestedSampling};
+use archiver_engine::channel_manager::PvOpsHeld;
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
@@ -186,6 +187,18 @@ impl ArchiverCommand for FakeArchiverControl {
         state.paused.remove(pv);
         state.stopped.remove(pv);
         Ok(())
+    }
+
+    async fn hold_pvs(&self, _pvs: &[&str]) -> anyhow::Result<PvOpsHeld> {
+        Ok(PvOpsHeld::default())
+    }
+
+    async fn pause_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.pause_pv(pv).await
+    }
+
+    async fn destroy_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.destroy_pv(pv).await
     }
 
     async fn update_archive_fields(&self, _pv: &str, _fields: &[String]) -> anyhow::Result<()> {

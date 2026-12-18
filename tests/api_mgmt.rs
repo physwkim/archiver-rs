@@ -1941,6 +1941,148 @@ async fn dropped_during_the_move(app: &axum::Router, locks: &PvFileLocks, pv: &s
         .expect("PV's files freed");
 }
 
+/// A PV resumed while changeTypeForPV or renamePV waits on its files is
+/// left as it is: the change checks the PV is paused once it holds it.
+#[tokio::test]
+async fn test_a_pv_resumed_while_a_change_waits_on_its_files_is_left_unchanged() {
+    let (app, locks, dir) = app_with_etl_pv_locks().await;
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    let call = |uri: String| {
+        let app = app.clone();
+        async move { app.oneshot(get_request(&uri)).await.unwrap() }
+    };
+    for uri in [
+        format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed".to_string(),
+    ] {
+        let paused = call("/mgmt/bpl/pauseArchivingPV?pv=SIM:Sine".to_string()).await;
+        assert_eq!(paused.status(), StatusCode::OK, "{uri}");
+        let in_flight_move = locks.lock("SIM:Sine").await;
+        let request = tokio::spawn(call(uri.clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!request.is_finished(), "{uri}: answered during the move");
+        let resumed = call("/mgmt/bpl/resumeArchivingPV?pv=SIM:Sine".to_string()).await;
+        assert_eq!(resumed.status(), StatusCode::OK, "{uri}");
+        drop(in_flight_move);
+        let resp = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("answered once the files are free")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+    }
+
+    let info = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine".to_string()).await;
+    assert_eq!(
+        body_to_json(info.into_body()).await["DBRType"],
+        archiver_core::types::ArchDbType::ScalarDouble as i32
+    );
+    // A pause moves the PV's partitions down a tier; each stays as it was.
+    let partitions = pb_files(dir.path());
+    assert!(!partitions.is_empty());
+    for path in partitions {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("Sine:"), "{path:?}");
+        let reader = archiver_core::storage::plainpb::reader::PbFileReader::open(&path).unwrap();
+        assert_eq!(
+            archiver_core::storage::traits::EventStream::description(&reader).db_type,
+            archiver_core::types::ArchDbType::ScalarDouble,
+            "{path:?}"
+        );
+    }
+    let renamed = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Renamed".to_string()).await;
+    assert_eq!(renamed.status(), StatusCode::NOT_FOUND);
+}
+
+/// Every partition file under `dir`.
+fn pb_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(pb_files(&path));
+        } else if path.extension().is_some_and(|e| e == "pb") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// deletePV whose data cannot be deleted keeps the PV registered, paused,
+/// so a later deletePV still reaches its files.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_pv_keeps_a_pv_whose_data_it_could_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (app, _locks, dir) = app_with_etl_pv_locks().await;
+    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let file = sts.file_path_for("SIM:Sine", ts);
+    let pv_dir = file.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(pv_dir.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: root writes a mode-555 directory");
+        return;
+    }
+    let delete = || {
+        app.clone().oneshot(get_request(
+            "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
+        ))
+    };
+
+    let refused = delete().await.unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(file.exists());
+    let status = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/getPVStatus?pv=SIM:Sine"))
+        .await
+        .unwrap();
+    let status = String::from_utf8(body_to_bytes(status.into_body()).await).unwrap();
+    assert!(status.contains("Paused"), "{status}");
+
+    let deleted = delete().await.unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(!file.exists());
+}
+
+/// receivePVMigration imports a PV while no move or change of that name
+/// works on its files.
+#[tokio::test]
+async fn test_receive_pv_migration_waits_on_the_files_of_the_name() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Held",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5)],
+    })
+    .to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+
+    let in_flight_move = locks.lock("MIGRATED:Held").await;
+    let app2 = app.clone();
+    let request = tokio::spawn(async move { app2.oneshot(request).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished(), "imported during the move");
+    drop(in_flight_move);
+    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("answered once the files are free")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 /// A change whose client goes away runs whole: changeTypeForPV, dropped
 /// while it waits on the PV's files, still flips the registry's type
 /// after converting them.
@@ -1955,7 +2097,7 @@ async fn test_a_dropped_change_type_still_retypes_the_pv() {
         &format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
     )
     .await;
-    // The registry flips just after the files are freed.
+    // The registry flips before the PV is let go.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let resp = app

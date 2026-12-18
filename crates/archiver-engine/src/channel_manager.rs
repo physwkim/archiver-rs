@@ -1036,6 +1036,24 @@ pub struct ChannelManager {
     closing: CancellationToken,
 }
 
+/// Some PVs' operation locks, held: no archive, pause, resume, stop or
+/// destroy of those PVs runs until the hold drops, but
+/// [`ChannelManager::pause_pv_held`] and [`ChannelManager::destroy_pv_held`]
+/// under it.
+#[derive(Default)]
+pub struct PvOpsHeld {
+    guards: std::collections::HashMap<String, Arc<tokio::sync::OwnedMutexGuard<()>>>,
+}
+
+impl PvOpsHeld {
+    fn guard(&self, pv_name: &str) -> anyhow::Result<Arc<tokio::sync::OwnedMutexGuard<()>>> {
+        match self.guards.get(pv_name) {
+            Some(guard) => Ok(guard.clone()),
+            None => anyhow::bail!("{pv_name}: its operations are not held"),
+        }
+    }
+}
+
 /// A sample ready to be written to storage. Built only through
 /// [`PvSample::new`], which registers it in its PV's in-flight count.
 pub struct PvSample {
@@ -1183,6 +1201,20 @@ impl ChannelManager {
                  after {QUIESCE_TIMEOUT:?}"
             ),
         }
+    }
+
+    /// Hold `pvs`' operation locks, taken in name order, each waiting at
+    /// most [`QUIESCE_TIMEOUT`].
+    pub async fn hold_ops(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld> {
+        let mut names: Vec<&str> = pvs.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        let mut held = PvOpsHeld::default();
+        for pv in names {
+            let guard = self.lock_op(pv).await?;
+            held.guards.insert(pv.to_string(), Arc::new(guard));
+        }
+        Ok(held)
     }
 
     /// Stop every sample producer and wait for them to exit. The binary
@@ -1995,7 +2027,17 @@ impl ChannelManager {
         pv_name: &str,
         finalize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let guard = self.lock_op(pv_name).await?;
+        let guard = Arc::new(self.lock_op(pv_name).await?);
+        self.stop_and_finalize_under(pv_name, guard, finalize).await
+    }
+
+    /// [`Self::stop_and_finalize`] under the PV's op lock `guard`.
+    async fn stop_and_finalize_under(
+        &self,
+        pv_name: &str,
+        guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+        finalize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<()> {
         // Nothing below awaits before the task owns the transition.
         let handle = self.channels.remove(pv_name).map(|(_key, handle)| handle);
         if let Some(handle) = &handle {
@@ -2034,14 +2076,23 @@ impl ChannelManager {
     /// `Paused` registry status means the store holds every sample the
     /// PV produced.
     pub async fn pause_pv(&self, pv_name: &str) -> anyhow::Result<()> {
+        self.stop_and_finalize(pv_name, self.paused(pv_name)).await
+    }
+
+    /// [`Self::pause_pv`] for a PV whose op lock `held` holds.
+    pub async fn pause_pv_held(&self, held: &PvOpsHeld, pv_name: &str) -> anyhow::Result<()> {
+        self.stop_and_finalize_under(pv_name, held.guard(pv_name)?, self.paused(pv_name))
+            .await
+    }
+
+    fn paused(&self, pv_name: &str) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
         let registry = self.registry.clone();
         let pv = pv_name.to_string();
-        self.stop_and_finalize(pv_name, move || {
+        move || {
             registry.set_status(&pv, PvStatus::Paused)?;
             info!(pv = %pv, "Paused archiving");
             Ok(())
-        })
-        .await
+        }
     }
 
     /// Resume a paused PV. Only paused or error PVs can be resumed;
@@ -2095,23 +2146,33 @@ impl ChannelManager {
 
     /// Remove a PV from archiving entirely.
     pub async fn destroy_pv(&self, pv_name: &str) -> anyhow::Result<()> {
-        let registry = self.registry.clone();
-        let counters = self.counters.clone();
-        let pv = pv_name.to_string();
         // Don't remove the op_locks entry here: a concurrent caller may have
         // already taken a clone of this Arc and be queued on it; removing
         // would let a fresh caller obtain a new mutex and the queued one
         // would race them. The map is bounded by the lifetime universe of
         // PV names, which is acceptable.
-        self.stop_and_finalize(pv_name, move || {
+        self.stop_and_finalize(pv_name, self.destroyed(pv_name))
+            .await
+    }
+
+    /// [`Self::destroy_pv`] for a PV whose op lock `held` holds.
+    pub async fn destroy_pv_held(&self, held: &PvOpsHeld, pv_name: &str) -> anyhow::Result<()> {
+        self.stop_and_finalize_under(pv_name, held.guard(pv_name)?, self.destroyed(pv_name))
+            .await
+    }
+
+    fn destroyed(&self, pv_name: &str) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+        let registry = self.registry.clone();
+        let counters = self.counters.clone();
+        let pv = pv_name.to_string();
+        move || {
             // The next task under this name is a new PV: its high-water
             // and statistics must not carry over.
             counters.remove(&pv);
             registry.remove_pv(&pv)?;
             info!(pv = %pv, "Destroyed archiving channel");
             Ok(())
-        })
-        .await
+        }
     }
 
     /// List all currently archived PV names (from registry).

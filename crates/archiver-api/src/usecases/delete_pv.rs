@@ -2,7 +2,7 @@ use archiver_core::storage::traits::StoragePlugin;
 
 use crate::errors::ApiError;
 use crate::services::traits::{ArchiverCommand, PvCommandRepository, PvQueryRepository};
-use crate::state::PvFilesLocked;
+use crate::state::PvsHeld;
 
 pub struct DeletePvResult {
     pub pv: String,
@@ -15,9 +15,27 @@ pub async fn delete_pv(
     pv_cmd: &dyn PvCommandRepository,
     storage: &dyn StoragePlugin,
     pv: &str,
-    delete_data: Option<&PvFilesLocked>,
+    delete_data: Option<&PvsHeld>,
 ) -> Result<DeletePvResult, ApiError> {
     super::pause_resume::archived_pv(pv_query, pv)?;
+
+    // With its data, the PV is stopped and its files deleted before its
+    // aliases and row go: a failed delete leaves it registered, paused,
+    // for another deletePV to reach the files.
+    let files_deleted = match delete_data {
+        Some(held) => {
+            archiver_cmd
+                .pause_held_pv(&held.ops, pv)
+                .await
+                .map_err(|e| ApiError::Internal(format!("Failed to delete PV {pv}: {e}")))?;
+            storage.delete_pv_data(pv).await.map_err(|e| {
+                ApiError::Internal(format!(
+                    "PV {pv} kept, paused: failed to delete its data: {e}"
+                ))
+            })?
+        }
+        None => 0,
+    };
 
     // Java parity (d7e4c5e2): drop every alias pointing at this PV
     // BEFORE removing the PV row itself, otherwise the alias rows are
@@ -32,18 +50,11 @@ pub async fn delete_pv(
         }
     }
 
-    archiver_cmd
-        .destroy_pv(pv)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Failed to delete PV {pv}: {e}")))?;
-
-    let files_deleted = if delete_data.is_some() {
-        storage.delete_pv_data(pv).await.map_err(|e| {
-            ApiError::Internal(format!("PV {pv} removed but failed to delete data: {e}"))
-        })?
-    } else {
-        0
-    };
+    match delete_data {
+        Some(held) => archiver_cmd.destroy_held_pv(&held.ops, pv).await,
+        None => archiver_cmd.destroy_pv(pv).await,
+    }
+    .map_err(|e| ApiError::Internal(format!("Failed to delete PV {pv}: {e}")))?;
 
     Ok(DeletePvResult {
         pv: pv.to_string(),
