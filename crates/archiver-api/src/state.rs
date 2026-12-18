@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 
 use archiver_core::etl::executor::EtlExecutor;
+use archiver_core::etl::pv_locks::{PvFileLocks, PvFilesHeld};
 use archiver_core::storage::traits::StoragePlugin;
 
 use crate::errors::ApiError;
@@ -50,43 +51,46 @@ pub struct AppState {
     pub reassign_appliance_enabled: bool,
 }
 
-/// No ETL move is in flight while this is held: what a change to a PV's
-/// stored files holds, as a move reads, copies, then deletes a partition
-/// and the ETL skips a paused PV only when a run starts.
-pub struct EtlMovesHeld {
-    _gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
+/// No ETL move or other change works on the named PVs' files while this
+/// is held: what a change to a PV's stored files holds, as a move reads,
+/// copies, then deletes a partition and the ETL skips a paused PV only
+/// when a run starts.
+pub struct PvFilesLocked {
+    _held: Vec<PvFilesHeld>,
 }
 
 impl AppState {
-    /// Runs `op` with every ETL move gate held, taken in chain order (main
-    /// shares one gate across the chain). `op` runs as its own task: a
-    /// dropped request would otherwise free the gates while `op`'s file
-    /// work went on on the blocking pool, beside the next move.
-    pub async fn with_etl_moves_held<T, F, Fut>(&self, op: F) -> Result<T, ApiError>
+    /// Runs `op` holding `pvs`' files in every lock set of the ETL chain
+    /// (main shares one). `op` runs as its own task: a dropped request
+    /// would otherwise free the locks while `op`'s file work went on on
+    /// the blocking pool, beside the next move.
+    pub async fn with_pv_files_locked<T, F, Fut>(&self, pvs: &[&str], op: F) -> Result<T, ApiError>
     where
-        F: FnOnce(Arc<EtlMovesHeld>) -> Fut + Send + 'static,
+        F: FnOnce(Arc<PvFilesLocked>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let mut gates: Vec<Arc<tokio::sync::Mutex<()>>> = Vec::new();
+        let mut sets: Vec<PvFileLocks> = Vec::new();
         for exec in &self.etl_chain {
-            let gate = exec.move_gate();
-            if !gates.iter().any(|g| Arc::ptr_eq(g, &gate)) {
-                gates.push(gate);
+            let locks = exec.pv_locks();
+            if !sets.iter().any(|s| s.same(&locks)) {
+                sets.push(locks);
             }
         }
+        let pvs: Vec<String> = pvs.iter().map(|pv| pv.to_string()).collect();
         tokio::spawn(async move {
-            let mut held = Vec::with_capacity(gates.len());
-            for gate in gates {
-                held.push(gate.lock_owned().await);
+            let pvs: Vec<&str> = pvs.iter().map(String::as_str).collect();
+            let mut held = Vec::new();
+            for locks in &sets {
+                held.extend(locks.lock_all(&pvs).await);
             }
-            let held = Arc::new(EtlMovesHeld { _gates: held });
+            let held = Arc::new(PvFilesLocked { _held: held });
             let out = op(held.clone()).await;
             drop(held);
             out
         })
         .await
-        .map_err(|e| ApiError::internal(format!("ETL-held operation failed: {e}")))
+        .map_err(|e| ApiError::internal(format!("operation on PV files failed: {e}")))
     }
 }
 

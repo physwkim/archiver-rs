@@ -238,7 +238,9 @@ pub async fn change_type_for_pv(
     // tier's old-type copy.
     let (storage, pv) = (state.storage.clone(), canonical.clone());
     let converted = match state
-        .with_etl_moves_held(move |_| async move { storage.convert_pv_type(&pv, new_type).await })
+        .with_pv_files_locked(&[&canonical], move |_| async move {
+            storage.convert_pv_type(&pv, new_type).await
+        })
         .await
     {
         Ok(Ok(n)) => n,
@@ -482,7 +484,9 @@ pub async fn reassign_appliance(
     let count = samples_json.len();
     let (storage, pv) = (state.storage.clone(), canonical.clone());
     let deleted = state
-        .with_etl_moves_held(move |_| async move { storage.delete_pv_data(&pv).await })
+        .with_pv_files_locked(&[&canonical], move |_| async move {
+            storage.delete_pv_data(&pv).await
+        })
         .await;
     match deleted {
         Ok(Ok(_)) => {}

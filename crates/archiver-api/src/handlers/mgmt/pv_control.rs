@@ -12,7 +12,7 @@ use crate::dto::mgmt::*;
 use crate::errors::ApiError;
 use crate::pv_input::{PvListInput, parse_archive_pv_list};
 use crate::services::traits::RemoteStatusOutcomeDto;
-use crate::state::EtlMovesHeld;
+use crate::state::PvFilesLocked;
 
 use super::{forward_all_peer_batches, route_pvs, try_mgmt_dispatch};
 
@@ -673,14 +673,14 @@ async fn delete_local_pv(
     pv: &str,
     delete_data: bool,
 ) -> Result<crate::usecases::delete_pv::DeletePvResult, ApiError> {
-    let (st, pv) = (state.clone(), pv.to_string());
-    let delete = move |held: Option<Arc<EtlMovesHeld>>| async move {
+    let (st, owned) = (state.clone(), pv.to_string());
+    let delete = move |held: Option<Arc<PvFilesLocked>>| async move {
         crate::usecases::delete_pv::delete_pv(
             st.archiver_cmd.as_ref(),
             st.pv_query.as_ref(),
             st.pv_cmd.as_ref(),
             st.storage.as_ref(),
-            &pv,
+            &owned,
             held.as_deref(),
         )
         .await
@@ -688,7 +688,7 @@ async fn delete_local_pv(
     match delete_data {
         true => {
             state
-                .with_etl_moves_held(move |held| delete(Some(held)))
+                .with_pv_files_locked(&[pv], move |held| delete(Some(held)))
                 .await?
         }
         false => delete(None).await,

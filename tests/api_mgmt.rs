@@ -10,6 +10,7 @@ use tower::ServiceExt;
 use archiver_api::services::impls::{ChannelArchiverControl, RegistryRepository};
 use archiver_api::{AppState, build_router};
 use archiver_core::config::SecurityConfig;
+use archiver_core::etl::pv_locks::PvFileLocks;
 use archiver_core::registry::{PvRegistry, PvStatus, RequestedSampling, SampleMode};
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
@@ -1783,10 +1784,9 @@ async fn test_p2_change_type_for_pv_refuses_a_scalar_type_for_an_array_pv() {
     );
 }
 
-/// An app whose ETL chain has one executor, and that executor's move
-/// gate; `SIM:Sine` is paused with one sample in the STS.
-async fn app_with_an_etl_move_gate()
--> (axum::Router, Arc<tokio::sync::Mutex<()>>, tempfile::TempDir) {
+/// An app whose ETL chain has one executor, and the locks on PVs' files
+/// that executor takes; `SIM:Sine` is paused with one sample in the STS.
+async fn app_with_etl_pv_locks() -> (axum::Router, PvFileLocks, tempfile::TempDir) {
     use archiver_core::etl::executor::EtlExecutor;
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 
@@ -1822,7 +1822,7 @@ async fn app_with_an_etl_move_gate()
     sts.flush_writes().await.unwrap();
 
     let executor = Arc::new(EtlExecutor::new(sts.clone(), mts.clone(), 3600, 5, 3));
-    let gate = executor.move_gate();
+    let locks = executor.pv_locks();
     let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let repo = Arc::new(RegistryRepository::new(registry.clone()));
     let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
@@ -1843,17 +1843,18 @@ async fn app_with_an_etl_move_gate()
         reassign_appliance_enabled: false,
     };
     let app = build_router(state, &SecurityConfig::default());
-    (app, gate, dir)
+    (app, locks, dir)
 }
 
 /// Waits until `request` is answered, after checking it was not while
-/// the test holds `gate`, as an ETL move in flight does.
+/// the test holds `pv`'s files, as an ETL move of it in flight does.
 async fn answered_after_the_move(
     app: &axum::Router,
-    gate: &tokio::sync::Mutex<()>,
+    locks: &PvFileLocks,
+    pv: &str,
     uri: String,
 ) -> axum::response::Response {
-    let in_flight_move = gate.lock().await;
+    let in_flight_move = locks.lock(pv).await;
     let app = app.clone();
     let request = tokio::spawn(async move { app.oneshot(get_request(&uri)).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1861,22 +1862,23 @@ async fn answered_after_the_move(
     drop(in_flight_move);
     tokio::time::timeout(Duration::from_secs(5), request)
         .await
-        .expect("answered once the move gate is released")
+        .expect("answered once the PV's files are free")
         .unwrap()
 }
 
-/// changeTypeForPV must serialize with the ETL chain's move gate. The
+/// changeTypeForPV must serialize with an ETL move of the PV. The
 /// ETL skips paused PVs only when a run starts, so a move that began
 /// before the pause could delete the source partition after the
 /// conversion opened it; the converted rewrite would then resurrect
 /// the partition next to the coarser tier's old-type copy.
 #[tokio::test]
-async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
-    let (app, gate, _dir) = app_with_an_etl_move_gate().await;
+async fn test_p2_change_type_for_pv_waits_for_the_pvs_etl_move() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
     let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
     let resp = answered_after_the_move(
         &app,
-        &gate,
+        &locks,
+        "SIM:Sine",
         format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
     )
     .await;
@@ -1886,40 +1888,64 @@ async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
 }
 
 /// renamePV and deletePV with its data change a PV's files as
-/// changeTypeForPV does, so they too wait for a move in flight.
+/// changeTypeForPV does, so they too wait for a move in flight; a rename
+/// for a move of either name.
 #[tokio::test]
-async fn test_rename_and_delete_with_data_wait_for_the_etl_move_gate() {
-    let (app, gate, _dir) = app_with_an_etl_move_gate().await;
-    for uri in [
-        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
-        "/mgmt/bpl/deletePV?pv=SIM:Renamed&deleteData=true",
+async fn test_rename_and_delete_with_data_wait_for_the_pvs_etl_move() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    for (pv, uri) in [
+        (
+            "SIM:Renamed",
+            "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
+        ),
+        (
+            "SIM:Renamed",
+            "/mgmt/bpl/deletePV?pv=SIM:Renamed&deleteData=true",
+        ),
     ] {
-        let resp = answered_after_the_move(&app, &gate, uri.to_string()).await;
+        let resp = answered_after_the_move(&app, &locks, pv, uri.to_string()).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
     }
 }
 
-/// Sends `uri` while the test holds `gate`, as an ETL move in flight
-/// does, drops the request before it is answered, and waits until the
-/// gate is free again.
-async fn dropped_during_the_move(app: &axum::Router, gate: &tokio::sync::Mutex<()>, uri: &str) {
-    let in_flight_move = gate.lock().await;
+/// A change to one PV's files waits on no move of another PV.
+#[tokio::test]
+async fn test_a_delete_with_data_waits_on_no_other_pvs_move() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let _other = locks.lock("OTHER:Pv").await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.oneshot(get_request(
+            "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
+        )),
+    )
+    .await
+    .expect("answered while another PV's files are held")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// Sends `uri` while the test holds `pv`'s files, as an ETL move of it in
+/// flight does, drops the request before it is answered, and waits until
+/// the files are free again.
+async fn dropped_during_the_move(app: &axum::Router, locks: &PvFileLocks, pv: &str, uri: &str) {
+    let in_flight_move = locks.lock(pv).await;
     let (app, uri) = (app.clone(), uri.to_string());
     let request = tokio::spawn(async move { app.oneshot(get_request(&uri)).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(300)).await;
     request.abort();
     drop(in_flight_move);
-    // The gate is fair: this waits for whatever queued on it first.
-    let _after = tokio::time::timeout(Duration::from_secs(5), gate.lock())
+    // The lock is fair: this waits for whatever queued on it first.
+    let _after = tokio::time::timeout(Duration::from_secs(5), locks.lock(pv))
         .await
-        .expect("move gate freed");
+        .expect("PV's files freed");
 }
 
 /// A rename or a delete with data whose client goes away still runs its
-/// file work whole: it never frees the move gate while that work goes on.
+/// file work whole: it never frees the PV's files while that work goes on.
 #[tokio::test]
 async fn test_a_dropped_rename_or_delete_with_data_still_runs_whole() {
-    let (app, gate, dir) = app_with_an_etl_move_gate().await;
+    let (app, locks, dir) = app_with_etl_pv_locks().await;
     let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
     let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let (from, to) = (
@@ -1929,14 +1955,16 @@ async fn test_a_dropped_rename_or_delete_with_data_still_runs_whole() {
 
     dropped_during_the_move(
         &app,
-        &gate,
+        &locks,
+        "SIM:Sine",
         "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
     )
     .await;
     assert!(to.exists(), "renamed data");
     dropped_during_the_move(
         &app,
-        &gate,
+        &locks,
+        "SIM:Sine",
         "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
     )
     .await;

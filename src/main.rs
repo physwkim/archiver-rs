@@ -266,12 +266,13 @@ async fn main() -> anyhow::Result<()> {
     let mts_period_secs =
         etl_period_secs(config.storage.mts.partition_granularity).max(sts_period_secs);
 
-    // One move gate shared across the whole ETL chain. MTS is the dest of
-    // `etl_sts_mts` and the source of `etl_mts_lts` (shared `tiered.mts`),
-    // so `STS→MTS` appending to an MTS partition must never run concurrently
-    // with `MTS→LTS` reading-then-deleting it, or the appended samples are
-    // lost. A per-executor gate can't serialize across this boundary.
-    let etl_move_gate = Arc::new(tokio::sync::Mutex::new(()));
+    // One set of PV file locks for the whole ETL chain and mgmt. MTS is the
+    // dest of `etl_sts_mts` and the source of `etl_mts_lts` (shared
+    // `tiered.mts`), so `STS→MTS` appending to a PV's MTS partition must
+    // never run concurrently with `MTS→LTS` reading-then-deleting it, or the
+    // appended samples are lost; per-executor locks can't serialize across
+    // this boundary.
+    let pv_file_locks = archiver_core::etl::pv_locks::PvFileLocks::default();
     let etl_sts_mts = Arc::new(
         EtlExecutor::new(
             tiered.sts.clone(),
@@ -280,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
             config.storage.sts.hold,
             config.storage.sts.gather,
         )
-        .with_shared_move_gate(etl_move_gate.clone())
+        .with_shared_pv_locks(pv_file_locks.clone())
         .with_pv_registry(registry.clone()),
     );
     let etl_mts_lts = Arc::new(
@@ -291,7 +292,7 @@ async fn main() -> anyhow::Result<()> {
             config.storage.mts.hold,
             config.storage.mts.gather,
         )
-        .with_shared_move_gate(etl_move_gate.clone())
+        .with_shared_pv_locks(pv_file_locks)
         .with_pv_registry(registry.clone()),
     );
     let etl_chain: Vec<Arc<EtlExecutor>> = vec![etl_sts_mts.clone(), etl_mts_lts.clone()];

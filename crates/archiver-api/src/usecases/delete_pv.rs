@@ -2,7 +2,7 @@ use archiver_core::storage::traits::StoragePlugin;
 
 use crate::errors::ApiError;
 use crate::services::traits::{ArchiverCommand, PvCommandRepository, PvQueryRepository};
-use crate::state::EtlMovesHeld;
+use crate::state::PvFilesLocked;
 
 pub struct DeletePvResult {
     pub pv: String,
@@ -15,7 +15,7 @@ pub async fn delete_pv(
     pv_cmd: &dyn PvCommandRepository,
     storage: &dyn StoragePlugin,
     pv: &str,
-    delete_data: Option<&EtlMovesHeld>,
+    delete_data: Option<&PvFilesLocked>,
 ) -> Result<DeletePvResult, ApiError> {
     super::pause_resume::archived_pv(pv_query, pv)?;
 

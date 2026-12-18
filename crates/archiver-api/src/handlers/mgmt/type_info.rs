@@ -540,7 +540,9 @@ pub async fn rename_pv(
     // checkpoint, under the new name.
     let (storage, from, to) = (state.storage.clone(), q.pv.clone(), q.newname.clone());
     let copied = match state
-        .with_etl_moves_held(move |_| async move { storage.rename_pv(&from, &to).await })
+        .with_pv_files_locked(&[&q.pv, &q.newname], move |_| async move {
+            storage.rename_pv(&from, &to).await
+        })
         .await
     {
         Ok(Ok(c)) => c,
