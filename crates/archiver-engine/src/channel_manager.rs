@@ -3272,8 +3272,16 @@ struct WriteQueueClosed;
 /// value archived, instead of the change being lost until the next
 /// one.
 struct OverflowSlot {
-    parked: std::sync::Mutex<Option<PvSample>>,
+    state: std::sync::Mutex<Slot>,
     ready: tokio::sync::Notify,
+}
+
+enum Slot {
+    Empty,
+    Parked(PvSample),
+    /// The drain holds a sample it took and has not queued yet: later
+    /// samples park behind it, and the newest of them is here.
+    Delivering(Option<PvSample>),
 }
 
 /// What [`OverflowSlot::offer`] did with a sample.
@@ -3289,24 +3297,37 @@ enum Offered {
 impl OverflowSlot {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            parked: std::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(Slot::Empty),
             ready: tokio::sync::Notify::new(),
         })
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Queue `sample`, or park it when the queue is full. While a
-    /// sample is parked, later samples go through the slot too, so
-    /// delivery stays in timestamp order.
+    /// sample is parked or being delivered, later samples go through
+    /// the slot too, so delivery stays in timestamp order.
     fn offer(&self, tx: &mpsc::Sender<PvSample>, sample: PvSample) -> Offered {
-        let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
-        if parked.is_some() {
-            *parked = Some(sample);
-            return Offered::Replaced;
+        let mut state = self.lock();
+        match &mut *state {
+            Slot::Parked(parked) => {
+                *parked = sample;
+                return Offered::Replaced;
+            }
+            Slot::Delivering(parked) => {
+                return match parked.replace(sample) {
+                    Some(_) => Offered::Replaced,
+                    None => Offered::Kept,
+                };
+            }
+            Slot::Empty => {}
         }
         match tx.try_send(sample) {
             Ok(()) => Offered::Kept,
             Err(tokio::sync::mpsc::error::TrySendError::Full(sample)) => {
-                *parked = Some(sample);
+                *state = Slot::Parked(sample);
                 self.ready.notify_one();
                 Offered::Kept
             }
@@ -3314,9 +3335,35 @@ impl OverflowSlot {
         }
     }
 
+    /// The next parked sample for the drain to queue, the slot
+    /// delivering until the drain asks again; `None`, the slot empty
+    /// again, when nothing is parked.
     fn take(&self) -> Option<PvSample> {
-        self.parked.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let mut state = self.lock();
+        match std::mem::replace(&mut *state, Slot::Empty) {
+            Slot::Parked(sample) | Slot::Delivering(Some(sample)) => {
+                *state = Slot::Delivering(None);
+                Some(sample)
+            }
+            Slot::Empty | Slot::Delivering(None) => None,
+        }
     }
+}
+
+/// Queue every parked sample, waiting for space, until the slot is
+/// empty; when the write pool is gone, empty the slot so later offers
+/// see it closed.
+async fn deliver_parked(
+    slot: &OverflowSlot,
+    tx: &mpsc::Sender<PvSample>,
+) -> Result<(), WriteQueueClosed> {
+    while let Some(sample) = slot.take() {
+        if tx.send(sample).await.is_err() {
+            while slot.take().is_some() {}
+            return Err(WriteQueueClosed);
+        }
+    }
+    Ok(())
 }
 
 /// Deliver parked samples with backpressure, as the CA producer does
@@ -3332,16 +3379,12 @@ async fn drain_overflow_slot(
     release_due: impl Fn(),
 ) {
     loop {
-        while let Some(sample) = slot.take() {
-            if tx.send(sample).await.is_err() {
-                return;
-            }
+        if deliver_parked(&slot, &tx).await.is_err() {
+            return;
         }
         tokio::select! {
             _ = cancel.cancelled() => {
-                if let Some(sample) = slot.take() {
-                    let _ = tx.send(sample).await;
-                }
+                let _ = deliver_parked(&slot, &tx).await;
                 return;
             }
             _ = slot.ready.notified() => {}
@@ -3516,6 +3559,34 @@ mod overflow_slot_tests {
         );
         cancel.cancel();
         drainer.await.unwrap();
+    }
+
+    /// A sample the drain took and has not queued yet keeps later samples
+    /// behind it, even when the queue has room for them.
+    #[tokio::test]
+    async fn a_sample_being_delivered_keeps_later_samples_behind_it() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let p = Producer::new(tx.clone());
+        p.event(1.0, 3);
+        p.event(2.0, 2);
+        let taken = p.slot.take().expect("2.0 parked");
+        assert_eq!(
+            value(rx.recv().await.unwrap()),
+            ArchiverValue::ScalarDouble(1.0)
+        );
+        p.event(3.0, 1);
+        assert!(rx.try_recv().is_err(), "3.0 went past 2.0");
+        tx.send(taken).await.unwrap();
+        assert_eq!(
+            value(rx.recv().await.unwrap()),
+            ArchiverValue::ScalarDouble(2.0)
+        );
+        assert_eq!(
+            p.slot.take().map(value),
+            Some(ArchiverValue::ScalarDouble(3.0))
+        );
+        assert!(p.slot.take().is_none());
+        assert_eq!(p.overflow_drops(), 0);
     }
 
     /// Cancel with a sample parked after the drainer's last pass: the
