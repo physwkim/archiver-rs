@@ -600,93 +600,137 @@ fn java_decimal(v: f64, sci: String) -> String {
     format!("{sign}{}.{}E{exp}", &digits[..1], fraction(&digits[1..]))
 }
 
-/// Maximum time a single retrieval query may run before being terminated.
+/// Store-read time a retrieval answer may take before it is cut off.
 const RETRIEVAL_DEADLINE_SECS: u64 = 300;
 
-/// Batch size for draining samples through the channel.
-/// Sending batches instead of individual samples reduces channel overhead.
+/// Samples read and encoded in one step of an answer.
 const DRAIN_BATCH_SIZE: usize = 256;
 
-/// Batches the store may read ahead of the client; past them it waits.
+/// Encoded batches the store may read ahead of the client; past them it
+/// waits.
 const DRAIN_QUEUE_BATCHES: usize = 64;
 
-fn retrieval_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS)
+/// A retrieval answer's samples: those [`Leading`] lets out, up to
+/// `limit`, read from the store for at most `reading_left` in all.
+struct Drain {
+    stream: Box<dyn EventStream>,
+    leading: Leading,
+    limit: Option<usize>,
+    count: usize,
+    reading_left: std::time::Duration,
+    ended: bool,
 }
 
-/// Iterate an EventStream, sending batches of samples through the channel:
-/// those [`Leading`] lets out. Runs synchronously (EventStream::next_event
-/// is sync) inside spawn_blocking. Ends at the deadline, reading or
-/// waiting on the client, so it cannot hold a blocking thread longer.
-fn drain_stream(
-    mut stream: Box<dyn EventStream>,
-    start: SystemTime,
-    limit: Option<usize>,
-    tx: tokio::sync::mpsc::Sender<Vec<ArchiverSample>>,
-    deadline: tokio::time::Instant,
-) {
-    let runtime = tokio::runtime::Handle::current();
-    // A client that stops reading holds this thread only until the
-    // deadline; `Err` once the answer ends.
-    let send = |batch| match runtime.block_on(tokio::time::timeout_at(deadline, tx.send(batch))) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(()),
-        Err(_) => {
-            tracing::warn!("Retrieval deadline exceeded waiting on the client, ending response");
-            Err(())
-        }
-    };
-    let mut count = 0usize;
-    let mut batch = Vec::with_capacity(DRAIN_BATCH_SIZE);
-    let mut leading = Leading::new(start);
-    // Whether the answer goes on: not once it ended (`Err`) or `limit`
-    // samples went out.
-    let push = |sample, batch: &mut Vec<ArchiverSample>, count: &mut usize| {
-        batch.push(sample);
-        *count += 1;
-        if batch.len() >= DRAIN_BATCH_SIZE {
-            send(std::mem::replace(
-                batch,
-                Vec::with_capacity(DRAIN_BATCH_SIZE),
-            ))?;
-        }
-        Ok(limit.is_none_or(|max| *count < max))
-    };
+impl Drain {
+    fn new(stream: Box<dyn EventStream>, start: SystemTime, limit: Option<usize>) -> Self {
+        Self::reading_for(
+            stream,
+            start,
+            limit,
+            std::time::Duration::from_secs(RETRIEVAL_DEADLINE_SECS),
+        )
+    }
 
-    'stream: loop {
-        let sample = match stream.next_event() {
-            Ok(Some(sample)) => sample,
-            Ok(None) => break,
-            Err(e) => {
+    fn reading_for(
+        stream: Box<dyn EventStream>,
+        start: SystemTime,
+        limit: Option<usize>,
+        reading_left: std::time::Duration,
+    ) -> Self {
+        Self {
+            stream,
+            leading: Leading::new(start),
+            limit,
+            count: 0,
+            reading_left,
+            ended: false,
+        }
+    }
+
+    /// Up to a batch of the next samples, blocking on the store; none
+    /// once the answer has ended.
+    fn next_batch(&mut self) -> Vec<ArchiverSample> {
+        let began = std::time::Instant::now();
+        let mut batch = Vec::with_capacity(DRAIN_BATCH_SIZE);
+        while !self.ended && batch.len() < DRAIN_BATCH_SIZE {
+            if began.elapsed() > self.reading_left {
                 tracing::warn!(
-                    pv = stream.description().pv_name,
-                    "Retrieval stopped: {e:#}"
+                    count = self.count,
+                    "Retrieval deadline exceeded, truncating response"
                 );
+                self.finish(&mut batch);
                 break;
             }
-        };
-        for sample in leading.admit(sample).into_iter().flatten() {
-            match push(sample, &mut batch, &mut count) {
-                Ok(true) => {}
-                Ok(false) => break 'stream,
-                Err(()) => return,
+            match self.stream.next_event() {
+                Ok(Some(sample)) => {
+                    for sample in self.leading.admit(sample).into_iter().flatten() {
+                        batch.push(sample);
+                        self.count += 1;
+                        if self.limit.is_some_and(|max| self.count >= max) {
+                            self.finish(&mut batch);
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => self.finish(&mut batch),
+                Err(e) => {
+                    tracing::warn!(
+                        pv = self.stream.description().pv_name,
+                        "Retrieval stopped: {e:#}"
+                    );
+                    self.finish(&mut batch);
+                }
             }
         }
-        // Check deadline every 10k samples to avoid excessive clock reads.
-        if count.is_multiple_of(10_000) && tokio::time::Instant::now() > deadline {
-            tracing::warn!(count, "Retrieval deadline exceeded, truncating response");
-            break;
-        }
-    }
-    if let Some(sample) = leading.finish()
-        && push(sample, &mut batch, &mut count).is_err()
-    {
-        return;
+        self.reading_left = self.reading_left.saturating_sub(began.elapsed());
+        batch
     }
 
-    // Send remaining samples.
-    if !batch.is_empty() {
-        let _ = send(batch);
+    fn finish(&mut self, batch: &mut Vec<ArchiverSample>) {
+        self.ended = true;
+        if let Some(sample) = self.leading.finish() {
+            batch.push(sample);
+            self.count += 1;
+        }
+    }
+}
+
+/// Send `drain`'s answer through `tx` as `encode` writes it. Each batch
+/// is read and encoded on a blocking thread, and the wait on the client
+/// holds none, so a client that reads slowly or not at all costs no
+/// thread. Whether the client took it all.
+async fn send_answer<E>(
+    mut drain: Drain,
+    mut encode: E,
+    tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+) -> bool
+where
+    E: FnMut(&[ArchiverSample]) -> Vec<u8> + Send + 'static,
+{
+    loop {
+        let step = tokio::task::spawn_blocking(move || {
+            let batch = drain.next_batch();
+            let chunk = (!batch.is_empty()).then(|| encode(&batch));
+            (drain, encode, chunk)
+        })
+        .await;
+        let chunk;
+        (drain, encode, chunk) = match step {
+            Ok(step) => step,
+            Err(e) => {
+                tracing::error!("Retrieval read failed: {e}");
+                return false;
+            }
+        };
+        match chunk {
+            None => return true,
+            Some(chunk) if chunk.is_empty() => {}
+            Some(chunk) => {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return false;
+                }
+            }
+        }
     }
 }
 
@@ -715,12 +759,10 @@ async fn get_data_json(
         }
     };
 
-    let start = rp.start;
-    let limit = rp.limit;
+    let drain = Drain::new(stream, rp.start, rp.limit);
 
     // Stream JSON: [{"meta":...,"data":[sample,sample,...]}]
-    // Use larger channel buffer (512) to reduce backpressure stalls.
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(512);
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
 
     // Look up metadata from registry.
     let (prec, egu) = state
@@ -749,23 +791,14 @@ async fn get_data_json(
             }
         };
         let header = format!("[{{\"meta\":{meta_json},\"data\":[");
-        if chunk_tx.send(Ok(header)).await.is_err() {
+        if chunk_tx.send(Ok(header.into_bytes())).await.is_err() {
             return;
         }
 
-        // Drain the EventStream in batches via a blocking task.
-        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
-        tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, limit, sample_tx, retrieval_deadline());
-        });
-
-        // Serialize batches of samples into a single String chunk to reduce
-        // per-sample allocation and channel overhead.
         let mut first = true;
-        let mut buf = String::with_capacity(32 * 1024);
-        while let Some(batch) = sample_rx.recv().await {
-            buf.clear();
-            for sample in &batch {
+        let encode = move |batch: &[ArchiverSample]| {
+            let mut buf = String::with_capacity(32 * 1024);
+            for sample in batch {
                 let js = sample_to_json(sample);
                 if first {
                     first = false;
@@ -779,12 +812,11 @@ async fn get_data_json(
                     }
                 }
             }
-            if !buf.is_empty() && chunk_tx.send(Ok(buf.clone())).await.is_err() {
-                break;
-            }
+            buf.into_bytes()
+        };
+        if send_answer(drain, encode, &chunk_tx).await {
+            let _ = chunk_tx.send(Ok(b"]}]".to_vec())).await;
         }
-
-        let _ = chunk_tx.send(Ok("]}]".to_string())).await;
     });
 
     let stream = ReceiverStream::new(chunk_rx);
@@ -821,30 +853,23 @@ async fn get_data_csv(
         }
     };
 
-    let start = rp.start;
-    let limit = rp.limit;
+    let drain = Drain::new(stream, rp.start, rp.limit);
 
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(512);
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
 
     tokio::spawn(async move {
-        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
-        tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, limit, sample_tx, retrieval_deadline());
-        });
-
-        let mut buf = String::with_capacity(32 * 1024);
-        while let Some(batch) = sample_rx.recv().await {
-            buf.clear();
-            for sample in &batch {
+        let encode = |batch: &[ArchiverSample]| {
+            let mut buf = String::with_capacity(32 * 1024);
+            for sample in batch {
                 buf.push_str(&sample_to_csv_row(sample));
             }
-            if !buf.is_empty() && chunk_tx.send(Ok(buf.clone())).await.is_err() {
-                return;
-            }
-        }
+            buf.into_bytes()
+        };
         // SinglePVCSVResponse.close (l.46-49) ends the answer with an
         // empty line.
-        let _ = chunk_tx.send(Ok("\n".to_string())).await;
+        if send_answer(drain, encode, &chunk_tx).await {
+            let _ = chunk_tx.send(Ok(b"\n".to_vec())).await;
+        }
     });
 
     let stream = ReceiverStream::new(chunk_rx);
@@ -948,33 +973,26 @@ async fn get_data_raw(
     };
     let desc = stream.description().clone();
 
-    let start = rp.start;
-    let limit = rp.limit;
+    let drain = Drain::new(stream, rp.start, rp.limit);
 
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
 
     // Echo the user-supplied name in every PayloadInfo header (Java
     // parity, F-12 d54fbdc6 / 6ac139d0): a client that asked by an alias
     // matches request → response by it.
     let pv_name = rp.requested_name;
     tokio::spawn(async move {
-        let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(DRAIN_QUEUE_BATCHES);
-        tokio::task::spawn_blocking(move || {
-            drain_stream(stream, start, limit, sample_tx, retrieval_deadline());
-        });
-
         let mut last_header = None;
-        while let Some(batch) = sample_rx.recv().await {
+        let encode = move |batch: &[ArchiverSample]| {
             let mut buf = Vec::with_capacity(32 * 1024);
-            for sample in &batch {
+            for sample in batch {
                 if let Some(lines) = raw_lines(&desc, &pv_name, sample, &mut last_header) {
                     buf.extend(lines);
                 }
             }
-            if !buf.is_empty() && chunk_tx.send(Ok(buf)).await.is_err() {
-                break;
-            }
-        }
+            buf
+        };
+        send_answer(drain, encode, &chunk_tx).await;
     });
 
     let stream = ReceiverStream::new(chunk_rx);
@@ -991,14 +1009,39 @@ mod drain_tests {
     use super::*;
     use archiver_core::types::{ArchDbType, ArchiverValue, EventStreamDesc};
 
-    struct Endless(EventStreamDesc);
+    /// `left` samples, or without end when `None`.
+    struct Samples {
+        desc: EventStreamDesc,
+        left: Option<usize>,
+    }
 
-    impl EventStream for Endless {
+    impl Samples {
+        fn boxed(left: Option<usize>) -> Box<dyn EventStream> {
+            Box::new(Self {
+                desc: EventStreamDesc {
+                    pv_name: "DRAIN:PV".to_string(),
+                    db_type: ArchDbType::ScalarDouble,
+                    year: 2024,
+                    element_count: Some(1),
+                    headers: Vec::new(),
+                },
+                left,
+            })
+        }
+    }
+
+    impl EventStream for Samples {
         fn description(&self) -> &EventStreamDesc {
-            &self.0
+            &self.desc
         }
 
         fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+            if let Some(left) = &mut self.left {
+                if *left == 0 {
+                    return Ok(None);
+                }
+                *left -= 1;
+            }
             Ok(Some(ArchiverSample::new(
                 SystemTime::now(),
                 ArchiverValue::ScalarDouble(1.0),
@@ -1006,25 +1049,55 @@ mod drain_tests {
         }
     }
 
-    /// A client that stops reading holds the drain only until the
-    /// deadline.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_client_that_stops_reading_ends_the_drain_at_the_deadline() {
-        let (tx, _unread) = tokio::sync::mpsc::channel(1);
-        let stream = Box::new(Endless(EventStreamDesc {
-            pv_name: "DRAIN:PV".to_string(),
-            db_type: ArchDbType::ScalarDouble,
-            year: 2024,
-            element_count: Some(1),
-            headers: Vec::new(),
-        }));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-        let drain = tokio::task::spawn_blocking(move || {
-            drain_stream(stream, SystemTime::UNIX_EPOCH, None, tx, deadline)
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), drain)
-            .await
-            .expect("the drain ended at its deadline")
+    fn one_byte_each(batch: &[ArchiverSample]) -> Vec<u8> {
+        vec![0; batch.len()]
+    }
+
+    /// A client that stops reading holds no blocking thread while its
+    /// answer waits on it.
+    #[test]
+    fn a_client_that_stops_reading_holds_no_blocking_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
             .unwrap();
+        rt.block_on(async {
+            let (tx, _unread) = tokio::sync::mpsc::channel(1);
+            let drain = Drain::new(Samples::boxed(None), SystemTime::UNIX_EPOCH, None);
+            let answer = tokio::spawn(async move { send_answer(drain, one_byte_each, &tx).await });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await
+            .expect("the waiting answer holds the blocking thread")
+            .unwrap();
+            answer.abort();
+        });
+    }
+
+    /// A client that reads slowly gets the whole answer: the reading
+    /// time bound counts the store's reads, not the client's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_reads_slowly_gets_the_whole_answer() {
+        const LEN: usize = 40 * DRAIN_BATCH_SIZE;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let drain = Drain::reading_for(
+            Samples::boxed(Some(LEN)),
+            SystemTime::UNIX_EPOCH,
+            None,
+            std::time::Duration::from_millis(200),
+        );
+        let answer = tokio::spawn(async move { send_answer(drain, one_byte_each, &tx).await });
+        let mut got = 0;
+        while let Some(chunk) = rx.recv().await {
+            got += chunk.unwrap().len();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(answer.await.unwrap());
+        assert_eq!(got, LEN);
     }
 }
