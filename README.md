@@ -602,7 +602,7 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | `/mgmt/bpl/getCurrentlyDisconnectedPVs` | GET | Currently offline PVs |
 | `/mgmt/bpl/getRecentlyAddedPVs` | GET | PVs added in last 24h |
 | `/mgmt/bpl/getRecentlyModifiedPVs` | GET | PVs modified in last 24h |
-| `/mgmt/bpl/getSilentPVsReport` | GET | PVs with no samples in last 1h |
+| `/mgmt/bpl/getSilentPVsReport` | GET | Archived PVs by the time of their last event, oldest first, `Never` for none (`?limit=<n>`) |
 | `/mgmt/bpl/getAppliancesInCluster` | GET | List cluster appliances |
 | `/mgmt/bpl/getApplianceInfo?id=<name>` | GET | Single appliance info |
 

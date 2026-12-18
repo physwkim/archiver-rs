@@ -305,23 +305,35 @@ async fn test_get_recently_added_pvs() {
     assert_eq!(arr.len(), 3);
 }
 
+/// Java's SilentPVReport: every archived PV, the one heard from longest
+/// ago first, one never heard from as `Never`, `limit` of them.
 #[tokio::test]
 async fn test_get_silent_pvs_report() {
-    let (app, reg, _dir) = build_test_app_with_pvs().await;
-    // Set a stale timestamp on one PV.
-    let stale = SystemTime::now() - Duration::from_secs(7200);
-    reg.update_last_timestamp("SIM:Sine", stale).unwrap();
-
-    let resp = app
-        .oneshot(get_request("/mgmt/bpl/getSilentPVsReport"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_to_json(resp.into_body()).await;
-    let arr = json.as_array().unwrap();
-    // SIM:Sine has a 2-hour-old timestamp → silent.
-    let names: Vec<&str> = arr.iter().map(|v| v["pvName"].as_str().unwrap()).collect();
-    assert!(names.contains(&"SIM:Sine"));
+    use archiver_api::services::traits::PvCountersDto;
+    let (app, engine, _registry, _dir) = build_test_app_with_fake_engine().await;
+    let heard = |secs| PvCountersDto {
+        last_event_unix_secs: secs,
+        ..Default::default()
+    };
+    engine.set_counters("PV:Recent", heard(Some(1_700_000_100)));
+    engine.set_counters("PV:Old", heard(Some(1_700_000_000)));
+    engine.set_counters("PV:Quiet", heard(None));
+    let report = |uri: &'static str| {
+        let app = app.clone();
+        async move { body_to_json(app.oneshot(get_request(uri)).await.unwrap().into_body()).await }
+    };
+    assert_eq!(
+        report("/mgmt/bpl/getSilentPVsReport").await,
+        serde_json::json!([
+            {"pvName": "PV:Quiet", "lastKnownEvent": "Never"},
+            {"pvName": "PV:Old", "lastKnownEvent": "Nov/14/2023 22:13:20 UTC"},
+            {"pvName": "PV:Recent", "lastKnownEvent": "Nov/14/2023 22:15:00 UTC"},
+        ])
+    );
+    assert_eq!(
+        report("/mgmt/bpl/getSilentPVsReport?limit=1").await,
+        serde_json::json!([{"pvName": "PV:Quiet", "lastKnownEvent": "Never"}])
+    );
 }
 
 #[tokio::test]

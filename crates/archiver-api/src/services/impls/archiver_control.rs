@@ -49,6 +49,7 @@ impl ArchiverQuery for ChannelArchiverControl {
                         events_received: c.events_received,
                         events_stored: c.events_stored,
                         first_event_unix_secs: c.first_event_unix_secs,
+                        last_event_unix_secs: c.last_event_unix_secs,
                         buffer_overflow_drops: c.buffer_overflow_drops,
                         timestamp_drops: c.timestamp_drops,
                         type_change_drops: c.type_change_drops,

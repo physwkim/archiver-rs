@@ -588,6 +588,8 @@ async fn paused_pv_stays_in_the_counters_reports() {
     s.mgr.pause_pv(PV).await.unwrap();
     let after = counters(&s.mgr, PV);
     assert_eq!(after.events_received, before.events_received, "{after:?}");
+    assert!(before.last_event_unix_secs.is_some(), "{before:?}");
+    assert_eq!(after.last_event_unix_secs, before.last_event_unix_secs);
     assert!(s.mgr.pv_counters(PV).is_some());
 
     s.mgr.destroy_pv(PV).await.unwrap();

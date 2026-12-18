@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1041,29 +1041,6 @@ impl PvRegistry {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(records)
     }
-
-    /// Get real PVs that have not received events for longer than the
-    /// threshold duration. Only returns PVs that have a last_timestamp.
-    /// Aliases are excluded — they don't carry event timestamps.
-    pub fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>> {
-        let conn = self.lock_conn()?;
-        let cutoff = SystemTime::now()
-            .checked_sub(threshold)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let cutoff_str = DateTime::<Utc>::from(cutoff).to_rfc3339();
-        let mut stmt = conn.prepare(
-            "SELECT pv_name, dbr_type, sample_mode, sample_period, status, element_count,
-                    last_timestamp, created_at, updated_at, prec, egu,
-                    alias_for, archive_fields, policy_name, protocol
-             FROM pv_info WHERE last_timestamp IS NOT NULL AND last_timestamp < ?1
-                            AND alias_for IS NULL
-             ORDER BY last_timestamp ASC",
-        )?;
-        let records = stmt
-            .query_map(params![cutoff_str], row_to_record)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(records)
-    }
 }
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<PvRecord> {
@@ -1136,6 +1113,7 @@ fn is_duplicate_column_error(e: &rusqlite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn a_bare_name_leaves_the_protocol_to_the_record() {
@@ -1951,33 +1929,5 @@ mod tests {
         let rec = reg.get_pv("PV:Legacy").unwrap().unwrap();
         assert_eq!(rec.dbr_type, ArchDbType::WaveformDouble);
         assert_eq!(rec.element_count, 3);
-    }
-
-    #[test]
-    fn test_silent_pvs() {
-        let reg = PvRegistry::in_memory().unwrap();
-        reg.register_pv(
-            "PV:Silent",
-            ArchDbType::ScalarDouble,
-            &SampleMode::Monitor,
-            1,
-        )
-        .unwrap();
-        reg.register_pv(
-            "PV:NoData",
-            ArchDbType::ScalarDouble,
-            &SampleMode::Monitor,
-            1,
-        )
-        .unwrap();
-
-        // Set PV:Silent's last_timestamp to 2 hours ago.
-        let old_time = SystemTime::now() - Duration::from_secs(7200);
-        reg.update_last_timestamp("PV:Silent", old_time).unwrap();
-
-        // PV:NoData has no last_timestamp — should not appear.
-        let silent = reg.silent_pvs(Duration::from_secs(3600)).unwrap();
-        assert_eq!(silent.len(), 1);
-        assert_eq!(silent[0].pv_name, "PV:Silent");
     }
 }

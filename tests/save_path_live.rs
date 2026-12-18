@@ -695,6 +695,12 @@ async fn a_bare_rearchive_of_a_paused_pva_pv_stays_on_pva() {
     assert_eq!(rec.protocol, Protocol::Pva);
     assert_eq!(rec.status, PvStatus::Active);
     live.wait_connected(true, Duration::from_secs(10)).await;
+    let heard = live
+        .counters()
+        .last_event_unix_secs
+        .expect("an update was heard");
+    let t0_secs = t0.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!(heard >= t0_secs, "{heard} < {t0_secs}");
 
     live.shutdown().await;
 }

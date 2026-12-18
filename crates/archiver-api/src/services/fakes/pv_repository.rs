@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use archiver_core::registry::{PvRecord, PvStatus, SampleMode};
 use archiver_core::types::ArchDbType;
@@ -118,21 +118,6 @@ impl PvQueryRepository for InMemoryPvRepository {
         let records: Vec<PvRecord> = lock
             .values()
             .filter(|r| r.alias_for.is_none() && r.updated_at >= since_dt)
-            .cloned()
-            .collect();
-        Ok(records)
-    }
-
-    fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>> {
-        // Real registry filters aliases out (aliases never carry samples,
-        // so they'd otherwise pollute the silent-PV report).
-        let cutoff = SystemTime::now() - threshold;
-        let lock = self.pvs.lock().unwrap();
-        let records: Vec<PvRecord> = lock
-            .values()
-            .filter(|r| {
-                r.alias_for.is_none() && r.last_timestamp.map(|ts| ts < cutoff).unwrap_or(false)
-            })
             .cloned()
             .collect();
         Ok(records)

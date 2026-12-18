@@ -83,16 +83,47 @@ pub async fn get_recently_modified_pvs(
     Ok(axum::Json(entries))
 }
 
+/// `GET /mgmt/bpl/getSilentPVsReport?limit=<n>`: Java's engine
+/// `SilentPVReport`, every PV this process archives, paused included,
+/// the one heard from longest ago first and one never heard from as
+/// `Never`.
 pub async fn get_silent_pvs_report(
     State(state): State<AppState>,
-) -> Result<impl IntoResponse, ApiError> {
-    // 1 hour threshold
-    let records = state
-        .pv_query
-        .silent_pvs(Duration::from_secs(3600))
-        .map_err(ApiError::internal)?;
-    let entries: Vec<ReportEntry> = records.into_iter().map(record_to_report_entry).collect();
-    Ok(axum::Json(entries))
+    axum::extract::Query(q): axum::extract::Query<super::p2::LimitQuery>,
+) -> impl IntoResponse {
+    let mut pvs: Vec<(String, Option<i64>)> = state
+        .archiver_query
+        .all_pv_counters()
+        .into_iter()
+        .map(|(pv, c)| (pv, c.last_event_unix_secs))
+        .collect();
+    pvs.sort_by(|(a, x), (b, y)| x.cmp(y).then_with(|| a.cmp(b)));
+    pvs.truncate(q.limit.unwrap_or(usize::MAX));
+    let instance = state.cluster.as_ref().map(|c| c.identity().name);
+    let entries: Vec<serde_json::Value> = pvs
+        .into_iter()
+        .map(|(pv, last)| {
+            let mut entry = serde_json::json!({
+                "pvName": pv,
+                "lastKnownEvent": java_human_time(last),
+            });
+            if let Some(instance) = &instance {
+                entry["instance"] = serde_json::Value::from(instance.as_str());
+            }
+            entry
+        })
+        .collect();
+    axum::Json(entries)
+}
+
+/// Java's `TimeUtils.convertToHumanReadableString`, in UTC.
+fn java_human_time(epoch_secs: Option<i64>) -> String {
+    epoch_secs
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map_or_else(
+            || "Never".to_string(),
+            |t| t.format("%b/%d/%Y %H:%M:%S UTC").to_string(),
+        )
 }
 
 /// `GET /mgmt/bpl/getPVsForThisAppliance` — getAllPVs scoped to this

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use archiver_core::registry::{Protocol, PvRecord, PvRegistry, PvStatus, SampleMode};
 use archiver_core::types::ArchDbType;
@@ -47,10 +47,6 @@ impl PvQueryRepository for RegistryRepository {
 
     fn recently_modified_pvs(&self, since: SystemTime) -> anyhow::Result<Vec<PvRecord>> {
         self.inner.recently_modified_pvs(since)
-    }
-
-    fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>> {
-        self.inner.silent_pvs(threshold)
     }
 
     fn canonical_name(&self, name: &str) -> anyhow::Result<String> {

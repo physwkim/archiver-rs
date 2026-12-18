@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 
@@ -16,7 +16,6 @@ pub trait PvQueryRepository: Send + Sync {
     fn pvs_by_status(&self, status: PvStatus) -> anyhow::Result<Vec<PvRecord>>;
     fn recently_added_pvs(&self, since: SystemTime) -> anyhow::Result<Vec<PvRecord>>;
     fn recently_modified_pvs(&self, since: SystemTime) -> anyhow::Result<Vec<PvRecord>>;
-    fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>>;
     /// Return canonical PV name: if `name` is an alias, return its target;
     /// otherwise return the input unchanged. Used by lookup paths.
     fn canonical_name(&self, name: &str) -> anyhow::Result<String>;
@@ -109,6 +108,7 @@ pub struct PvCountersDto {
     pub events_received: u64,
     pub events_stored: u64,
     pub first_event_unix_secs: Option<i64>,
+    pub last_event_unix_secs: Option<i64>,
     pub buffer_overflow_drops: u64,
     pub timestamp_drops: u64,
     pub type_change_drops: u64,

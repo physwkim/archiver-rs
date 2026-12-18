@@ -572,6 +572,9 @@ pub struct PvCounters {
     /// Unix-epoch seconds of the first event we ever saw for this PV.
     /// 0 = "no event yet" (i64 because Atomic<Option<...>> doesn't exist).
     pub first_event_unix_secs: AtomicI64,
+    /// Unix-epoch seconds, on this host's clock, of the latest event
+    /// received (Java `PVMetrics.secondsOfLastEvent`); 0 = none yet.
+    pub last_event_unix_secs: AtomicI64,
     /// Number of events the bounded sample channel rejected (write
     /// loop falling behind producer). Surfaces as
     /// `getDroppedEventsBufferOverflowReport`.
@@ -666,6 +669,7 @@ impl Default for PvCounters {
             events_received: AtomicU64::new(0),
             events_stored: AtomicU64::new(0),
             first_event_unix_secs: AtomicI64::new(0),
+            last_event_unix_secs: AtomicI64::new(0),
             buffer_overflow_drops: AtomicU64::new(0),
             timestamp_drops: AtomicU64::new(0),
             type_change_drops: AtomicU64::new(0),
@@ -689,6 +693,19 @@ impl Default for PvCounters {
 }
 
 impl PvCounters {
+    /// An event of this PV arrived at `now`.
+    fn received(&self, now: SystemTime) {
+        let secs = unix_secs(now);
+        self.events_received.fetch_add(1, Ordering::Relaxed);
+        let _ = self.first_event_unix_secs.compare_exchange(
+            0,
+            secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.last_event_unix_secs.store(secs, Ordering::Relaxed);
+    }
+
     /// Resolves once no sample of this PV is in flight. The `Notified`
     /// is registered before the count is read, and the count is
     /// `SeqCst` on both sides, so a release between the read and the
@@ -711,6 +728,7 @@ pub struct PvCountersSnapshot {
     pub events_received: u64,
     pub events_stored: u64,
     pub first_event_unix_secs: Option<i64>,
+    pub last_event_unix_secs: Option<i64>,
     pub buffer_overflow_drops: u64,
     pub timestamp_drops: u64,
     pub type_change_drops: u64,
@@ -731,11 +749,13 @@ pub struct PvCountersSnapshot {
 impl From<&PvCounters> for PvCountersSnapshot {
     fn from(c: &PvCounters) -> Self {
         let first = c.first_event_unix_secs.load(Ordering::Relaxed);
+        let last = c.last_event_unix_secs.load(Ordering::Relaxed);
         let last_disc = c.last_disconnect_unix_secs.load(Ordering::Relaxed);
         Self {
             events_received: c.events_received.load(Ordering::Relaxed),
             events_stored: c.events_stored.load(Ordering::Relaxed),
             first_event_unix_secs: if first == 0 { None } else { Some(first) },
+            last_event_unix_secs: if last == 0 { None } else { Some(last) },
             buffer_overflow_drops: c.buffer_overflow_drops.load(Ordering::Relaxed),
             timestamp_drops: c.timestamp_drops.load(Ordering::Relaxed),
             type_change_drops: c.type_change_drops.load(Ordering::Relaxed),
@@ -2081,13 +2101,7 @@ fn pva_handle_event(
 ) {
     let now = SystemTime::now();
     let first = link.sample(now);
-    if first.is_some() {
-        counters
-            .first_event_unix_secs
-            .compare_exchange(0, unix_secs(now), Ordering::Relaxed, Ordering::Relaxed)
-            .ok();
-    }
-    counters.events_received.fetch_add(1, Ordering::Relaxed);
+    counters.received(now);
 
     let Some(value) = pv_field_scalar_to_archiver(field, canonical_desc) else {
         counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
@@ -2656,16 +2670,7 @@ async fn monitor_loop(
                                 );
                                 continue;
                             }
-                            counters.events_received.fetch_add(1, Ordering::Relaxed);
-                            // CAS the first-event timestamp once. 0 sentinel
-                            // means "no event yet"; replace with now.
-                            let now_secs = unix_secs(now);
-                            let _ = counters.first_event_unix_secs.compare_exchange(
-                                0,
-                                now_secs,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
+                            counters.received(now);
                             let update = Update {
                                 sample: reading.into_sample(&extras, first, now),
                                 element_count,
