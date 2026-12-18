@@ -305,8 +305,9 @@ struct Ledger {
     applied: u64,
     /// An update left after the last loss in `losses`. A loss with none
     /// between joins the one before it, as Java's later loss overwrites
-    /// the earlier, so `losses` stays one longer than the updates in
-    /// flight at most.
+    /// the earlier; each update the write pool settles applies those
+    /// before it, so `losses` holds one more than the updates stamped
+    /// since the last one settled at most.
     followed: bool,
 }
 
@@ -359,6 +360,15 @@ impl ConnectMark {
     }
 }
 
+/// Where an update stands against the last one stored (the write pool's
+/// ordering gate, Java `isfutureorpastOrSame`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Older,
+    Same,
+    Newer,
+}
+
 impl Ledger {
     /// Apply the losses recorded before `stamp`'s update left.
     fn catch_up(&mut self, stamp: &Stamp) {
@@ -374,33 +384,41 @@ impl Ledger {
 }
 
 impl Stamp {
-    /// The value already stored came again: the PV has not processed
-    /// since, so a loss in between is not reported (Java
-    /// `resetConnectionLastLostEpochSeconds`).
-    fn resent(&self) {
-        let mut l = self.mark.lock();
-        l.catch_up(self);
-        l.lost_secs = 0;
-    }
-
-    /// The fields the update carries as it is stored (Java
+    /// Settle the update, `order` to the last stored, as Java does as it
+    /// comes: an older one changes nothing; the value already stored
+    /// came again, so the PV has not processed since and a loss in
+    /// between is not reported (Java `resetConnectionLastLostEpochSeconds`);
+    /// a newer one is stored with the fields returned (Java
     /// `addConnectionLostRegainedFields`).
-    fn take(&self) -> Option<FirstAfterConnect> {
+    fn settle(self, order: Order) -> Option<FirstAfterConnect> {
         let mut l = self.mark.lock();
-        l.catch_up(self);
-        let lost_secs = l.lost_secs;
-        if std::mem::replace(&mut l.startup, false) {
-            l.first_after_connect = false;
-            l.lost_secs = 0;
+        l.catch_up(&self);
+        match order {
+            Order::Older => None,
+            Order::Same => {
+                l.lost_secs = 0;
+                None
+            }
+            Order::Newer => l.stored(self.secs),
+        }
+    }
+}
+
+impl Ledger {
+    fn stored(&mut self, now_secs: i64) -> Option<FirstAfterConnect> {
+        let lost_secs = self.lost_secs;
+        if std::mem::replace(&mut self.startup, false) {
+            self.first_after_connect = false;
+            self.lost_secs = 0;
             return Some(FirstAfterConnect::Startup { lost_secs });
         }
-        if !std::mem::replace(&mut l.first_after_connect, false)
+        if !std::mem::replace(&mut self.first_after_connect, false)
             || lost_secs == 0
-            || lost_secs == self.secs
+            || lost_secs == now_secs
         {
             return None;
         }
-        l.lost_secs = 0;
+        self.lost_secs = 0;
         Some(FirstAfterConnect::Regained { lost_secs })
     }
 }
@@ -564,7 +582,8 @@ mod link_tests {
 
     /// The mark the first sample the write pool stores takes.
     fn stored(l: &Link) -> Option<FirstAfterConnect> {
-        l.connect.stamp(unix_secs(SystemTime::now())).take()
+        let stamp = l.connect.stamp(unix_secs(SystemTime::now()));
+        stamp.settle(Order::Newer)
     }
 
     /// Java counts a loss only while the channel runs: a link stopped for
@@ -5710,12 +5729,19 @@ async fn shard_handle_sample(
     if let Some(ref c) = pv_sample.counters {
         seed_ordering_gate(shard_idx, storage, &pv_sample.pv_name, c, append_timeout).await;
         let prev = c.ordering_last_ts_nanos.load(Ordering::Relaxed);
-        if prev != 0 && ts_nanos <= prev {
-            if ts_nanos == prev
-                && let Some(stamp) = &pv_sample.stamp
-            {
-                stamp.resent();
+        let order = match ts_nanos.cmp(&prev) {
+            _ if prev == 0 => Order::Newer,
+            std::cmp::Ordering::Less => Order::Older,
+            std::cmp::Ordering::Equal => Order::Same,
+            std::cmp::Ordering::Greater => Order::Newer,
+        };
+        if let Some(stamp) = pv_sample.stamp.take() {
+            let regained_secs = stamp.secs;
+            if let Some(first) = stamp.settle(order) {
+                attach_cnx_lost_headers(&mut pv_sample.sample, first, regained_secs);
             }
+        }
+        if order != Order::Newer {
             c.timestamp_drops.fetch_add(1, Ordering::Relaxed);
             debug!(
                 shard = shard_idx,
@@ -5725,11 +5751,6 @@ async fn shard_handle_sample(
                 "Dropping out-of-order sample"
             );
             return;
-        }
-        if let Some(stamp) = &pv_sample.stamp
-            && let Some(first) = stamp.take()
-        {
-            attach_cnx_lost_headers(&mut pv_sample.sample, first, stamp.secs);
         }
     }
 
@@ -6637,7 +6658,7 @@ mod connect_mark_tests {
         };
         let regained = |l: &Link| {
             l.sample(at(0));
-            l.connect.stamp(0).take();
+            l.connect.stamp(0).settle(Order::Newer);
             l.down(at(1));
         };
         assert_eq!(
@@ -6683,19 +6704,43 @@ mod connect_mark_tests {
         );
     }
 
+    /// An update older than the last stored still applies the losses
+    /// before it: a PV whose every update is older, connecting again and
+    /// again, keeps no backlog of them.
+    #[tokio::test]
+    async fn an_older_update_applies_the_losses_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = plain_pb(&dir);
+        let tail = PvSample::new(
+            "PV:Mark".to_string(),
+            ArchDbType::ScalarDouble,
+            ArchiverSample::new(at(100), ArchiverValue::ScalarDouble(1.0)),
+            Some(1),
+            Some(Arc::new(PvCounters::default())),
+        );
+        write(&storage, tail).await;
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        for t in 0..50 {
+            write(&storage, through(&link, at(1))).await;
+            link.down(at(2 + t));
+        }
+        write(&storage, through(&link, at(1))).await;
+        assert!(link.connect.lock().losses.is_empty());
+    }
+
     /// Losses with no update between them are one, the last (Java
     /// overwrites `connectionLastLostEpochSeconds`).
     #[test]
     fn losses_with_no_update_between_are_one() {
         let mark = Arc::new(ConnectMark::new());
-        mark.stamp(0).take();
+        mark.stamp(0).settle(Order::Newer);
         for t in 1..=1000 {
             mark.lost(t);
         }
         assert_eq!(mark.lock().losses.len(), 1);
         let next = mark.stamp(2000);
         assert_eq!(
-            next.take(),
+            next.settle(Order::Newer),
             Some(FirstAfterConnect::Regained { lost_secs: 1000 })
         );
     }
@@ -6706,9 +6751,9 @@ mod connect_mark_tests {
     fn a_loss_regained_within_its_second_is_not_reported() {
         let regained_at = |secs| {
             let mark = Arc::new(ConnectMark::new());
-            mark.stamp(0).take();
+            mark.stamp(0).settle(Order::Newer);
             mark.lost(5);
-            mark.stamp(secs).take()
+            mark.stamp(secs).settle(Order::Newer)
         };
         assert_eq!(regained_at(5), None);
         assert_eq!(
@@ -6718,7 +6763,7 @@ mod connect_mark_tests {
         let mark = Arc::new(ConnectMark::new());
         mark.lost(5);
         assert_eq!(
-            mark.stamp(5).take(),
+            mark.stamp(5).settle(Order::Newer),
             Some(FirstAfterConnect::Startup { lost_secs: 5 })
         );
     }
@@ -6772,7 +6817,8 @@ mod connect_mark_tests {
     }
 
     /// Whatever the write pool's lag, each stored update carries what
-    /// Java would have given it as it came.
+    /// Java would have given it as it came, and the losses waiting are no
+    /// more than one past the updates stamped since the last settled.
     #[test]
     fn the_fields_match_java_deciding_as_each_update_comes() {
         let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
@@ -6789,18 +6835,25 @@ mod connect_mark_tests {
                 lost_secs: 0,
             };
             let mark = Arc::new(ConnectMark::new());
-            let mut queue: VecDeque<(Stamp, Fate)> = VecDeque::new();
+            let mut queue: VecDeque<(Stamp, Fate, i64)> = VecDeque::new();
             let (mut expected, mut got) = (Vec::new(), Vec::new());
-            let mut clock = 0_i64;
-            let apply = |queue: &mut VecDeque<(Stamp, Fate)>, got: &mut Vec<_>| {
-                if let Some((stamp, fate)) = queue.pop_front() {
-                    match fate {
-                        Fate::Stored => got.push(stamp.take()),
-                        Fate::Resent => stamp.resent(),
-                        Fate::Older | Fate::Dropped => {}
+            let (mut clock, mut issued, mut settled) = (0_i64, 0_i64, -1_i64);
+            let apply =
+                |queue: &mut VecDeque<(Stamp, Fate, i64)>, got: &mut Vec<_>, settled: &mut i64| {
+                    if let Some((stamp, fate, idx)) = queue.pop_front() {
+                        *settled = idx;
+                        match fate {
+                            Fate::Stored => got.push(stamp.settle(Order::Newer)),
+                            Fate::Resent => {
+                                stamp.settle(Order::Same);
+                            }
+                            Fate::Older => {
+                                stamp.settle(Order::Older);
+                            }
+                            Fate::Dropped => unreachable!("never queued"),
+                        }
                     }
-                }
-            };
+                };
             for _ in 0..next(40) {
                 clock += next(3) as i64;
                 if next(3) == 0 {
@@ -6816,15 +6869,17 @@ mod connect_mark_tests {
                     }
                     let stamp = mark.stamp(clock);
                     if !matches!(fate, Fate::Dropped) {
-                        queue.push_back((stamp, fate));
+                        queue.push_back((stamp, fate, issued));
                     }
+                    issued += 1;
                 }
                 while next(2) == 0 {
-                    apply(&mut queue, &mut got);
+                    apply(&mut queue, &mut got, &mut settled);
                 }
+                assert!(mark.lock().losses.len() as i64 <= issued - settled);
             }
             while !queue.is_empty() {
-                apply(&mut queue, &mut got);
+                apply(&mut queue, &mut got, &mut settled);
             }
             assert_eq!(got, expected);
         }
