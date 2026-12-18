@@ -5,8 +5,11 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 
+/// How far past now a request without `to` ends.
+const DEFAULT_END_AHEAD: Duration = Duration::from_secs(3600);
+
 /// How far before `to` a request without `from` starts.
-const DEFAULT_WINDOW: Duration = Duration::from_secs(3600);
+const DEFAULT_WINDOW: Duration = Duration::from_secs(24 * 3600);
 
 /// An instant written as Java's `Instant.parse` (`ISO_INSTANT`) reads it:
 /// `2011-02-02T08:00:00.000Z`; seconds required, up to nine fraction
@@ -60,14 +63,15 @@ pub fn instant_or(s: Option<&str>, default: SystemTime) -> Result<SystemTime, St
 }
 
 /// The window a getData request names, as Java's
-/// `DataRetrievalServlet.getRequestTimes` reads it (l.690-713): `to` is now
-/// when absent and `from` an hour before `to`; one that does not parse, or
-/// a `to` before `from`, is refused with the reason.
+/// `DataRetrievalServlet.getRequestTimes` reads it (l.690-713): `to` is an
+/// hour from now when absent and `from` a day before `to`; one that does
+/// not parse, or a `to` before `from`, is refused with the reason.
 pub fn request_window(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(SystemTime, SystemTime), String> {
-    let end = instant_or(to, SystemTime::now())?;
+    let now = SystemTime::now();
+    let end = instant_or(to, now.checked_add(DEFAULT_END_AHEAD).unwrap_or(now))?;
     let start = instant_or(from, end.checked_sub(DEFAULT_WINDOW).unwrap_or(end))?;
     if end < start {
         return Err(format!(
@@ -247,8 +251,11 @@ mod tests {
         );
         assert_eq!(
             request_window(None, Some(to)),
-            Ok((utc("2023-12-31T23:00:00Z"), utc(to)))
+            Ok((utc("2023-12-31T00:00:00Z"), utc(to)))
         );
+        let soon = SystemTime::now() + Duration::from_secs(60);
+        let soon = chrono::DateTime::<chrono::Utc>::from(soon).to_rfc3339();
+        assert!(request_window(Some(&soon), None).is_ok());
         assert!(request_window(Some("noon"), None).is_err());
         assert!(request_window(None, Some("noon")).is_err());
     }

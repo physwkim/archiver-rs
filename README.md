@@ -578,8 +578,8 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `pv` | yes | PV name, optionally with post-processor: `mean_600(PV:Name)` |
-| `from` | no | Start time in ISO 8601 (default: 1 hour ago) |
-| `to` | no | End time in ISO 8601 (default: now) |
+| `from` | no | Start time in ISO 8601 (default: a day before `to`) |
+| `to` | no | End time in ISO 8601 (default: an hour from now) |
 | `limit` | no | Maximum number of samples to return |
 
 ### Management
