@@ -1177,6 +1177,8 @@ async fn test_rename_pv_after_pause_creates_destination() {
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["from"], "SIM:Cosine");
     assert_eq!(body["to"], "SIM:CosineRenamed");
+    assert!(body["partitions_copied"].is_u64(), "{body}");
+    assert!(body.get("files_moved").is_none(), "{body}");
 
     // Both should exist and be paused.
     let src = registry.get_pv("SIM:Cosine").unwrap().unwrap();

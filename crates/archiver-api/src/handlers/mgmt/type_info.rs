@@ -538,7 +538,7 @@ pub async fn rename_pv(
         "status": "ok",
         "from": q.pv,
         "to": q.newname,
-        "files_moved": copied,
+        "partitions_copied": copied,
     }))
     .into_response()
 }
