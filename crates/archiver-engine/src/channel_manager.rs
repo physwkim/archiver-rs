@@ -2026,6 +2026,8 @@ impl ChannelManager {
         let extras_for_loop = extras.clone();
         let counters_for_loop = counters.clone();
         let registry_for_loop = self.registry.clone();
+        let slot =
+            self.spawn_overflow_drain(&pv_tasks, &pv_name, dbr_type, &link, &counters, &token);
 
         let drift = self.server_ioc_drift_secs;
         self.spawn_pv_task(&pv_tasks, async move {
@@ -2035,6 +2037,7 @@ impl ChannelManager {
                 element_count,
                 channel,
                 tx,
+                slot,
                 token,
                 link_for_loop,
                 registry_for_loop,
@@ -2094,31 +2097,8 @@ impl ChannelManager {
         let counters_for_loop = counters.clone();
         let drift = self.server_ioc_drift_secs;
 
-        let slot = OverflowSlot::new();
-        let release_due = {
-            let (link, pv_name, tx, slot, counters) = (
-                link.clone(),
-                pv_name.clone(),
-                tx.clone(),
-                slot.clone(),
-                counters.clone(),
-            );
-            move || {
-                link.due(|update| {
-                    offer_pva_update(update, &pv_name, dbr_type, &tx, &slot, &counters)
-                });
-            }
-        };
-        self.spawn_pv_task(
-            &pv_tasks,
-            drain_overflow_slot(
-                slot.clone(),
-                tx.clone(),
-                token.clone(),
-                link.scan_ticks(),
-                release_due,
-            ),
-        );
+        let slot =
+            self.spawn_overflow_drain(&pv_tasks, &pv_name, dbr_type, &link, &counters, &token);
         let pv_name_loop = pv_name.clone();
         let archive_fields_loop = record.archive_fields.clone();
         let extras_for_loop = extras.clone();
@@ -2253,6 +2233,44 @@ impl ChannelManager {
 
     /// Replace a running PVA PV's generation with one built from its
     /// registry record.
+    /// The slot `pv_name`'s producer offers its samples to, with the task
+    /// that queues what it parks and releases a scanned PV's held update.
+    fn spawn_overflow_drain(
+        &self,
+        pv_tasks: &TaskTracker,
+        pv_name: &str,
+        dbr_type: ArchDbType,
+        link: &Arc<Link>,
+        counters: &Arc<PvCounters>,
+        cancel: &CancellationToken,
+    ) -> Arc<OverflowSlot> {
+        let slot = OverflowSlot::new();
+        let tx = self.sample_tx.clone();
+        let release_due = {
+            let (link, pv_name, tx, slot, counters) = (
+                link.clone(),
+                pv_name.to_string(),
+                tx.clone(),
+                slot.clone(),
+                counters.clone(),
+            );
+            move || {
+                link.due(|update| offer_update(update, &pv_name, dbr_type, &tx, &slot, &counters));
+            }
+        };
+        self.spawn_pv_task(
+            pv_tasks,
+            drain_overflow_slot(
+                slot.clone(),
+                tx,
+                cancel.clone(),
+                link.scan_ticks(),
+                release_due,
+            ),
+        );
+        slot
+    }
+
     async fn resubscribe_pva(&self, pv_name: &str) -> anyhow::Result<()> {
         let _g = self.lock_op(pv_name).await?;
         // Read before the old generation stops: past that point only a
@@ -2765,7 +2783,7 @@ fn pva_handle_event(
         element_count: elem_count,
     };
     link.admit(update, first, |update| {
-        offer_pva_update(update, pv_name, dbr_type, tx, slot, counters)
+        let _ = offer_update(update, pv_name, dbr_type, tx, slot, counters);
     });
 }
 
@@ -2791,31 +2809,32 @@ fn of_archived_type(
     false
 }
 
-/// This runs on the epics-rs reactor task and cannot wait for queue
-/// space. A sample the queue will not take is parked for
-/// `drain_overflow_slot`; only the parked sample it replaces is lost. A
-/// closed channel means the write pool is gone (shutdown).
-fn offer_pva_update(
+/// Offer an update to the write queue through the PV's [`OverflowSlot`],
+/// without waiting; only the parked sample it replaces is lost. A closed
+/// channel means the write pool is gone (shutdown).
+fn offer_update(
     update: Admitted,
     pv_name: &str,
     dbr_type: ArchDbType,
     tx: &mpsc::Sender<PvSample>,
     slot: &OverflowSlot,
     counters: &Arc<PvCounters>,
-) {
+) -> Result<(), WriteQueueClosed> {
     match slot.offer(tx, update.into_pv_sample(pv_name, dbr_type, counters)) {
-        Offered::Kept => {}
+        Offered::Kept => Ok(()),
         Offered::Replaced => {
             counters
                 .buffer_overflow_drops
                 .fetch_add(1, Ordering::Relaxed);
             debug!(
                 pv = pv_name,
-                "write channel full; older parked PVA sample dropped"
+                "write channel full; older parked sample dropped"
             );
+            Ok(())
         }
         Offered::Closed => {
-            debug!(pv = pv_name, "write channel closed; PVA sample dropped");
+            debug!(pv = pv_name, "write channel closed; sample dropped");
+            Err(WriteQueueClosed)
         }
     }
 }
@@ -3160,6 +3179,7 @@ async fn monitor_loop(
     element_count: i32,
     channel: CaChannel,
     tx: mpsc::Sender<PvSample>,
+    slot: Arc<OverflowSlot>,
     cancel_token: CancellationToken,
     link: Arc<Link>,
     registry: Arc<PvRegistry>,
@@ -3261,18 +3281,9 @@ async fn monitor_loop(
         debug!(pv = pv_name, "Monitor subscription active");
 
         // Receive values with cancellation.
-        let mut scan_ticks = link.scan_ticks();
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => return,
-                _ = scan_tick(&mut scan_ticks) => {
-                    if let Some(update) = link.due(|update| update) {
-                        let pv_sample = update.into_pv_sample(&pv_name, dbr_type, &counters);
-                        if send_with_backpressure(&tx, pv_sample).await.is_err() {
-                            return;
-                        }
-                    }
-                }
                 result = monitor.recv() => {
                     match result {
                         Some(Ok(snapshot)) => {
@@ -3307,12 +3318,11 @@ async fn monitor_loop(
                                 sample: reading.into_sample(&extras),
                                 element_count,
                             };
-                            let Some(update) = link.admit(update, first, |u| u) else {
-                                continue;
-                            };
-                            let pv_sample = update.into_pv_sample(&pv_name, dbr_type, &counters);
-                            if send_with_backpressure(&tx, pv_sample).await.is_err() {
-                                return; // Write loop shut down
+                            let offered = link.admit(update, first, |update| {
+                                offer_update(update, &pv_name, dbr_type, &tx, &slot, &counters)
+                            });
+                            if let Some(Err(WriteQueueClosed)) = offered {
+                                return;
                             }
                         }
                         Some(Err(CaError::Disconnected)) | None => break,
@@ -3426,44 +3436,19 @@ mod ticker_tests {
     }
 }
 
-/// Send a sample, applying backpressure when the bounded channel is
-/// full. Tries non-blocking first; on a full channel it falls back to
-/// a blocking `send().await`, so the producer stalls until the writer
-/// drains space — the sample is delivered, NOT dropped.
-///
-/// The saturation event is surfaced as
-/// `archiver_write_channel_backpressure_stalls_total` so operators can
-/// see the writer falling behind. It MUST NOT touch
-/// `buffer_overflow_drops`: that counter means *dropped* samples, and
-/// counting a delivered-after-stall sample as a drop was a dual
-/// meaning that inflated the dropped-events report with samples that
-/// were never lost.
-async fn send_with_backpressure(
-    tx: &mpsc::Sender<PvSample>,
-    pv_sample: PvSample,
-) -> Result<(), WriteQueueClosed> {
-    match tx.try_send(pv_sample) {
-        Ok(()) => Ok(()),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(pv_sample)) => {
-            metrics::counter!("archiver_write_channel_backpressure_stalls_total").increment(1);
-            // Backpressure: await until the writer drains space. The
-            // sample is delivered, not dropped — so no drop counter.
-            tx.send(pv_sample).await.map_err(|_| WriteQueueClosed)
-        }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(WriteQueueClosed),
-    }
-}
-
 /// The write pool is gone; the sample it refused is dropped with the
 /// producer, which has nothing left to deliver to.
 struct WriteQueueClosed;
 
-/// The newest PVA sample the write queue would not take. The PVA
-/// monitor callback runs on the pvAccess reactor task and cannot wait
-/// for queue space the way the CA producer does, so it parks the
-/// sample here and [`drain_overflow_slot`] delivers it once the queue
-/// drains; a newer sample replaces the parked one, and the replaced
-/// sample is the one lost to overflow. This is the CA client's own
+/// The newest sample of a PV the write queue would not take. A producer
+/// never waits for queue space: the PVA callback runs on the pvAccess
+/// reactor task, and a CA producer that waited would read its channel's
+/// disconnect only once the queue drained, too late to time the loss and
+/// after the updates it then drops to subscribe again (Java's channel
+/// does not wait on its buffer either). So it parks the sample here and
+/// [`drain_overflow_slot`] delivers it once the queue drains; a newer
+/// sample replaces the parked one, and the replaced sample is the one
+/// lost to overflow. This is the CA client's own
 /// overflow rule (`CoalesceSlot`, after `dbEvent.c`'s replace-last):
 /// a PV that changes once during a write stall still has its new
 /// value archived, instead of the change being lost until the next
@@ -3563,8 +3548,7 @@ async fn deliver_parked(
     Ok(())
 }
 
-/// Deliver parked samples with backpressure, as the CA producer does
-/// for its own, and on each of `scan_ticks` call `release_due` to offer a
+/// Deliver parked samples, waiting for queue space, and on each of `scan_ticks` call `release_due` to offer a
 /// scanned PV's held update; both in this task, so no offer comes after
 /// the final pass. Ends when the write pool is gone or, after a final
 /// pass over the slot, on cancel.
@@ -3587,6 +3571,99 @@ async fn drain_overflow_slot(
             _ = slot.ready.notified() => {}
             _ = scan_tick(&mut scan_ticks) => release_due(),
         }
+    }
+}
+
+#[cfg(test)]
+mod ca_producer_tests {
+    use super::*;
+    use epics_rs::base::server::pv::ProcessVariable;
+    use epics_rs::ca::server::CaServer;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    fn loopback_env() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for (name, value) in [
+                ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
+                ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+                ("EPICS_CA_NAME_SERVERS", ""),
+                ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+                ("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1"),
+                ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+            ] {
+                // SAFETY: set once, before anything here reads the
+                // environment.
+                unsafe { std::env::set_var(name, value) };
+            }
+        });
+    }
+
+    /// A CA producer whose write queue is full still sees its channel's
+    /// loss when it happens: it parks its updates instead of waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_write_queue_does_not_hold_back_a_loss() {
+        const PV: &str = "CA:PRODUCER:FULL";
+        loopback_env();
+        let server = CaServer::builder().port(0).build().await.unwrap();
+        let port = server.udp_port();
+        let db = server.database().clone();
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        db.add_simple_pv(ProcessVariable::new(PV, EpicsValue::Double(1.0)))
+            .unwrap();
+        let client = CaClient::new().await.unwrap();
+        client.set_address_list(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+
+        let (tx, _queue) = mpsc::channel(1);
+        let filler = ArchiverSample::new(SystemTime::now(), ArchiverValue::ScalarDouble(0.0));
+        let filler = PvSample::new(
+            "FILLER".into(),
+            ArchDbType::ScalarDouble,
+            filler,
+            None,
+            None,
+        );
+        tx.try_send(filler).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
+        let counters = Arc::new(PvCounters::default());
+        let link = Arc::new(Link::new(counters.clone(), None));
+        let cancel = CancellationToken::new();
+        let producer = tokio::spawn(monitor_loop(
+            PV.to_string(),
+            ArchDbType::ScalarDouble,
+            1,
+            client.create_channel(PV),
+            tx,
+            OverflowSlot::new(),
+            cancel.clone(),
+            link,
+            registry,
+            Arc::new(DashMap::new()),
+            counters.clone(),
+            30 * 60,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while counters.events_received.load(Ordering::Relaxed) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "no update came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        db.remove_simple_pv(PV).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while counters.disconnect_count.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the loss waited for the queue"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        cancel.cancel();
+        producer.await.unwrap();
+        server_task.abort();
     }
 }
 

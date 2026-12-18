@@ -637,7 +637,7 @@ Writes ──> [STS] ──ETL──> [MTS] ──ETL──> [LTS]
 
 Unlike the Java archiver, which relies on JVM garbage collection and can exhibit unbounded heap growth, the Rust archiver uses bounded data structures with explicit resource management:
 
-- **Bounded sample channel** — EPICS monitor/scan producers write into a fixed-capacity channel (500K entries, ~100 MB max). When the channel is full, producers backpressure naturally instead of accumulating unbounded queues. This prevents memory exhaustion if the storage writer is temporarily slow.
+- **Bounded sample channel** — EPICS monitor/scan producers write into a fixed-capacity channel (500K entries, ~100 MB max). When the channel is full, each PV parks its newest sample until there is room, and a newer one replaces it (counted as an overflow drop), so neither memory nor the PV's connection handling waits on a slow storage writer.
 - **PV routing cache cleanup** — the cluster PV routing cache (`DashMap`) runs a background cleanup task every 5 minutes, removing expired entries that are no longer being queried.
 - **Rate limiter cleanup** — per-IP token buckets are pruned every 60 seconds, removing entries inactive for more than 5 minutes.
 - **Scoped file handles** — storage read/write operations open files within function scope and release them on completion.
