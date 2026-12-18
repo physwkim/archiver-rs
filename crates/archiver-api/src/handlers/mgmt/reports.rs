@@ -98,18 +98,18 @@ pub async fn get_silent_pvs_report(
         .collect();
     pvs.sort_by(|(a, x), (b, y)| x.cmp(y).then_with(|| a.cmp(b)));
     pvs.truncate(q.limit.unwrap_or(usize::MAX));
-    let instance = state.cluster.as_ref().map(|c| c.identity().name);
+    let instance = state
+        .cluster
+        .as_ref()
+        .map_or_else(|| "standalone".to_string(), |c| c.identity().name);
     let entries: Vec<serde_json::Value> = pvs
         .into_iter()
         .map(|(pv, last)| {
-            let mut entry = serde_json::json!({
+            serde_json::json!({
                 "pvName": pv,
                 "lastKnownEvent": java_human_time(last),
-            });
-            if let Some(instance) = &instance {
-                entry["instance"] = serde_json::Value::from(instance.as_str());
-            }
-            entry
+                "instance": instance,
+            })
         })
         .collect();
     axum::Json(entries)

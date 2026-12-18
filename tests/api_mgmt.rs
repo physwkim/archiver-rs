@@ -325,14 +325,14 @@ async fn test_get_silent_pvs_report() {
     assert_eq!(
         report("/mgmt/bpl/getSilentPVsReport").await,
         serde_json::json!([
-            {"pvName": "PV:Quiet", "lastKnownEvent": "Never"},
-            {"pvName": "PV:Old", "lastKnownEvent": "Nov/14/2023 22:13:20 UTC"},
-            {"pvName": "PV:Recent", "lastKnownEvent": "Nov/14/2023 22:15:00 UTC"},
+            {"pvName": "PV:Quiet", "lastKnownEvent": "Never", "instance": "standalone"},
+            {"pvName": "PV:Old", "lastKnownEvent": "Nov/14/2023 22:13:20 UTC", "instance": "standalone"},
+            {"pvName": "PV:Recent", "lastKnownEvent": "Nov/14/2023 22:15:00 UTC", "instance": "standalone"},
         ])
     );
     assert_eq!(
         report("/mgmt/bpl/getSilentPVsReport?limit=1").await,
-        serde_json::json!([{"pvName": "PV:Quiet", "lastKnownEvent": "Never"}])
+        serde_json::json!([{"pvName": "PV:Quiet", "lastKnownEvent": "Never", "instance": "standalone"}])
     );
 }
 
