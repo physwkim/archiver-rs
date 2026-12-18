@@ -4,9 +4,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::etl::decimation::bin_of;
 use crate::storage::traits::{EventStream, PostProcessor};
-use crate::types::{ArchDbType, ArchiverSample, ArchiverValue, EventStreamDesc};
+use crate::types::{ArchDbType, ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stat {
@@ -113,15 +112,22 @@ struct BinValue {
     connection_changed: bool,
 }
 
+/// Java's `epochSeconds / intervalSecs`: the bin before the epoch's
+/// first is -1.
+fn bin_of(ts: SystemTime, interval: u64) -> i64 {
+    let (secs, _) = epoch_parts(ts).unwrap_or_default();
+    secs / interval as i64
+}
+
 struct Bin {
-    num: u64,
+    num: i64,
     collector: Collector,
     severity: i32,
     connection_changed: bool,
 }
 
 impl Bin {
-    fn new(num: u64) -> Self {
+    fn new(num: i64) -> Self {
         Self {
             num,
             collector: Collector::default(),
@@ -138,16 +144,16 @@ struct SummaryStream {
     interval: u64,
     start: SystemTime,
     end: SystemTime,
-    first_bin: u64,
-    last_bin: u64,
+    first_bin: i64,
+    last_bin: i64,
     last_in: Option<SystemTime>,
     /// The latest sample before `start`, until a sample at or after it
     /// places it.
     prior: Option<ArchiverSample>,
     open: Option<Bin>,
     /// A closed bin, sent once the empty bins before it are.
-    ready: Option<(u64, BinValue)>,
-    sent: Option<(u64, BinValue)>,
+    ready: Option<(i64, BinValue)>,
+    sent: Option<(i64, BinValue)>,
     read_all: bool,
 }
 
@@ -188,7 +194,7 @@ impl SummaryStream {
     /// `switchToNewBin` then `addEvent`).
     fn place_prior(&mut self) -> anyhow::Result<()> {
         if let Some(prior) = self.prior.take() {
-            let mut bin = Bin::new(self.first_bin.saturating_sub(1));
+            let mut bin = Bin::new(self.first_bin - 1);
             bin.collector.add(&prior.value, self.stat)?;
             self.open = Some(bin);
         }
@@ -242,10 +248,14 @@ impl SummaryStream {
 
     /// Bin `num` stamped at its middle, half a second past a whole one for
     /// an odd interval (SummaryStatsCollectorEventStream.java:97, 131).
-    fn stamp(&self, (num, bin): &(u64, BinValue)) -> ArchiverSample {
-        let middle = Duration::from_millis((2 * num + 1) * self.interval * 500);
-        let mut sample =
-            ArchiverSample::new(UNIX_EPOCH + middle, ArchiverValue::ScalarDouble(bin.value));
+    fn stamp(&self, (num, bin): &(i64, BinValue)) -> ArchiverSample {
+        let millis = (2 * i128::from(*num) + 1) * i128::from(self.interval) * 500;
+        let middle = Duration::from_millis(millis.unsigned_abs() as u64);
+        let at = match millis < 0 {
+            true => UNIX_EPOCH - middle,
+            false => UNIX_EPOCH + middle,
+        };
+        let mut sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(bin.value));
         sample.severity = bin.severity;
         if bin.connection_changed {
             sample
@@ -557,6 +567,30 @@ mod tests {
             bins(Stat::Mean, 60, (41, 99), vec![sample(10, 1.0)]),
             [(10.0, 1.0), (70.0, 1.0)]
         );
+    }
+
+    /// A window starting in bin 0 still keeps the prior sample to bin
+    /// -1, stamped before the epoch, as Java's `firstBin - 1`.
+    #[test]
+    fn the_prior_sample_of_bin_zero_goes_in_bin_minus_one() {
+        const INTERVAL: u64 = 2_000_000_000;
+        let pp = Summary::new(Stat::Mean, INTERVAL, at(T0 + 5), at(T0 + 100));
+        let mut stream = pp.process(Box::new(VecStream {
+            desc: EventStreamDesc {
+                pv_name: "TEST".to_string(),
+                db_type: ArchDbType::ScalarDouble,
+                year: 2023,
+                element_count: Some(1),
+                headers: Vec::new(),
+            },
+            items: vec![sample(0, 1.0), sample(10, 3.0)].into_iter(),
+        }));
+        let mut out = Vec::new();
+        while let Some(s) = stream.next_event().unwrap() {
+            out.push((s.timestamp, s.value.as_f64().unwrap()));
+        }
+        let half = Duration::from_secs(INTERVAL / 2);
+        assert_eq!(out, [(UNIX_EPOCH - half, 1.0), (UNIX_EPOCH + half, 3.0)]);
     }
 
     /// A bin sends its greatest severity and whether a sample in it
