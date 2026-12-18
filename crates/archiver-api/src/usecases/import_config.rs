@@ -63,7 +63,7 @@ pub async fn import_config(
             dbr_type,
             &sample_mode,
             r.element_count,
-            if start { PvStatus::Paused } else { status },
+            Some(if start { PvStatus::Paused } else { status }),
             r.created_at.as_deref(),
             r.prec.as_deref(),
             r.egu.as_deref(),

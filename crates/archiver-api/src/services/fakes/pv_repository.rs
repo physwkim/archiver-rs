@@ -275,7 +275,7 @@ impl PvCommandRepository for InMemoryPvRepository {
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
-        status: PvStatus,
+        status: Option<PvStatus>,
         created_at: Option<&str>,
         prec: Option<&str>,
         egu: Option<&str>,
@@ -293,16 +293,17 @@ impl PvCommandRepository for InMemoryPvRepository {
         // is, and its committed timestamp.
         let dbr_type = dbr_type.with_element_count(element_count);
         let mut pvs = self.pvs.lock().unwrap();
-        let last_timestamp = match pvs.get(pv) {
+        let (last_timestamp, stored_status) = match pvs.get(pv) {
             Some(stored) if stored.alias_for.is_some() != alias_for.is_some() => {
                 anyhow::bail!("'{pv}': an import cannot make a PV of an alias or the reverse")
             }
             Some(stored) if stored.dbr_type != dbr_type => {
                 anyhow::bail!("'{pv}': an import cannot change its type")
             }
-            Some(stored) => stored.last_timestamp,
-            None => None,
+            Some(stored) => (stored.last_timestamp, Some(stored.status)),
+            None => (None, None),
         };
+        let status = status.or(stored_status).unwrap_or(PvStatus::Paused);
         let now = chrono::Utc::now();
         let record = PvRecord {
             pv_name: pv.to_string(),
@@ -424,7 +425,7 @@ mod tests {
                 dbr_type,
                 &SampleMode::Monitor,
                 1,
-                PvStatus::Paused,
+                Some(PvStatus::Paused),
                 None,
                 None,
                 None,

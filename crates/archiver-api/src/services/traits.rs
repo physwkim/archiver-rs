@@ -64,7 +64,7 @@ pub trait PvCommandRepository: Send + Sync {
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
-        status: PvStatus,
+        status: Option<PvStatus>,
         created_at: Option<&str>,
         prec: Option<&str>,
         egu: Option<&str>,

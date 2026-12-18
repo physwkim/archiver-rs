@@ -664,7 +664,7 @@ pub async fn receive_pv_migration(
                     dbr_type,
                     &sample_mode,
                     element_count,
-                    archiver_core::registry::PvStatus::Paused,
+                    Some(archiver_core::registry::PvStatus::Paused),
                     None,
                     prec.as_deref(),
                     egu.as_deref(),

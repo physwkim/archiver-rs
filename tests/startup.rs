@@ -30,7 +30,7 @@ fn register_paused(registry: &PvRegistry, pv: &str) {
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
-            PvStatus::Paused,
+            Some(PvStatus::Paused),
             None,
             None,
             None,

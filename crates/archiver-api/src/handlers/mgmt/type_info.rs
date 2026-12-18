@@ -317,10 +317,6 @@ pub async fn put_pv_type_info(
         )));
     }
 
-    // A new type info starts paused (PutPVTypeInfo.java:81-84, 186); an
-    // override keeps the status, which only pause/resume may change.
-    let status = existing.as_ref().map_or(PvStatus::Paused, |r| r.status);
-
     let prec = parsed
         .prec
         .clone()
@@ -354,7 +350,9 @@ pub async fn put_pv_type_info(
             dbr_type,
             &mode,
             element_count,
-            status,
+            // A new type info starts paused (PutPVTypeInfo.java:81-84, 186);
+            // an override keeps the status, which only pause/resume change.
+            None,
             parsed.created_at.as_deref(),
             prec.as_deref(),
             egu.as_deref(),
@@ -535,7 +533,7 @@ pub async fn rename_pv(
                     source.dbr_type,
                     &source.sample_mode,
                     source.element_count,
-                    PvStatus::Paused,
+                    Some(PvStatus::Paused),
                     Some(&created_at_str),
                     source.prec.as_deref(),
                     source.egu.as_deref(),

@@ -810,6 +810,8 @@ impl PvRegistry {
 
     /// Import a PV with all fields in a single SQL operation.
     /// Used during config import to atomically set status, created_at, and metadata.
+    /// With no `status`, a row already there keeps its own and a new one
+    /// starts paused.
     #[allow(clippy::too_many_arguments)]
     pub fn import_pv(
         &self,
@@ -817,7 +819,7 @@ impl PvRegistry {
         dbr_type: ArchDbType,
         sample_mode: &SampleMode,
         element_count: i32,
-        status: PvStatus,
+        status: Option<PvStatus>,
         created_at: Option<&str>,
         prec: Option<&str>,
         egu: Option<&str>,
@@ -835,10 +837,11 @@ impl PvRegistry {
             anyhow::bail!("invalid alias target: {target:?}");
         }
         // Every other-status query leaves alias rows out by this status.
+        let keep_status = status.is_none();
         let status = match (alias_for, status) {
             (Some(_), _) => PvStatus::Alias,
-            (None, PvStatus::Alias) => anyhow::bail!("'{pv_name}' is an alias of no PV"),
-            (None, status) => status,
+            (None, Some(PvStatus::Alias)) => anyhow::bail!("'{pv_name}' is an alias of no PV"),
+            (None, status) => status.unwrap_or(PvStatus::Paused),
         };
         let dbr_type = dbr_type.with_element_count(element_count);
         let conn = self.lock_conn()?;
@@ -895,7 +898,7 @@ impl PvRegistry {
                  dbr_type = excluded.dbr_type,
                  sample_mode = excluded.sample_mode,
                  sample_period = excluded.sample_period,
-                 status = excluded.status,
+                 status = CASE WHEN ?15 THEN pv_info.status ELSE excluded.status END,
                  element_count = excluded.element_count,
                  created_at = excluded.created_at,
                  updated_at = excluded.updated_at,
@@ -920,6 +923,7 @@ impl PvRegistry {
                 archive_fields_json,
                 policy_name,
                 protocol.as_str(),
+                keep_status,
             ],
         )?;
         Ok(())
@@ -1372,7 +1376,7 @@ mod tests {
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
-                PvStatus::Active,
+                Some(PvStatus::Active),
                 None,
                 None,
                 None,
@@ -1436,7 +1440,7 @@ mod tests {
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
-                status,
+                Some(status),
                 None,
                 None,
                 None,
@@ -1494,7 +1498,7 @@ mod tests {
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
-                PvStatus::Paused,
+                Some(PvStatus::Paused),
                 None,
                 None,
                 None,
@@ -1833,6 +1837,40 @@ mod tests {
         assert!(r.policy_name.is_none());
     }
 
+    /// An import with no status leaves an existing row's own and starts
+    /// a new row paused; one with a status sets it.
+    #[test]
+    fn an_import_without_a_status_keeps_the_rows() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let import = |pv: &str, status: Option<PvStatus>| {
+            reg.import_pv(
+                pv,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                status,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+            .unwrap();
+            reg.get_pv(pv).unwrap().unwrap().status
+        };
+        reg.register_pv("PV:Kept", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let registered = reg.get_pv("PV:Kept").unwrap().unwrap().status;
+        assert_eq!(import("PV:Kept", None), registered);
+        assert_eq!(import("PV:New", None), PvStatus::Paused);
+        assert_eq!(
+            import("PV:Kept", Some(PvStatus::Inactive)),
+            PvStatus::Inactive
+        );
+    }
+
     #[test]
     fn test_import_pv_with_alias_and_fields() {
         let reg = PvRegistry::in_memory().unwrap();
@@ -1842,7 +1880,7 @@ mod tests {
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
-            PvStatus::Active,
+            Some(PvStatus::Active),
             None,
             Some("3"),
             Some("mA"),
@@ -1882,7 +1920,7 @@ mod tests {
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
-            PvStatus::Paused,
+            Some(PvStatus::Paused),
             None,
             Some("0"),
             None,
@@ -1920,7 +1958,7 @@ mod tests {
                 dbr_type,
                 &SampleMode::Monitor,
                 element_count,
-                PvStatus::Paused,
+                Some(PvStatus::Paused),
                 None,
                 None,
                 None,
@@ -2168,7 +2206,7 @@ mod tests {
             ArchDbType::ScalarInt,
             &SampleMode::Monitor,
             5,
-            PvStatus::Active,
+            Some(PvStatus::Active),
             None,
             None,
             None,
