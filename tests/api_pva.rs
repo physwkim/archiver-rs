@@ -54,7 +54,7 @@ async fn pva_rpc_get_data_end_to_end() {
 
     // ── PVA server ──
     let pv_query = Arc::new(RegistryRepository::new(registry.clone()));
-    let source = build_archiver_pva_source(storage.clone(), pv_query.clone(), None);
+    let source = build_archiver_pva_source(storage.clone(), pv_query.clone(), None, None);
     let server = PvaServer::isolated(source).expect("isolated PVA server starts");
 
     // ── Client built against the isolated server ──

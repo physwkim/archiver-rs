@@ -401,7 +401,7 @@ impl EventStream for OutsideGaps {
 
 /// `name` split into its PV and a field other than VAL, by Java's
 /// `PVNames.channelNamePattern`.
-fn field_of(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn field_of(name: &str) -> Option<(&str, &str)> {
     let (pv, field) = name.split_once('.')?;
     let mut chars = field.chars();
     let starts = chars

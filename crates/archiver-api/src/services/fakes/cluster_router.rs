@@ -13,6 +13,11 @@ pub struct FakeClusterRouter {
     identity: ApplianceIdentityDto,
     peers: Vec<PeerDto>,
     peer_pvs: HashMap<String, ResolvedPeerDto>,
+    /// The body every retrieval proxied to a peer answers with; an empty
+    /// JSON list when unset.
+    retrieval_answer: Option<Bytes>,
+    /// Each retrieval proxied, as `<peer url>/<path>?<query>`.
+    retrievals: std::sync::Mutex<Vec<String>>,
 }
 
 impl FakeClusterRouter {
@@ -21,12 +26,23 @@ impl FakeClusterRouter {
             identity,
             peers,
             peer_pvs: HashMap::new(),
+            retrieval_answer: None,
+            retrievals: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub fn with_pv_routing(mut self, pv: &str, resolved: ResolvedPeerDto) -> Self {
         self.peer_pvs.insert(pv.to_string(), resolved);
         self
+    }
+
+    pub fn with_retrieval_answer(mut self, body: impl Into<Bytes>) -> Self {
+        self.retrieval_answer = Some(body.into());
+        self
+    }
+
+    pub fn retrievals(&self) -> Vec<String> {
+        self.retrievals.lock().unwrap().clone()
     }
 }
 
@@ -141,11 +157,18 @@ impl ClusterRouter for FakeClusterRouter {
 
     async fn proxy_retrieval(
         &self,
-        _peer_retrieval_url: &str,
-        _path: &str,
-        _query_string: &str,
+        peer_retrieval_url: &str,
+        path: &str,
+        query_string: &str,
     ) -> anyhow::Result<Response> {
-        Ok(axum::Json(serde_json::json!([])).into_response())
+        self.retrievals
+            .lock()
+            .unwrap()
+            .push(format!("{peer_retrieval_url}/{path}?{query_string}"));
+        Ok(match &self.retrieval_answer {
+            Some(body) => body.clone().into_response(),
+            None => axum::Json(serde_json::json!([])).into_response(),
+        })
     }
 
     async fn proxy_data_at_time(
