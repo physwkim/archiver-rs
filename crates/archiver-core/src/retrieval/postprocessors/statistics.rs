@@ -87,28 +87,17 @@ impl PostProcessor for Summary {
         let mut desc = input.description().clone();
         desc.db_type = ArchDbType::ScalarDouble;
         Box::new(SummaryStream {
-            input,
             desc,
-            stat: self.stat,
-            interval: self.interval_secs,
-            start: self.start,
-            end: self.end,
-            first_bin: bin_of(self.start, self.interval_secs),
-            last_bin: bin_of(self.end, self.interval_secs),
-            last_in: None,
-            prior: None,
-            open: None,
-            ready: None,
-            sent: None,
-            read_all: false,
+            admitted: Admitted::new(input, self.start, self.end),
+            bins: Bins::new(self),
         })
     }
 }
 
-/// Java's `optimized_N` (Optimized.java:118-124): the raw samples when
-/// the window holds `points` or fewer, else the mean of the window cut in
-/// `points` bins. Java's bins carry mean, std, min, max and count; these
-/// carry the mean alone.
+/// Java's `optimized_N` (Optimized.java:118-124): the samples a mean's
+/// bins take, raw, when they are `points` or fewer, else the mean of the
+/// window cut in `points` bins. Java's bins carry mean, std, min, max and
+/// count; these carry the mean alone.
 pub struct Optimized {
     points: u64,
     start: SystemTime,
@@ -131,51 +120,144 @@ impl PostProcessor for Optimized {
         range.as_secs().checked_div(self.points).unwrap_or(1).max(1)
     }
 
-    fn process(&self, mut input: Box<dyn EventStream>) -> Box<dyn EventStream> {
-        let mut head = std::collections::VecDeque::new();
-        let mut error = None;
-        let mut ended = false;
-        while head.len() as u64 <= self.points {
-            match input.next_event() {
-                Ok(Some(sample)) => head.push_back(sample),
-                Ok(None) => {
-                    ended = true;
-                    break;
-                }
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
-            }
-        }
-        let read = Box::new(Prefetched { head, error, input });
-        if ended {
-            return read;
-        }
-        Summary::new(Stat::Mean, self.interval_secs(), self.start, self.end).process(read)
+    fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
+        let mean = Summary::new(Stat::Mean, self.interval_secs(), self.start, self.end);
+        Box::new(OptimizedStream {
+            // The answer's type is known only once the window is read;
+            // each sample carries its own.
+            desc: input.description().clone(),
+            admitted: Admitted::new(input, self.start, self.end),
+            points: self.points,
+            bins: Bins::new(&mean),
+            binned: None,
+        })
     }
 }
 
-/// `input` after the samples, or the error, read from it ahead.
-struct Prefetched {
-    head: std::collections::VecDeque<ArchiverSample>,
-    error: Option<anyhow::Error>,
-    input: Box<dyn EventStream>,
+struct OptimizedStream {
+    desc: EventStreamDesc,
+    admitted: Admitted,
+    points: u64,
+    bins: Bins,
+    /// Whether the bins took more than `points` samples, once the first
+    /// sample asked for has read that far.
+    binned: Option<bool>,
 }
 
-impl EventStream for Prefetched {
+impl EventStream for OptimizedStream {
     fn description(&self) -> &EventStreamDesc {
-        self.input.description()
+        &self.desc
     }
 
     fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
-        if let Some(sample) = self.head.pop_front() {
-            return Ok(Some(sample));
+        let binned = match self.binned {
+            Some(binned) => binned,
+            None => *self.binned.insert(self.admitted.more_than(self.points)?),
+        };
+        match binned {
+            true => self.bins.next(&mut self.admitted),
+            false => Ok(self.admitted.next()?.map(|admit| admit.sample)),
         }
-        match self.error.take() {
-            Some(e) => Err(e),
-            None => self.input.next_event(),
+    }
+}
+
+/// The samples Java's summary post-processors put in bins, read from
+/// `input` (SummaryStatsPostProcessor.java:166-245): each later than the
+/// last, as ETL copies before it deletes, so two stores can send one;
+/// the latest before `start`, unless one falls on `start`; those from
+/// `start` up to `end`.
+struct Admitted {
+    input: Box<dyn EventStream>,
+    start: SystemTime,
+    end: SystemTime,
+    last_in: Option<SystemTime>,
+    /// The latest sample before `start`, until a sample at or after it
+    /// places it.
+    prior: Option<ArchiverSample>,
+    ahead: std::collections::VecDeque<Admit>,
+    read_all: bool,
+}
+
+/// A sample put in a bin, with the number every collector reads of it.
+struct Admit {
+    sample: ArchiverSample,
+    number: f64,
+    /// The latest sample before `start`, alone in the bin before its.
+    prior: bool,
+}
+
+impl Admitted {
+    fn new(input: Box<dyn EventStream>, start: SystemTime, end: SystemTime) -> Self {
+        Self {
+            input,
+            start,
+            end,
+            last_in: None,
+            prior: None,
+            ahead: std::collections::VecDeque::new(),
+            read_all: false,
         }
+    }
+
+    fn next(&mut self) -> anyhow::Result<Option<Admit>> {
+        if self.ahead.is_empty() {
+            self.read()?;
+        }
+        Ok(self.ahead.pop_front())
+    }
+
+    /// Whether more than `n` samples are put in bins, read ahead.
+    fn more_than(&mut self, n: u64) -> anyhow::Result<bool> {
+        while self.ahead.len() as u64 <= n && !self.read_all {
+            self.read()?;
+        }
+        Ok(self.ahead.len() as u64 > n)
+    }
+
+    /// Queues what the next samples read put in bins: one, after the
+    /// prior when it places it; or, once the window is read, the prior.
+    fn read(&mut self) -> anyhow::Result<()> {
+        while !self.read_all {
+            let Some(sample) = self.input.next_event()? else {
+                self.read_all = true;
+                break;
+            };
+            if self.last_in.is_some_and(|last| sample.timestamp <= last) {
+                continue;
+            }
+            self.last_in = Some(sample.timestamp);
+            if sample.timestamp < self.start {
+                self.prior = Some(sample);
+                continue;
+            }
+            if sample.timestamp == self.start {
+                self.prior = None;
+            }
+            if sample.timestamp > self.end {
+                self.read_all = true;
+                break;
+            }
+            self.place_prior()?;
+            return self.admit(sample, false);
+        }
+        self.place_prior()
+    }
+
+    fn place_prior(&mut self) -> anyhow::Result<()> {
+        match self.prior.take() {
+            Some(prior) => self.admit(prior, true),
+            None => Ok(()),
+        }
+    }
+
+    fn admit(&mut self, sample: ArchiverSample, prior: bool) -> anyhow::Result<()> {
+        let number = number(&sample.value)?;
+        self.ahead.push_back(Admit {
+            sample,
+            number,
+            prior,
+        });
+        Ok(())
     }
 }
 
@@ -206,18 +288,27 @@ impl Bin {
 }
 
 struct SummaryStream {
-    input: Box<dyn EventStream>,
     desc: EventStreamDesc,
+    admitted: Admitted,
+    bins: Bins,
+}
+
+impl EventStream for SummaryStream {
+    fn description(&self) -> &EventStreamDesc {
+        &self.desc
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+        self.bins.next(&mut self.admitted)
+    }
+}
+
+/// A summary's bins of what it admits.
+struct Bins {
     stat: Stat,
     interval: u64,
-    start: SystemTime,
-    end: SystemTime,
     first_bin: i64,
     last_bin: i64,
-    last_in: Option<SystemTime>,
-    /// The latest sample before `start`, until a sample at or after it
-    /// places it.
-    prior: Option<ArchiverSample>,
     open: Option<Bin>,
     /// A closed bin, sent once the empty bins before it are.
     ready: Option<(i64, BinValue)>,
@@ -225,48 +316,59 @@ struct SummaryStream {
     read_all: bool,
 }
 
-impl SummaryStream {
-    fn take(&mut self, sample: ArchiverSample) -> anyhow::Result<()> {
-        // ETL copies before it deletes, so two stores can send one sample
-        // (SummaryStatsPostProcessor.java:166-181).
-        if self.last_in.is_some_and(|last| sample.timestamp <= last) {
-            return Ok(());
+impl Bins {
+    fn new(summary: &Summary) -> Self {
+        Self {
+            stat: summary.stat,
+            interval: summary.interval_secs,
+            first_bin: bin_of(summary.start, summary.interval_secs),
+            last_bin: bin_of(summary.end, summary.interval_secs),
+            open: None,
+            ready: None,
+            sent: None,
+            read_all: false,
         }
-        self.last_in = Some(sample.timestamp);
-        if sample.timestamp < self.start {
-            self.prior = Some(sample);
-            return Ok(());
+    }
+
+    fn next(&mut self, admitted: &mut Admitted) -> anyhow::Result<Option<ArchiverSample>> {
+        loop {
+            if let Some(sample) = self.emit() {
+                return Ok(Some(sample));
+            }
+            if self.read_all {
+                return Ok(None);
+            }
+            match admitted.next()? {
+                Some(admit) => self.add(admit),
+                None => {
+                    self.close();
+                    self.read_all = true;
+                }
+            }
         }
-        if sample.timestamp == self.start {
-            self.prior = None;
+    }
+
+    fn add(&mut self, admit: Admit) {
+        if admit.prior {
+            // Its severity is not kept (Java's `switchToNewBin` then
+            // `addEvent`).
+            let mut bin = Bin::new(self.first_bin - 1);
+            bin.collector.add(admit.number, self.stat);
+            self.open = Some(bin);
+            return;
         }
-        self.place_prior()?;
-        if sample.timestamp > self.end {
-            return self.finish();
-        }
+        let sample = admit.sample;
         let num = bin_of(sample.timestamp, self.interval);
         if self.open.as_ref().is_some_and(|bin| bin.num != num) {
             self.close();
         }
         let bin = self.open.get_or_insert_with(|| Bin::new(num));
-        bin.collector.add(&sample.value, self.stat)?;
+        bin.collector.add(admit.number, self.stat);
         bin.severity = bin.severity.max(sample.severity);
         bin.connection_changed |= sample
             .field_values
             .iter()
             .any(|(name, _)| name == "cnxregainedepsecs");
-        Ok(())
-    }
-
-    /// The prior sample's bin; its severity is not kept (Java's
-    /// `switchToNewBin` then `addEvent`).
-    fn place_prior(&mut self) -> anyhow::Result<()> {
-        if let Some(prior) = self.prior.take() {
-            let mut bin = Bin::new(self.first_bin - 1);
-            bin.collector.add(&prior.value, self.stat)?;
-            self.open = Some(bin);
-        }
-        Ok(())
     }
 
     fn close(&mut self) {
@@ -278,13 +380,6 @@ impl SummaryStream {
             };
             self.ready = Some((bin.num, value));
         }
-    }
-
-    fn finish(&mut self) -> anyhow::Result<()> {
-        self.place_prior()?;
-        self.close();
-        self.read_all = true;
-        Ok(())
     }
 
     /// The next bin out, if it is known yet: an empty one before the next
@@ -334,27 +429,6 @@ impl SummaryStream {
     }
 }
 
-impl EventStream for SummaryStream {
-    fn description(&self) -> &EventStreamDesc {
-        &self.desc
-    }
-
-    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
-        loop {
-            if let Some(sample) = self.emit() {
-                return Ok(Some(sample));
-            }
-            if self.read_all {
-                return Ok(None);
-            }
-            match self.input.next_event()? {
-                Some(sample) => self.take(sample)?,
-                None => self.finish()?,
-            }
-        }
-    }
-}
-
 /// A bin's values as commons-math's `SummaryStatistics` (and, for the
 /// median, `DescriptiveStatistics`) accumulates them.
 #[derive(Default)]
@@ -369,19 +443,10 @@ struct Collector {
 }
 
 impl Collector {
-    /// Adds what Java's `getSampleValue().getValue().doubleValue()` reads
-    /// of `value`; a NaN is skipped, as every collector does. A value with
-    /// no number fails the summary, as Java's `getValue` throws for it.
-    fn add(&mut self, value: &ArchiverValue, stat: Stat) -> anyhow::Result<()> {
-        let Some(x) = java_number(value) else {
-            anyhow::bail!(
-                "{} of a {:?} value: it has no number",
-                stat.name(),
-                value.db_type()
-            );
-        };
+    /// Adds `x`; a NaN is skipped, as every collector does.
+    fn add(&mut self, x: f64, stat: Stat) {
         if x.is_nan() {
-            return Ok(());
+            return;
         }
         if self.n == 0 {
             self.min = x;
@@ -400,7 +465,6 @@ impl Collector {
         if stat == Stat::Median {
             self.values.push(x);
         }
-        Ok(())
     }
 
     fn stat(&mut self, stat: Stat) -> f64 {
@@ -434,6 +498,16 @@ impl Collector {
                 lower + (pos - pos.floor()) * (upper - lower)
             }
         }
+    }
+}
+
+/// What every Java collector reads of a sample it takes,
+/// `getSampleValue().getValue().doubleValue()`. A value with no number
+/// fails the answer, as Java's `getValue` throws for it.
+fn number(value: &ArchiverValue) -> anyhow::Result<f64> {
+    match java_number(value) {
+        Some(x) => Ok(x),
+        None => anyhow::bail!("a {:?} value has no number to summarize", value.db_type()),
     }
 }
 
@@ -492,39 +566,126 @@ mod tests {
         ArchiverSample::new(at(T0 + offset), ArchiverValue::ScalarDouble(value))
     }
 
+    fn desc(db_type: ArchDbType) -> EventStreamDesc {
+        EventStreamDesc {
+            pv_name: "TEST".to_string(),
+            db_type,
+            year: 2023,
+            element_count: Some(1),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Seconds after T0, before it negative.
+    fn offset(at_time: SystemTime) -> f64 {
+        match at_time.duration_since(at(T0)) {
+            Ok(after) => after.as_secs_f64(),
+            Err(before) => -before.duration().as_secs_f64(),
+        }
+    }
+
+    /// What `optimized_{points}` over `[T0, T0 + 1000]` sends of `items`.
+    fn optimized(points: u64, items: Vec<ArchiverSample>) -> anyhow::Result<Vec<(f64, f64)>> {
+        let pp = Optimized::new(points, at(T0), at(T0 + 1000));
+        let mut stream = pp.process(Box::new(VecStream {
+            desc: desc(ArchDbType::ScalarDouble),
+            items: items.into_iter(),
+        }));
+        let mut out = Vec::new();
+        while let Some(s) = stream.next_event()? {
+            out.push((offset(s.timestamp), s.value.as_f64().unwrap()));
+        }
+        Ok(out)
+    }
+
+    fn before(secs: u64, value: f64) -> ArchiverSample {
+        ArchiverSample::new(at(T0 - secs), ArchiverValue::ScalarDouble(value))
+    }
+
     /// `optimized_N` sends a window of N samples or fewer raw, and bins
     /// one with more.
     #[test]
     fn optimized_sends_a_sparse_window_raw() {
-        let run = |points, items: Vec<ArchiverSample>| {
-            let pp = Optimized::new(points, at(T0), at(T0 + 1000));
-            let mut stream = pp.process(Box::new(VecStream {
-                desc: EventStreamDesc {
-                    pv_name: "TEST".to_string(),
-                    db_type: ArchDbType::ScalarDouble,
-                    year: 2023,
-                    element_count: Some(1),
-                    headers: Vec::new(),
-                },
-                items: items.into_iter(),
-            }));
-            let mut out = Vec::new();
-            while let Some(s) = stream.next_event().unwrap() {
-                out.push((
-                    s.timestamp.duration_since(at(T0)).unwrap().as_secs_f64(),
-                    s.value.as_f64().unwrap(),
-                ));
-            }
-            out
-        };
         let sparse = vec![sample(10, 1.0), sample(500, 2.0), sample(990, 4.0)];
         assert_eq!(
-            run(3, sparse.clone()),
+            optimized(3, sparse.clone()).unwrap(),
             [(10.0, 1.0), (500.0, 2.0), (990.0, 4.0)]
         );
         // Past N samples, 500 s bins through `end`'s: the means, at the
         // bins' middles.
-        assert_eq!(run(2, sparse), [(250.0, 1.0), (750.0, 3.0), (1250.0, 3.0)]);
+        assert_eq!(
+            optimized(2, sparse).unwrap(),
+            [(250.0, 1.0), (750.0, 3.0), (1250.0, 3.0)]
+        );
+    }
+
+    /// `optimized_N` counts, and sends raw, the samples a mean's bins take:
+    /// one of two stores' copies; the latest before the window, unless one
+    /// falls on its start; none past its end; a NaN.
+    #[test]
+    fn optimized_counts_what_the_bins_take() {
+        let twice = vec![sample(10, 1.0), sample(10, 1.0), sample(500, 2.0)];
+        assert_eq!(optimized(2, twice).unwrap(), [(10.0, 1.0), (500.0, 2.0)]);
+
+        let prior = vec![before(20, 7.0), before(5, 8.0), sample(500, 2.0)];
+        assert_eq!(
+            optimized(2, prior.clone()).unwrap(),
+            [(-5.0, 8.0), (500.0, 2.0)]
+        );
+        assert_eq!(
+            optimized(1, prior).unwrap(),
+            [(-500.0, 8.0), (500.0, 2.0), (1500.0, 2.0)]
+        );
+
+        let on_start = vec![before(5, 8.0), sample(0, 1.0), sample(500, 2.0)];
+        assert_eq!(optimized(2, on_start).unwrap(), [(0.0, 1.0), (500.0, 2.0)]);
+
+        let past_end = vec![sample(10, 1.0), sample(1010, 5.0), sample(1020, 6.0)];
+        assert_eq!(optimized(1, past_end).unwrap(), [(10.0, 1.0)]);
+
+        let nan = vec![sample(10, f64::NAN), sample(500, 2.0)];
+        assert_eq!(optimized(1, nan).unwrap(), [(500.0, 2.0), (1500.0, 2.0)]);
+    }
+
+    /// `optimized_N` of text fails, as Java's collector reads its number,
+    /// rather than sending it raw.
+    #[test]
+    fn optimized_of_text_fails() {
+        let pp = Optimized::new(10, at(T0), at(T0 + 1000));
+        let text = ArchiverSample::new(at(T0 + 1), ArchiverValue::ScalarString("on".into()));
+        let mut stream = pp.process(Box::new(VecStream {
+            desc: desc(ArchDbType::ScalarString),
+            items: vec![text].into_iter(),
+        }));
+        assert!(stream.next_event().is_err());
+    }
+
+    /// `optimized_N` reads nothing until its first sample is asked for, as
+    /// the reader's work.
+    #[test]
+    fn optimized_reads_its_window_when_first_asked() {
+        struct Counted(VecStream, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl EventStream for Counted {
+            fn description(&self) -> &EventStreamDesc {
+                self.0.description()
+            }
+            fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0.next_event()
+            }
+        }
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pp = Optimized::new(1, at(T0), at(T0 + 1000));
+        let mut stream = pp.process(Box::new(Counted(
+            VecStream {
+                desc: desc(ArchDbType::ScalarDouble),
+                items: vec![sample(10, 1.0), sample(500, 2.0)].into_iter(),
+            },
+            reads.clone(),
+        )));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(stream.next_event().unwrap().is_some());
+        assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 
     /// The bins `stat` sends for `items` over `[T0 + from, T0 + to]`, as
