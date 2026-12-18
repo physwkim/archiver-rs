@@ -2496,6 +2496,61 @@ async fn test_receive_pv_migration_is_not_failed_by_another_pvs_writer() {
     );
 }
 
+/// A receivePVMigration that fails keeps nothing of the PV, so the sender,
+/// which keeps its copy, can send it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_failed_receive_pv_migration_can_be_sent_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let app = app_over(storage.clone()).await;
+    let pv_dir = dir.path().join("MIGRATED");
+    std::fs::create_dir(&pv_dir).unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(pv_dir.join("probe"), b"").is_ok() {
+        eprintln!("skipped: root writes a mode-555 directory");
+        return;
+    }
+    let send = || {
+        let body = serde_json::json!({
+            "pvName": "MIGRATED:Again",
+            "dbrType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "samples": [bundled(1_700_000_000, 1.5)],
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/receivePVMigration")
+            .header("content-type", "application/json")
+            .header("X-Archiver-Proxied", "1")
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+
+    let failed = send().await.unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let info = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/getPVTypeInfo?pv=MIGRATED:Again"))
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::NOT_FOUND);
+
+    let again = send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+}
+
 /// A migration bundle's sample: its year and its stored bytes, in hex.
 fn bundled(secs: u64, value: f64) -> serde_json::Value {
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};

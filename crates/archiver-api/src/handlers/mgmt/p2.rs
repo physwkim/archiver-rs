@@ -657,7 +657,7 @@ pub async fn receive_pv_migration(
     // files, or an archive of it, waits until its data is all here.
     let (st, pv) = (state.clone(), pv_name.clone());
     let received = state
-        .with_pvs_held(&[&pv_name], move |_| async move {
+        .with_pvs_held(&[&pv_name], move |held| async move {
             if let Ok(Some(_)) = st.pv_query.get_pv(&pv) {
                 return Err(ApiError::Conflict(format!(
                     "'{pv}' already exists on this appliance"
@@ -680,36 +680,52 @@ pub async fn receive_pv_migration(
                 )
                 .map_err(ApiError::internal)?;
 
-            let since = st.storage.loss_epoch(&pv);
-            let mut newest: Option<std::time::SystemTime> = None;
-            for sample in &decoded {
-                let ts = sample.timestamp;
-                let meta = archiver_core::storage::traits::AppendMeta {
-                    element_count: Some(element_count),
-                    ..Default::default()
-                };
-                if let Err(e) = st
-                    .storage
-                    .append_event_with_meta(&pv, dbr_type, sample, &meta)
-                    .await
-                {
-                    tracing::error!(pv, "failed to append migrated sample: {e}");
-                    return Err(ApiError::internal(e));
+            let stored = async {
+                let since = st.storage.loss_epoch(&pv);
+                let mut newest: Option<std::time::SystemTime> = None;
+                for sample in &decoded {
+                    let ts = sample.timestamp;
+                    let meta = archiver_core::storage::traits::AppendMeta {
+                        element_count: Some(element_count),
+                        ..Default::default()
+                    };
+                    if let Err(e) = st
+                        .storage
+                        .append_event_with_meta(&pv, dbr_type, sample, &meta)
+                        .await
+                    {
+                        tracing::error!(pv, "failed to append migrated sample: {e}");
+                        return Err(ApiError::internal(e));
+                    }
+                    newest = Some(newest.map_or(ts, |n| n.max(ts)));
                 }
-                newest = Some(newest.map_or(ts, |n| n.max(ts)));
+                // The sender deletes its copy on our answer.
+                st.storage
+                    .sync_pv_durable(&pv, since)
+                    .await
+                    .map_err(|e| ApiError::internal(e.context("storing the migrated samples")))?;
+                // The migrated tail is on disk; commit it so a resume here
+                // drops the connect-time redelivery instead of storing it
+                // again.
+                if let Some(ts) = newest {
+                    st.pv_cmd
+                        .update_last_timestamp(&pv, ts)
+                        .map_err(ApiError::internal)?;
+                }
+                Ok(())
             }
-            // The sender deletes its copy on our answer.
-            st.storage
-                .sync_pv_durable(&pv, since)
-                .await
-                .map_err(|e| ApiError::internal(e.context("storing the migrated samples")))?;
-            // The migrated tail is on disk; commit it so a resume here
-            // drops the connect-time redelivery instead of storing it
-            // again.
-            if let Some(ts) = newest {
-                st.pv_cmd
-                    .update_last_timestamp(&pv, ts)
-                    .map_err(ApiError::internal)?;
+            .await;
+            // All or none: the sender keeps its copy, to send again.
+            if let Err(e) = stored {
+                return Err(match st.storage.delete_pv_data(&pv).await {
+                    Ok(_) => match st.archiver_cmd.destroy_held_pv(&held.ops, &pv).await {
+                        Ok(()) => e,
+                        Err(d) => ApiError::internal(format!("{e}; its row stays here ({d:#})")),
+                    },
+                    Err(d) => ApiError::internal(format!(
+                        "{e}; its part stays here, paused, for deletePV ({d:#})"
+                    )),
+                });
             }
             Ok(decoded.len())
         })
