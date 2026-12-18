@@ -272,6 +272,21 @@ async fn stored_arrays(s: &Stack, t0: SystemTime) -> Vec<Vec<f64>> {
     got
 }
 
+/// The stored sample of the waveform `want`.
+async fn stored_sample(s: &Stack, t0: SystemTime, want: &[f64]) -> ArchiverSample {
+    let from = t0 - Duration::from_secs(3600);
+    let to = t0 + Duration::from_secs(3600);
+    let mut stream = query_data(&*s.storage, s.pv, from, to, None)
+        .await
+        .expect("query_data");
+    while let Some(e) = stream.next_event().expect("next_event") {
+        if e.value == ArchiverValue::VectorDouble(want.to_vec()) {
+            return e;
+        }
+    }
+    panic!("{want:?} is not stored");
+}
+
 /// Poll the disk until `want` is present; panic with the counters
 /// after the deadline.
 async fn wait_on_disk(s: &Stack, t0: SystemTime, want: &[f64]) -> Vec<Vec<f64>> {
@@ -294,7 +309,7 @@ async fn wait_on_disk(s: &Stack, t0: SystemTime, want: &[f64]) -> Vec<Vec<f64>> 
 /// event redelivers the current value with the timestamp already on
 /// disk. The PV's counters, and with them the ordering gate, outlive
 /// the task, so the redelivery is dropped instead of stored a second
-/// time.
+/// time, and the next value stored is the task's startup one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_does_not_re_store_the_current_value() {
     const PV: &str = "SMOKE:CA:RESUME";
@@ -333,6 +348,13 @@ async fn resume_does_not_re_store_the_current_value() {
     let c = counters(&s.mgr, PV);
     assert_eq!(c.timestamp_drops, 1, "{c:?}");
     assert_eq!(c.storage_write_errors, 0, "{c:?}");
+    let next = stored_sample(&s, t0, &second).await;
+    assert_eq!(
+        field_value(&next, "startup").as_deref(),
+        Some("true"),
+        "{:?}",
+        next.field_values
+    );
 
     s.mgr.stop_pv(PV).await.unwrap();
     s.finish().await;
