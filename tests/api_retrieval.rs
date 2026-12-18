@@ -1138,3 +1138,38 @@ async fn get_data_waits_for_a_slow_store_without_holding_the_runtime() {
         assert!(!body.await.unwrap().unwrap().is_empty(), "{format}");
     }
 }
+
+/// A summary of a text PV sends no bins: Java's `getValue` throws for text,
+/// so a summary of it has no value, not a NaN.
+#[tokio::test]
+async fn test_get_data_summary_of_text_sends_no_bins() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    for i in 0..5 {
+        let sample = ArchiverSample::new(
+            on_day(10, 0, i),
+            ArchiverValue::ScalarString(format!("s{i}")),
+        );
+        storage
+            .append_event("T:Text", ArchDbType::ScalarString, &sample)
+            .await
+            .unwrap();
+    }
+    storage.flush_writes().await.unwrap();
+    let app = app_over(storage, "T:Text").await;
+    for pp in ["mean_60", "count_60"] {
+        let uri = format!(
+            "/retrieval/data/getData.json?pv={pp}(T:Text)&from={}&to={}",
+            to_rfc3339(on_day(10, 0, 0)),
+            to_rfc3339(on_day(10, 5, 0)),
+        );
+        let resp = app.clone().oneshot(get_request(&uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json = body_to_json(resp.into_body()).await;
+        assert_eq!(json[0]["data"], serde_json::json!([]), "{pp}");
+    }
+}

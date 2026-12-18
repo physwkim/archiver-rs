@@ -152,46 +152,47 @@ struct SummaryStream {
 }
 
 impl SummaryStream {
-    fn take(&mut self, sample: ArchiverSample) {
+    fn take(&mut self, sample: ArchiverSample) -> anyhow::Result<()> {
         // ETL copies before it deletes, so two stores can send one sample
         // (SummaryStatsPostProcessor.java:166-181).
         if self.last_in.is_some_and(|last| sample.timestamp <= last) {
-            return;
+            return Ok(());
         }
         self.last_in = Some(sample.timestamp);
         if sample.timestamp < self.start {
             self.prior = Some(sample);
-            return;
+            return Ok(());
         }
         if sample.timestamp == self.start {
             self.prior = None;
         }
-        self.place_prior();
+        self.place_prior()?;
         if sample.timestamp > self.end {
-            self.finish();
-            return;
+            return self.finish();
         }
         let num = bin_of(sample.timestamp, self.interval);
         if self.open.as_ref().is_some_and(|bin| bin.num != num) {
             self.close();
         }
         let bin = self.open.get_or_insert_with(|| Bin::new(num));
-        bin.collector.add(&sample.value, self.stat);
+        bin.collector.add(&sample.value, self.stat)?;
         bin.severity = bin.severity.max(sample.severity);
         bin.connection_changed |= sample
             .field_values
             .iter()
             .any(|(name, _)| name == "cnxregainedepsecs");
+        Ok(())
     }
 
     /// The prior sample's bin; its severity is not kept (Java's
     /// `switchToNewBin` then `addEvent`).
-    fn place_prior(&mut self) {
+    fn place_prior(&mut self) -> anyhow::Result<()> {
         if let Some(prior) = self.prior.take() {
             let mut bin = Bin::new(self.first_bin.saturating_sub(1));
-            bin.collector.add(&prior.value, self.stat);
+            bin.collector.add(&prior.value, self.stat)?;
             self.open = Some(bin);
         }
+        Ok(())
     }
 
     fn close(&mut self) {
@@ -205,10 +206,11 @@ impl SummaryStream {
         }
     }
 
-    fn finish(&mut self) {
-        self.place_prior();
+    fn finish(&mut self) -> anyhow::Result<()> {
+        self.place_prior()?;
         self.close();
         self.read_all = true;
+        Ok(())
     }
 
     /// The next bin out, if it is known yet: an empty one before the next
@@ -268,8 +270,8 @@ impl EventStream for SummaryStream {
                 return Ok(None);
             }
             match self.input.next_event()? {
-                Some(sample) => self.take(sample),
-                None => self.finish(),
+                Some(sample) => self.take(sample)?,
+                None => self.finish()?,
             }
         }
     }
@@ -290,11 +292,19 @@ struct Collector {
 
 impl Collector {
     /// Adds what Java's `getSampleValue().getValue().doubleValue()` reads
-    /// of `value`; a NaN is skipped, as every collector does.
-    fn add(&mut self, value: &ArchiverValue, stat: Stat) {
-        let Some(x) = java_number(value).filter(|x| !x.is_nan()) else {
-            return;
+    /// of `value`; a NaN is skipped, as every collector does. A value with
+    /// no number fails the summary, as Java's `getValue` throws for it.
+    fn add(&mut self, value: &ArchiverValue, stat: Stat) -> anyhow::Result<()> {
+        let Some(x) = java_number(value) else {
+            anyhow::bail!(
+                "{} of a {:?} value: it has no number",
+                stat.name(),
+                value.db_type()
+            );
         };
+        if x.is_nan() {
+            return Ok(());
+        }
         if self.n == 0 {
             self.min = x;
             self.max = x;
@@ -312,6 +322,7 @@ impl Collector {
         if stat == Stat::Median {
             self.values.push(x);
         }
+        Ok(())
     }
 
     fn stat(&mut self, stat: Stat) -> f64 {
@@ -454,6 +465,32 @@ mod tests {
         assert!((values(Stat::Std, &[1.0, 2.0, 3.0]) - 1.0).abs() < 1e-12);
         assert_eq!(values(Stat::Mean, &[1.0, 2.0, 6.0]), 3.0);
         assert_eq!(values(Stat::Count, &[1.0, 2.0, 6.0]), 3.0);
+    }
+
+    /// A summary of text or V4 bytes fails, as Java's `getValue` throws
+    /// for them: it sends no bins.
+    #[test]
+    fn a_value_with_no_number_fails_the_summary() {
+        for value in [
+            ArchiverValue::ScalarString("on".to_string()),
+            ArchiverValue::VectorString(vec!["on".to_string()]),
+            ArchiverValue::V4GenericBytes(vec![1, 2]),
+        ] {
+            for stat in [Stat::Mean, Stat::Count] {
+                let pp = Summary::new(stat, 10, at(T0), at(T0 + 50));
+                let mut stream = pp.process(Box::new(VecStream {
+                    desc: EventStreamDesc {
+                        pv_name: "TEST".to_string(),
+                        db_type: value.db_type(),
+                        year: 2023,
+                        element_count: Some(1),
+                        headers: Vec::new(),
+                    },
+                    items: vec![ArchiverSample::new(at(T0 + 1), value.clone())].into_iter(),
+                }));
+                assert!(stream.next_event().is_err(), "{stat:?} of {value:?}");
+            }
+        }
     }
 
     /// Every collector skips NaN; a bin of none is NaN, or 0 for count.

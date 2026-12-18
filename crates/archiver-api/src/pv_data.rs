@@ -640,7 +640,18 @@ fn drain_stream(
         Ok(limit.is_none_or(|max| *count < max))
     };
 
-    'stream: while let Ok(Some(sample)) = stream.next_event() {
+    'stream: loop {
+        let sample = match stream.next_event() {
+            Ok(Some(sample)) => sample,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(
+                    pv = stream.description().pv_name,
+                    "Retrieval stopped: {e:#}"
+                );
+                break;
+            }
+        };
         for sample in leading.admit(sample).into_iter().flatten() {
             match push(sample, &mut batch, &mut count) {
                 Ok(true) => {}
