@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -15,6 +15,16 @@ use crate::storage::partition::{PartitionGranularity, partition_start};
 use crate::storage::plainpb::reader::PbFileReader;
 use crate::storage::plainpb::{PlainPbStoragePlugin, list_pv_ckpt_files, list_pv_pb_files_pub};
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin};
+
+/// A PV whose ETL failed in the latest run: its error, and how many runs
+/// in a row failed, since when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EtlFailure {
+    pub error: String,
+    pub runs: u64,
+    pub since: SystemTime,
+    pub last: SystemTime,
+}
 
 /// ETL executor — periodically moves data from source tier to destination tier.
 pub struct EtlExecutor {
@@ -60,6 +70,9 @@ pub struct EtlExecutor {
     /// unbounded lock map. `new` defaults to a private per-executor gate
     /// so a standalone executor (tests) is still self-serialized.
     move_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The PVs whose ETL failed in the latest run over the registry,
+    /// replaced whole by `run_once` alone.
+    failures: std::sync::Mutex<HashMap<String, EtlFailure>>,
 }
 
 impl EtlExecutor {
@@ -92,7 +105,19 @@ impl EtlExecutor {
             move_timeout: DEFAULT_MOVE_TIMEOUT,
             pv_registry: None,
             move_gate: Arc::new(tokio::sync::Mutex::new(())),
+            failures: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The PVs whose ETL failed in the latest run, by name.
+    pub fn failures(&self) -> Vec<(String, EtlFailure)> {
+        let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut failures: Vec<_> = failures
+            .iter()
+            .map(|(pv, f)| (pv.clone(), f.clone()))
+            .collect();
+        failures.sort_by(|(a, _), (b, _)| a.cmp(b));
+        failures
     }
 
     /// Share one move gate across every executor in the ETL chain so no
@@ -174,6 +199,7 @@ impl EtlExecutor {
             debug!("ETL: no PV registry wired; no PVs to move");
             return Ok(());
         };
+        let mut failed = HashMap::new();
         for record in registry.all_records()? {
             // Aliases hold no data of their own; a paused PV keeps its
             // partitions in this tier until it resumes (Java parity 92db337).
@@ -182,8 +208,24 @@ impl EtlExecutor {
             }
             if let Err(e) = self.run_pv(&record.pv_name, now).await {
                 warn!(pv = record.pv_name, "ETL failed for PV: {e:#}");
+                failed.insert(record.pv_name, format!("{e:#}"));
             }
         }
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::mem::take(&mut *failures);
+        *failures = failed
+            .into_iter()
+            .map(|(pv, error)| {
+                let (runs, since) = before.get(&pv).map_or((1, now), |f| (f.runs + 1, f.since));
+                let failure = EtlFailure {
+                    error,
+                    runs,
+                    since,
+                    last: now,
+                };
+                (pv, failure)
+            })
+            .collect();
         Ok(())
     }
 
@@ -221,13 +263,17 @@ impl EtlExecutor {
         })
         .await
         .map_err(|e| anyhow::anyhow!("ETL partition selection panicked: {e}"))??;
+        let mut failed = Vec::new();
         for file in &movable {
             info!(pv, ?file, dest = self.dest.name(), "ETL moving file");
             if let Err(e) = self.move_file(pv, file).await {
-                warn!(pv, ?file, "ETL failed to move file: {e:#}");
+                failed.push(format!("moving {}: {e:#}", file.display()));
             }
         }
-        Ok(())
+        match failed.is_empty() {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("{}", failed.join("; "))),
+        }
     }
 
     /// Remove orphan checkpoints in the DEST tier whose owning source (in the
@@ -1395,6 +1441,47 @@ mod tests {
             most = most.max(held);
         }
         assert!(most <= 7, "STS held up to {most} partitions of one PV");
+    }
+
+    /// The failures are the PVs whose ETL failed in the latest run, with
+    /// the runs in a row that failed; a run that succeeds clears its PV.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failures_hold_the_pvs_the_latest_run_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Fine", "LOCKED:Pv"]));
+        for pv in ["ETL:Fine", "LOCKED:Pv"] {
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await;
+        }
+        let locked = tmp.path().join("sts/LOCKED");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + h * 3600);
+
+        exec.run_once(at(1)).await.unwrap();
+        exec.run_once(at(2)).await.unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failures = exec.failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let (pv, failure) = &failures[0];
+        assert_eq!(pv, "LOCKED:Pv");
+        assert_eq!(
+            (failure.runs, failure.since, failure.last),
+            (2, at(1), at(2))
+        );
+        assert!(!failure.error.is_empty());
+
+        exec.run_once(at(3)).await.unwrap();
+        assert!(exec.failures().is_empty());
     }
 
     /// Choosing what to move opens held partitions; one whose open hangs,

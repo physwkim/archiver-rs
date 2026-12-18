@@ -117,6 +117,7 @@ pub fn routes() -> Router<AppState> {
             "/mgmt/bpl/getStorageMetricsForAppliance",
             get(operations::storage_metrics_for_appliance),
         )
+        .route("/mgmt/bpl/getETLFailures", get(operations::etl_failures))
         .route(
             "/mgmt/bpl/consolidateDataForPV",
             get(operations::consolidate_data_for_pv),

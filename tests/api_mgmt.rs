@@ -2993,3 +2993,103 @@ async fn test_storage_metrics_for_appliance() {
         assert!((0.0..=100.0).contains(&percent), "{store}");
     }
 }
+
+/// getETLFailures lists, for each ETL step, the PVs whose latest run
+/// failed, readable without a key.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_etl_failures_report() {
+    use archiver_core::etl::executor::EtlExecutor;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sts = Arc::new(PlainPbStoragePlugin::new(
+        "STS",
+        dir.path().join("sts"),
+        PartitionGranularity::Hour,
+    ));
+    let mts = Arc::new(PlainPbStoragePlugin::new(
+        "MTS",
+        dir.path().join("mts"),
+        PartitionGranularity::Day,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "LOCKED:Pv",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    sts.append_event(
+        "LOCKED:Pv",
+        ArchDbType::ScalarDouble,
+        &ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0)),
+    )
+    .await
+    .unwrap();
+    sts.flush_writes().await.unwrap();
+    let locked = dir.path().join("sts/LOCKED");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: root reads a mode-000 directory");
+        return;
+    }
+
+    let executor =
+        Arc::new(EtlExecutor::new(sts.clone(), mts, 3600, 5, 3).with_pv_registry(registry.clone()));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let etl = tokio::spawn({
+        let executor = executor.clone();
+        async move { executor.run(stopped).await }
+    });
+    let started = std::time::Instant::now();
+    while executor.failures().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no ETL run failed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(true).unwrap();
+    etl.await.unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage: sts,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: Some(vec!["test-secret-key".to_string()]),
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: vec![executor],
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getETLFailures"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let report = body_to_json(resp.into_body()).await;
+    let report = report.as_array().unwrap();
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert_eq!(report[0]["pvName"], "LOCKED:Pv");
+    assert_eq!(report[0]["source"], "STS");
+    assert_eq!(report[0]["dest"], "MTS");
+    assert_eq!(report[0]["failedRuns"], 1);
+    assert!(report[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+}

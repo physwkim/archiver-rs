@@ -148,6 +148,31 @@ fn java_decimal(value: f64) -> String {
     }
 }
 
+/// `GET /mgmt/bpl/getETLFailures`: the PVs whose ETL into a store failed
+/// in its latest run, with the error and how many runs in a row failed.
+/// Java has no such report; its ETL failures go only to the log.
+pub async fn etl_failures(State(state): State<AppState>) -> Response {
+    let rfc3339 = |t: std::time::SystemTime| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339();
+    let entries: Vec<serde_json::Value> = state
+        .etl_chain
+        .iter()
+        .flat_map(|exec| {
+            exec.failures().into_iter().map(|(pv, f)| {
+                serde_json::json!({
+                    "pvName": pv,
+                    "source": exec.source_name(),
+                    "dest": exec.dest_name(),
+                    "error": f.error,
+                    "failedRuns": f.runs,
+                    "failingSince": rfc3339(f.since),
+                    "lastFailure": rfc3339(f.last),
+                })
+            })
+        })
+        .collect();
+    axum::Json(entries).into_response()
+}
+
 /// `GET /mgmt/bpl/consolidateDataForPV?pv=<name>&storage=<TIER>`
 ///
 /// Force-moves all of `pv`'s files toward the requested tier, bypassing the

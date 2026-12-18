@@ -127,6 +127,7 @@ pub(crate) async fn api_key_auth(
         "/mgmt/bpl/getPVsByDroppedEventsTypeChange",
         "/mgmt/bpl/getPVsByWriteErrors",
         "/mgmt/bpl/getStorageMetricsForAppliance",
+        "/mgmt/bpl/getETLFailures",
         "/mgmt/bpl/getLostConnectionsReport",
         "/mgmt/bpl/getCreationTimeReportForAppliance",
         "/mgmt/bpl/cleanUpAnyImmortalChannels",

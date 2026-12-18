@@ -606,6 +606,7 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | `/mgmt/bpl/getPVsByDroppedEventsBuffer`, `...Timestamp`, `...TypeChange` | GET | PVs by events dropped for that cause, most first (`?limit=<n>`) |
 | `/mgmt/bpl/getPVsByWriteErrors` | GET | PVs whose samples the write path lost or delayed, most first (`?limit=<n>`) |
 | `/mgmt/bpl/getStorageMetricsForAppliance?appliance=<id>` | GET | Total and available space, in GB, of the filesystem each store lives on |
+| `/mgmt/bpl/getETLFailures` | GET | PVs whose ETL into a store failed in its latest run: error, runs failed in a row, since when |
 | `/mgmt/bpl/getAppliancesInCluster` | GET | List cluster appliances |
 | `/mgmt/bpl/getApplianceInfo?id=<name>` | GET | Single appliance info |
 
