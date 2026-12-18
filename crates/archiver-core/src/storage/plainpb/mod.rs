@@ -2069,28 +2069,56 @@ fn list_pv_pb_files(root: &Path, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
 /// in `ext` (`.pb`, `.pb.etl_ckpt`, ...): `{leaf}:{partition}{ext}` in
 /// the key's directory, with no further `:` in `{partition}`.
 fn list_key_files(root: &Path, key: &str, ext: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let (dir_part, leaf) = key_file_parts(key);
-    let dir = root.join(dir_part);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(anyhow::Error::from(e).context(format!("listing {dir:?}"))),
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| anyhow::Error::from(e).context(format!("listing {dir:?}")))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
+    Ok(key_files_in(root, [key], &[ext])?
+        .remove(key)
+        .unwrap_or_default())
+}
+
+/// Whether `name` is a file of the key whose leaf is `leaf`, ending in
+/// `ext`.
+fn is_key_file(name: &str, leaf: &str, ext: &str) -> bool {
+    name.strip_prefix(leaf)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|rest| rest.strip_suffix(ext))
+        .is_some_and(|partition| !partition.is_empty() && !partition.contains(':'))
+}
+
+/// [`list_key_files`] for each of `keys` and any of `exts`, listing each
+/// directory once however many of the keys share it. A key's leaf has
+/// no `:`, so a file's leaf is its name up to the first.
+fn key_files_in<'k>(
+    root: &Path,
+    keys: impl IntoIterator<Item = &'k str>,
+    exts: &[&str],
+) -> anyhow::Result<HashMap<&'k str, Vec<PathBuf>>> {
+    let mut by_dir: HashMap<PathBuf, HashMap<&'k str, &'k str>> = HashMap::new();
+    for key in keys {
+        let (dir, leaf) = key_file_parts(key);
+        by_dir.entry(root.join(dir)).or_default().insert(leaf, key);
+    }
+    let mut files: HashMap<&'k str, Vec<PathBuf>> = HashMap::new();
+    for (dir, keys) in by_dir {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("listing {dir:?}"))),
         };
-        let is_key_file = name
-            .strip_prefix(leaf)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .and_then(|rest| rest.strip_suffix(ext))
-            .is_some_and(|partition| !partition.is_empty() && !partition.contains(':'));
-        if is_key_file {
-            files.push(entry.path());
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| anyhow::Error::from(e).context(format!("listing {dir:?}")))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some((leaf, key)) = name
+                .split_once(':')
+                .and_then(|(leaf, _)| keys.get_key_value(leaf))
+            else {
+                continue;
+            };
+            if exts.iter().any(|ext| is_key_file(name, leaf, ext)) {
+                files.entry(*key).or_default().push(entry.path());
+            }
         }
     }
     Ok(files)
@@ -2155,13 +2183,39 @@ impl PlainPbStoragePlugin {
             );
             return Ok(report);
         }
-        for pv in pvs {
-            let key = pv_name_to_key(pv);
-            let legacy = legacy_pv_key(pv);
-            if legacy == key {
-                continue;
-            }
-            self.migrate_key(&legacy, &key, &mut report)
+        let moving: Vec<(&String, String, String)> = pvs
+            .iter()
+            .map(|pv| (pv, legacy_pv_key(pv), pv_name_to_key(pv)))
+            .filter(|(_, legacy, key)| legacy != key)
+            .collect();
+        const EXTS: [&str; 3] = [".pb", ".pb.etl_done", ".pb.etl_ckpt"];
+        let legacy_files = key_files_in(
+            &self.root_folder,
+            moving.iter().map(|(_, legacy, _)| legacy.as_str()),
+            &EXTS,
+        )?;
+        for (pv, legacy, key) in &moving {
+            let files = legacy_files
+                .get(legacy.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            self.migrate_key(legacy, key, files, &EXTS, &mut report)
+                .with_context(|| format!("migrating {pv} from {legacy:?} to {key:?}"))?;
+        }
+        // Rewritten only after the checkpoints have moved, so a crash in
+        // between leaves an old owner under the new key, which a rerun
+        // finds here.
+        let renamed: Vec<&(&String, String, String)> = moving
+            .iter()
+            .filter(|(_, legacy, key)| key_file_parts(legacy).1 != key_file_parts(key).1)
+            .collect();
+        let ckpts = key_files_in(
+            &self.root_folder,
+            renamed.iter().map(|(_, _, key)| key.as_str()),
+            &[".pb.etl_ckpt"],
+        )?;
+        for (pv, legacy, key) in renamed {
+            let files = ckpts.get(key.as_str()).map_or(&[][..], Vec::as_slice);
+            self.rewrite_ckpt_owners(legacy, key, files)
                 .with_context(|| format!("migrating {pv} from {legacy:?} to {key:?}"))?;
         }
         Ok(report)
@@ -2171,6 +2225,8 @@ impl PlainPbStoragePlugin {
         &self,
         legacy: &str,
         key: &str,
+        legacy_files: &[PathBuf],
+        exts: &[&str],
         report: &mut KeyMigration,
     ) -> anyhow::Result<()> {
         let root = &self.root_folder;
@@ -2181,11 +2237,14 @@ impl PlainPbStoragePlugin {
         // A sidecar describes the partition beside it: it stays with a
         // partition that stays.
         let mut kept_partitions = HashSet::new();
-        for ext in [".pb", ".pb.etl_done", ".pb.etl_ckpt"] {
-            for old in list_key_files(root, legacy, ext)? {
+        for ext in exts {
+            for old in legacy_files {
                 let Some(name) = old.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
+                if !is_key_file(name, legacy_leaf, ext) {
+                    continue;
+                }
                 let partition = &name[legacy_leaf.len()..name.len() - ext.len()];
                 let new = dir.join(format!("{leaf}{}", &name[legacy_leaf.len()..]));
                 if kept_partitions.contains(partition) || new.try_exists()? {
@@ -2196,13 +2255,13 @@ impl PlainPbStoragePlugin {
                         "legacy-key file not migrated: its or its partition's destination exists"
                     );
                     kept_partitions.insert(partition.to_string());
-                    report.refused.push(old);
+                    report.refused.push(old.clone());
                     continue;
                 }
                 if !moved_any {
                     self.create_dir_all_synced(&dir)?;
                 }
-                std::fs::rename(&old, &new)?;
+                std::fs::rename(old, &new)?;
                 moved_any = true;
                 report.moved += 1;
             }
@@ -2211,23 +2270,31 @@ impl PlainPbStoragePlugin {
             Self::sync_dir(&dir)?;
             Self::sync_dir(&legacy_dir)?;
         }
-        // Rewritten only after the checkpoint has moved, so a crash in
-        // between leaves an old owner under the new key, which a rerun
-        // finds here.
-        if legacy_leaf != leaf {
-            let legacy_owner = format!("{legacy_leaf}:");
-            for ckpt in list_key_files(root, key, ".pb.etl_ckpt")? {
-                let contents = std::fs::read_to_string(&ckpt)?;
-                let mut lines: Vec<&str> = contents.lines().collect();
-                let Some(rest) = lines.get(2).and_then(|o| o.strip_prefix(&legacy_owner)) else {
-                    continue;
-                };
-                let owner = format!("{leaf}:{rest}");
-                lines[2] = &owner;
-                let mut rewritten = lines.join("\n");
-                rewritten.push('\n');
-                self.overwrite_etl_sidecar(&ckpt, rewritten.as_bytes())?;
-            }
+        Ok(())
+    }
+
+    /// Name `key`'s leaf as the owner in each of its checkpoints `ckpts`
+    /// that still names `legacy`'s.
+    fn rewrite_ckpt_owners(
+        &self,
+        legacy: &str,
+        key: &str,
+        ckpts: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let (_, legacy_leaf) = key_file_parts(legacy);
+        let (_, leaf) = key_file_parts(key);
+        let legacy_owner = format!("{legacy_leaf}:");
+        for ckpt in ckpts {
+            let contents = std::fs::read_to_string(ckpt)?;
+            let mut lines: Vec<&str> = contents.lines().collect();
+            let Some(rest) = lines.get(2).and_then(|o| o.strip_prefix(&legacy_owner)) else {
+                continue;
+            };
+            let owner = format!("{leaf}:{rest}");
+            lines[2] = &owner;
+            let mut rewritten = lines.join("\n");
+            rewritten.push('\n');
+            self.overwrite_etl_sidecar(ckpt, rewritten.as_bytes())?;
         }
         Ok(())
     }
@@ -2963,6 +3030,44 @@ mod tests {
             .map(|p| std::fs::read(p).unwrap())
             .collect();
         assert_eq!(after, before, "no file was moved or overwritten");
+    }
+
+    /// PVs whose legacy keys share a directory each take their own files
+    /// from it, a leaf that begins another's included.
+    #[test]
+    fn migrate_legacy_keys_moves_each_pv_of_a_shared_directory_its_own_files() {
+        use crate::types::ArchiverValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("STS", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_718_445_600);
+        let pvs = ["BL:CAM-2", "BL:CAM-20", "BL:CAM-3"].map(String::from);
+        for (i, pv) in pvs.iter().enumerate() {
+            let leaf = pv.strip_prefix("BL:").unwrap();
+            PlainPbStoragePlugin::write_partition_for_test(
+                &dir.path().join(format!("BL/{leaf}:2024_06_15_10.pb")),
+                pv,
+                &[ArchiverSample::new(
+                    ts,
+                    ArchiverValue::ScalarDouble(i as f64),
+                )],
+            );
+        }
+        let other = dir.path().join("BL/OTHER:2024_06_15_10.pb");
+        std::fs::write(&other, b"").unwrap();
+
+        let report = plugin.migrate_legacy_keys(&pvs).unwrap();
+
+        assert_eq!(report.moved, 3);
+        for (i, pv) in pvs.iter().enumerate() {
+            let path = plugin.file_path_for(pv, ts);
+            let mut reader = crate::storage::plainpb::reader::PbFileReader::open(&path).unwrap();
+            assert_eq!(reader.description().pv_name, *pv);
+            let sample = reader.next_event().unwrap().unwrap();
+            assert_eq!(sample.value, ArchiverValue::ScalarDouble(i as f64), "{pv}");
+        }
+        assert!(other.exists());
     }
 
     /// While two registered PVs share a key, no PV's files move, so the
