@@ -296,6 +296,10 @@ pub struct PlainPbStoragePlugin {
     /// write_loop drops these PVs from `ts_updates` instead of
     /// silently committing a stale timestamp.
     evicted_with_loss: Mutex<Vec<String>>,
+    /// How many times each PV's writer lost bytes, never drained: a copy
+    /// that compares it across its writes learns of a loss whoever's flush
+    /// met it, without taking `evicted_with_loss` from its owner.
+    loss_epochs: Mutex<HashMap<String, u64>>,
     /// When `true`, every dirty-writer flush also `sync_all`s the
     /// file to disk before reporting success, so a committed
     /// `last_event` can never outlive its bytes across a power loss.
@@ -349,6 +353,7 @@ impl PlainPbStoragePlugin {
             known_dirs: Mutex::new(HashSet::new()),
             fd_budget,
             evicted_with_loss: Mutex::new(Vec::new()),
+            loss_epochs: Mutex::new(HashMap::new()),
             fsync_on_flush: false,
             flags: NamedFlags::process(),
         }
@@ -486,7 +491,7 @@ impl PlainPbStoragePlugin {
     /// holds the slot) is not a failure — its bytes reach disk on the
     /// next cycle and the reader sees everything already flushed. Loss
     /// markers are not drained here; see `flush_writes`.
-    fn flush_pv_for_read(&self, pv: &str) -> anyhow::Result<()> {
+    pub fn flush_pv_for_read(&self, pv: &str) -> anyhow::Result<()> {
         let outcome = self.flush_pv_writer(pv);
         if !outcome.failed.is_empty() {
             anyhow::bail!("writer flush failed for pv={pv}");
@@ -608,6 +613,14 @@ impl PlainPbStoragePlugin {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ev.push(pv.to_string());
+        let mut epochs = self.loss_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        *epochs.entry(pv.to_string()).or_default() += 1;
+    }
+
+    /// How many times `pv`'s writer has lost bytes; see `loss_epochs`.
+    pub fn loss_epoch(&self, pv: &str) -> u64 {
+        let epochs = self.loss_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        epochs.get(pv).copied().unwrap_or(0)
     }
 
     /// Test-only: write a ScalarDouble partition file of `samples` at
@@ -1066,7 +1079,23 @@ impl PlainPbStoragePlugin {
     /// buffered tail reaches the file before the `sync_all`, and no concurrent
     /// append interleaves), then fsyncs the file and its parent directory. The
     /// parent-dir fsync makes a brand-new `path`'s own entry durable too.
-    pub fn sync_partition_durable(&self, pv: &str, path: &Path) -> std::io::Result<()> {
+    ///
+    /// Fails when `pv`'s writer lost bytes since [`Self::loss_epoch`] read
+    /// `since`, before the caller's first write: another flush of that
+    /// writer may have met the write-back error, which a later fsync on a
+    /// new descriptor no longer reports.
+    pub fn sync_partition_durable(&self, pv: &str, path: &Path, since: u64) -> std::io::Result<()> {
+        self.sync_partition(pv, path)?;
+        let now = self.loss_epoch(pv);
+        if now != since {
+            return Err(std::io::Error::other(format!(
+                "{pv}'s writer lost bytes while they were written to {path:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn sync_partition(&self, pv: &str, path: &Path) -> std::io::Result<()> {
         // If a writer is cached on this exact path, flush its buffer to the
         // file and fsync it under the slot lock.
         let slot_arc = {
@@ -3193,14 +3222,14 @@ mod tests {
 
         // Cached-writer path: a dirty writer is still open on `path`; the sync
         // flushes its buffer to the file, then fsyncs file + dir.
-        plugin.sync_partition_durable(pv, &path).unwrap();
+        plugin.sync_partition_durable(pv, &path, 0).unwrap();
         assert!(path.exists(), "partition present after durable sync");
         let len_after = std::fs::metadata(&path).unwrap().len();
         assert!(len_after > 0, "copied bytes are on disk after durable sync");
 
         // Re-sync is a no-op-safe repeat (buffer already flushed): still Ok,
         // length unchanged.
-        plugin.sync_partition_durable(pv, &path).unwrap();
+        plugin.sync_partition_durable(pv, &path, 0).unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             len_after,
@@ -3210,7 +3239,37 @@ mod tests {
         // Absent path (no cached writer, File::open NotFound) → idempotent Ok.
         let missing = plugin.file_path_for(pv, mk(10_000_000).timestamp);
         assert!(!missing.exists());
-        plugin.sync_partition_durable(pv, &missing).unwrap();
+        plugin.sync_partition_durable(pv, &missing, 0).unwrap();
+    }
+
+    /// A loss of a PV's buffered bytes met by any flush, here one landing
+    /// in a deleted file, fails a durable sync of bytes written since.
+    #[tokio::test]
+    async fn sync_partition_durable_fails_after_a_loss_since_the_writes_began() {
+        use crate::types::ArchiverValue;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin =
+            PlainPbStoragePlugin::new("MTS", dir.path().to_path_buf(), PartitionGranularity::Day);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+        let (pv, dbr) = ("PV:X", sample.value.db_type());
+        let path = plugin.file_path_for(pv, at);
+
+        let since = plugin.loss_epoch(pv);
+        plugin.append_event(pv, dbr, &sample).await.unwrap();
+        plugin.flush_pv_for_read(pv).unwrap();
+        plugin.append_event(pv, dbr, &sample).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            plugin.flush_writes().await.is_err(),
+            "the flush met the loss"
+        );
+        assert!(plugin.sync_partition_durable(pv, &path, since).is_err());
+        let now = plugin.loss_epoch(pv);
+        assert_eq!(now, since + 1);
+        plugin.sync_partition_durable(pv, &path, now).unwrap();
     }
 
     #[test]

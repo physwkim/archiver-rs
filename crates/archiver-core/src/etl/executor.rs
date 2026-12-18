@@ -471,10 +471,10 @@ impl EtlExecutor {
     async fn consolidate_owned(this: &Mover, held: &PvFilesHeld, pv: &str) -> anyhow::Result<u64> {
         // Flush any buffered writes for the source tier so we move
         // everything that's been written so far.
-        let (rt, source) = (tokio::runtime::Handle::current(), this.source.clone());
+        let source = this.source.clone();
         let owned_pv = pv.to_string();
         let pv_files = Self::off_worker(move || {
-            rt.block_on(source.flush_writes())?;
+            source.flush_pv_for_read(&owned_pv)?;
             list_pv_pb_files_pub(source.root_folder(), &owned_pv)
         })
         .await?;
@@ -730,12 +730,12 @@ impl EtlExecutor {
             .ok_or_else(|| anyhow::anyhow!("ETL: source path has no filename: {source_path:?}"))?
             .to_string();
 
-        // Flush the dest tier so D's on-disk length reflects every
+        // Flush the PV's dest writer so D's on-disk length reflects every
         // previously-committed byte before we anchor to it. A failed flush
         // means an unknown dirty tail — abort (keep source) and never measure
         // a length we can't trust.
-        let (rt, dest_f) = (tokio::runtime::Handle::current(), dest.clone());
-        Self::off_worker(move || rt.block_on(dest_f.flush_writes())).await?;
+        let (dest_f, pv_f) = (dest.clone(), pv_name.to_string());
+        Self::off_worker(move || dest_f.flush_pv_for_read(&pv_f)).await?;
         // Only a genuinely ABSENT D anchors at 0. A non-NotFound stat error
         // (EIO/EACCES on a flaky mount) must NOT be coerced to 0: that false
         // anchor would be stamped into the checkpoint and a later owner-retry
@@ -1023,6 +1023,7 @@ impl EtlExecutor {
                 source_path.clone(),
             );
             tokio::task::spawn_blocking(move || {
+                let lost_before = dest.loss_epoch(&pv);
                 // `None` ⇒ copy everything (the common path). `Some(set)` ⇒
                 // skip any sample D already holds (the preserved-committed-tail
                 // re-copy).
@@ -1051,7 +1052,7 @@ impl EtlExecutor {
                     }
                     rt.block_on(dest.append_event_with_meta(&pv, dbr_type, &sample, &append_meta))?;
                 }
-                // Durability BEFORE the commit. Flush all dest writers, then
+                // Durability BEFORE the commit. Flush the PV's dest writer, then
                 // fsync D's data AND its directory entry UNCONDITIONALLY so the
                 // copy survives a crash before we delete the source. The copied
                 // samples are already-archived history being RELOCATED, not
@@ -1063,8 +1064,8 @@ impl EtlExecutor {
                 // durable source delete permanently loses the copy (finding #9
                 // R10). So decouple it, exactly as the checkpoint sidecar and
                 // source unlink were decoupled.
-                rt.block_on(dest.flush_writes())?;
-                dest.sync_partition_durable(&pv, &d_path)?;
+                // A flush by anyone else that lost this writer's bytes fails it.
+                dest.sync_partition_durable(&pv, &d_path, lost_before)?;
                 anyhow::Ok(())
             })
         };
@@ -1839,6 +1840,29 @@ mod tests {
         freed.await.unwrap();
         assert!(!older.exists(), "moved in the same run");
         assert!(exec.failures().is_empty());
+    }
+
+    /// A move flushes its own PV's writers only: another PV's writer that
+    /// fails to flush, here into a file deleted under it, fails no move.
+    #[tokio::test]
+    async fn another_pvs_failed_flush_fails_no_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:X"]));
+        let older = write_source_partition(&src, "ETL:X", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:X", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        let other = sample_at(BASE_SECS, 3.0);
+        dest.append_event("ETL:Y", other.value.db_type(), &other)
+            .await
+            .unwrap();
+        std::fs::remove_file(dest.file_path_for("ETL:Y", other.timestamp)).unwrap();
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        exec.run_once(at).await.unwrap();
+        assert!(!older.exists(), "moved");
+        assert!(exec.failures().is_empty(), "{:?}", exec.failures());
     }
 
     /// A PV a run leaves for later, its files busy, keeps the failure the
