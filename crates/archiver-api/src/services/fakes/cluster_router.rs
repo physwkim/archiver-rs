@@ -53,15 +53,10 @@ impl FakeClusterRouter {
         self.retrievals.lock().unwrap().clone()
     }
 
-    /// The peer that answers for `pv`, as a peer's getPVStatus finds it:
-    /// a PV of the whole name, or the PV a field name is of.
+    /// The peer that answers for `pv`: a name is routed as given, a field
+    /// name too.
     fn owner_of(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.peer_pvs
-            .get(pv)
-            .or_else(|| {
-                archiver_core::registry::strip_field_suffix(pv).and_then(|b| self.peer_pvs.get(b))
-            })
-            .cloned()
+        self.peer_pvs.get(pv).cloned()
     }
 }
 

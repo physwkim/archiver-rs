@@ -142,31 +142,24 @@ pub async fn get_matching_pvs(
     Ok(axum::Json(pvs))
 }
 
-/// The name `requested`'s status is kept under.
+/// The name `requested` is asked about by: `.VAL` and a protocol prefix
+/// stripped, an alias resolved.
 fn status_name(state: &AppState, requested: &str) -> String {
-    let canonical = state
+    let name = archiver_core::registry::normalize_pv_name(requested);
+    state
         .pv_query
-        .canonical_name(requested)
-        .unwrap_or_else(|_| requested.to_string());
-    // Four-path lookup (Java parity bc6f477): bare PV / alias / field-
-    // stripped / alias-of-field.
-    match state.pv_query.get_pv(&canonical).ok().flatten() {
-        Some(_) => canonical,
-        None => archiver_core::registry::strip_field_suffix(&canonical)
-            .map(|base| {
-                state
-                    .pv_query
-                    .canonical_name(base)
-                    .unwrap_or_else(|_| base.to_string())
-            })
-            .unwrap_or(canonical),
-    }
+        .canonical_name(name)
+        .unwrap_or_else(|_| name.to_string())
 }
 
-/// `requested`'s status as this appliance alone knows it, under the name
-/// [`status_name`] gives.
-fn local_pv_status(state: &AppState, requested: &str, canonical: &str) -> Option<PvStatusResponse> {
-    if let Ok(Some(record)) = state.pv_query.get_pv(canonical) {
+/// `requested`'s status as this appliance alone knows it, as Java's
+/// GetPVStatusAction finds it: the PV whose data answers the name, or an
+/// archive request for it.
+fn local_pv_status(state: &AppState, requested: &str) -> Option<PvStatusResponse> {
+    let name = archiver_core::registry::normalize_pv_name(requested);
+    let answering = crate::pv_data::requested_here(state.pv_query.as_ref(), name)
+        .and_then(|(pv, _)| state.pv_query.get_pv(&pv).ok().flatten());
+    if let Some(record) = answering {
         let status_str = match record.status {
             PvStatus::Active => "Being archived",
             PvStatus::Paused => "Paused",
@@ -193,7 +186,10 @@ fn local_pv_status(state: &AppState, requested: &str, canonical: &str) -> Option
 
     // Java GetPVStatusAction: a peer probing before it archives the PV
     // takes this as claimed.
-    if state.archiver_query.archive_requested(canonical) {
+    if state
+        .archiver_query
+        .archive_requested(&status_name(state, requested))
+    {
         return Some(PvStatusResponse {
             pv_name: requested.to_string(),
             status: "Initial sampling".to_string(),
@@ -216,10 +212,11 @@ async fn resolve_pv_status(
     requested: &str,
     cluster_enabled: bool,
 ) -> PvStatusResponse {
-    let canonical = status_name(state, requested);
-    if let Some(status) = local_pv_status(state, requested, &canonical) {
+    if let Some(status) = local_pv_status(state, requested) {
         return status;
     }
+    // A peer finds the name as this appliance does.
+    let canonical = status_name(state, requested);
 
     // Java parity (c2d9f9e): unreachable peer surfaces as "Appliance
     // Down" rather than masquerading as "Not being archived".
@@ -293,7 +290,7 @@ pub async fn get_pv_status_post(
         // What this appliance answers alone it answers as a GET would.
         let mut elsewhere = Vec::new();
         for pv in pvs {
-            match local_pv_status(&state, &pv, &status_name(&state, &pv)) {
+            match local_pv_status(&state, &pv) {
                 Some(status) => out.push(status),
                 None => elsewhere.push(pv),
             }

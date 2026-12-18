@@ -657,14 +657,14 @@ mod tests {
             engine_url: "http://here".to_string(),
             etl_url: "http://here".to_string(),
         };
+        let owner = crate::services::traits::ResolvedPeerDto {
+            mgmt_url: "http://owner/mgmt/bpl".to_string(),
+            retrieval_url: "http://owner/retrieval".to_string(),
+        };
+        // The owner archives R:PV with its HIHI field.
         let router = crate::services::fakes::FakeClusterRouter::new(identity, Vec::new())
-            .with_pv_routing(
-                "R:PV",
-                crate::services::traits::ResolvedPeerDto {
-                    mgmt_url: "http://owner/mgmt/bpl".to_string(),
-                    retrieval_url: "http://owner/retrieval".to_string(),
-                },
-            )
+            .with_pv_routing("R:PV", owner.clone())
+            .with_pv_routing("R:PV.HIHI", owner)
             .with_retrieval_answer(std::fs::read(file).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(

@@ -412,7 +412,10 @@ pub(crate) fn resolve_requested(
     true
 }
 
-fn requested_here(
+/// The PV here whose data answers `name`, and the archived field of it
+/// that does, found as Java's `PVNames.determineAppropriatePVTypeInfo`
+/// finds them.
+pub(crate) fn requested_here(
     pv_query: &dyn PvQueryRepository,
     name: &str,
 ) -> Option<(String, Option<String>)> {

@@ -317,6 +317,45 @@ async fn test_get_pv_status_found() {
     assert!(json["samplingMethod"].is_string());
 }
 
+/// A field name is answered as Java's determineAppropriatePVTypeInfo
+/// finds it: by its PV when that PV archives the field, or by a PV of
+/// the whole name; a field its PV does not archive is not archived.
+#[tokio::test]
+async fn test_get_pv_status_of_a_field_name() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    reg.update_archive_fields("SIM:Sine", &["HIHI".to_string()])
+        .unwrap();
+    reg.register_pv(
+        "OWN:PV.LOLO",
+        archiver_core::types::ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+    )
+    .unwrap();
+    for (pv, status) in [
+        ("SIM:Sine.HIHI", "Being archived"),
+        ("SIM:Sine.LOLO", "Not being archived"),
+        ("OWN:PV.LOLO", "Being archived"),
+    ] {
+        let one = app
+            .clone()
+            .oneshot(get_request(&format!("/mgmt/bpl/getPVStatus?pv={pv}")))
+            .await
+            .unwrap();
+        let one = body_to_json(one.into_body()).await;
+        assert_eq!(one["pvName"], pv, "{one}");
+        assert_eq!(one["status"], status, "{pv}: {one}");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/getPVStatus")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!([pv]).to_string()))
+            .unwrap();
+        let bulk = body_to_json(app.clone().oneshot(req).await.unwrap().into_body()).await;
+        assert_eq!(bulk[0], one, "{pv}");
+    }
+}
+
 #[tokio::test]
 async fn test_get_pv_status_not_found() {
     let (app, _dir) = build_test_app().await;

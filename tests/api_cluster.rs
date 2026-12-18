@@ -604,6 +604,36 @@ async fn test_retrieval_proxies_to_peer() {
     assert!(location.contains("PEER%3AData") || location.contains("PEER:Data"));
 }
 
+/// A field name goes to the peer whose PV archives that field, and to no
+/// peer whose PV does not: it would answer the name unknown.
+#[tokio::test]
+async fn test_retrieval_sends_a_field_name_only_to_a_peer_archiving_the_field() {
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .register_pv(
+            "MTR:Y",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+    let uri = "/retrieval/data/getData.json?pv=MTR:Y.RBV";
+
+    let resp = app.clone().oneshot(get_request(uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    peer_reg
+        .update_archive_fields("MTR:Y", &["RBV".to_string()])
+        .unwrap();
+    let resp = app.oneshot(get_request(uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let location = resp.headers().get("location").unwrap().to_str().unwrap();
+    assert!(location.starts_with(&peer_url), "{location}");
+}
+
 /// A dotted name a peer archives as a PV of its own is sent there, though
 /// a PV of the part before the dot is archived here, without that field.
 #[tokio::test]
@@ -1006,6 +1036,9 @@ async fn test_mgmt_requests_refuse_while_a_peer_does_not_answer() {
             &SampleMode::Monitor,
             1,
         )
+        .unwrap();
+    local_reg
+        .update_archive_fields("HERE:PV", &["HIHI".to_string()])
         .unwrap();
     for pv in ["HERE:PV", "HERE:PV.HIHI"] {
         let alone = app
