@@ -864,6 +864,42 @@ async fn test_archive_pv_refuses_while_a_peer_does_not_answer() {
     assert!(local_reg.get_pv("SILENT:PV2").unwrap().is_none());
 }
 
+/// A PV this appliance archives is answered as already submitted, without
+/// waiting on a peer that does not answer.
+#[tokio::test]
+async fn test_archive_pv_answers_a_pv_held_here_while_a_peer_does_not_answer() {
+    let peer_url = start_refusing_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv(
+            "HERE:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    for body in [
+        serde_json::json!({"pv": "HERE:PV"}),
+        serde_json::json!([{"pv": "HERE:PV"}]),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/archivePV")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let text = body_to_string(resp.into_body()).await;
+        assert!(
+            status == StatusCode::OK && text.to_lowercase().contains("already submitted"),
+            "{status}: {text}"
+        );
+    }
+}
+
 // --- Cluster + Auth tests ---
 
 /// Shared cluster internal key used by both local and peer in auth tests.

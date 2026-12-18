@@ -27,6 +27,12 @@ fn peer_archive_request(req: &ArchivePvRequest) -> serde_json::Value {
 const PEER_SILENT: &str =
     "a cluster peer did not answer whether it archives this PV; not archived here";
 
+/// Whether this appliance archives `pv` or holds a request for it: Java's
+/// ArchivePVAction answers "Already submitted" before it looks elsewhere.
+fn held_here(state: &AppState, pv: &str) -> bool {
+    matches!(state.pv_query.get_pv(pv), Ok(Some(_))) || state.archiver_query.archive_requested(pv)
+}
+
 /// POST /mgmt/bpl/archivePV
 ///
 /// Accepts either a JSON object `{"pv":"..."}` for single PV, or a JSON
@@ -164,7 +170,9 @@ async fn bulk_archive_requests(
             } else {
                 None
             }
-        } else if let Some(ref cluster) = state.cluster {
+        } else if let Some(ref cluster) = state.cluster
+            && !held_here(state, pv)
+        {
             let elsewhere = match cluster.remote_pv_status_detailed(pv).await {
                 RemoteStatusOutcomeDto::NotArchived => None,
                 RemoteStatusOutcomeDto::Found(_) => Some("Already archived on peer".to_string()),
@@ -326,7 +334,9 @@ async fn archive_single_pv(
                 .into_response();
         }
 
-        if let Some(ref cluster) = state.cluster {
+        if let Some(ref cluster) = state.cluster
+            && !held_here(state, pv)
+        {
             match cluster.remote_pv_status_detailed(pv).await {
                 RemoteStatusOutcomeDto::NotArchived => {}
                 RemoteStatusOutcomeDto::Found(_) => {
