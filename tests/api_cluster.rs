@@ -1075,6 +1075,36 @@ async fn start_mock_peer_with_auth(
     (format!("http://{addr}"), handle)
 }
 
+/// A peer that takes API keys answers a batch probe from an appliance that
+/// has none, as it answers a probe of one PV.
+#[tokio::test]
+async fn test_a_batch_probe_reaches_a_peer_with_keys_from_one_without() {
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .register_pv(
+            "KEYED:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (peer_url, _handle) = start_mock_peer_with_auth(peer_reg, peer_storage).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/getPVStatus?cluster=true")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["KEYED:PV"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let text = body_to_string(resp.into_body()).await;
+    let results: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(results.len(), 1, "{text}");
+    assert_ne!(results[0]["status"], "Not being archived", "{text}");
+}
+
 #[tokio::test]
 async fn test_cluster_proxy_authenticates_with_internal_key() {
     // Peer has auth enabled — proxied requests authenticate via the shared cluster api_key.

@@ -189,12 +189,13 @@ pub(crate) async fn api_key_auth(
         "/mgmt/bpl/getLatestMetaDataAction",
         "/mgmt/bpl/pvStatusAction",
     ];
-    // A read-only path reads by POST too: getPVStatus and getMatchingPVs
-    // take a list so, and a peer asks getPVStatus so for a batch.
-    let is_read_only_mgmt = matches!(
-        *request.method(),
-        axum::http::Method::GET | axum::http::Method::POST
-    ) && READ_ONLY_MGMT_PATHS.contains(&path);
+    // A peer asks getPVStatus for a batch by POST; a getMatchingPVs POST,
+    // whose patterns each fan out to every peer, still needs a key.
+    let is_read_only_mgmt = match *request.method() {
+        axum::http::Method::GET => READ_ONLY_MGMT_PATHS.contains(&path),
+        axum::http::Method::POST => path == "/mgmt/bpl/getPVStatus",
+        _ => false,
+    };
 
     if is_exempt || is_read_only_mgmt {
         return next.run(request).await;
