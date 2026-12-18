@@ -283,7 +283,7 @@ struct TwoWeekRawStream {
     input: Box<dyn EventStream>,
     two_weeks_ago: SystemTime,
     interval_secs: u64,
-    last_bin: Option<u64>,
+    last_bin: Option<i64>,
 }
 
 impl EventStream for TwoWeekRawStream {
@@ -300,12 +300,7 @@ impl EventStream for TwoWeekRawStream {
                         return Ok(Some(sample));
                     }
                     // Old data: firstSample binning
-                    let epoch_secs = sample
-                        .timestamp
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let bin = epoch_secs / self.interval_secs;
+                    let bin = crate::etl::decimation::bin_of(sample.timestamp, self.interval_secs);
                     if self.last_bin != Some(bin) {
                         self.last_bin = Some(bin);
                         return Ok(Some(sample));

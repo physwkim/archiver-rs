@@ -4,8 +4,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::etl::decimation::bin_of;
 use crate::storage::traits::{EventStream, PostProcessor};
-use crate::types::{ArchDbType, ArchiverSample, ArchiverValue, EventStreamDesc, epoch_parts};
+use crate::types::{ArchDbType, ArchiverSample, ArchiverValue, EventStreamDesc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stat {
@@ -184,13 +185,6 @@ struct BinValue {
     value: f64,
     severity: i32,
     connection_changed: bool,
-}
-
-/// Java's `epochSeconds / intervalSecs`: the bin before the epoch's
-/// first is -1.
-fn bin_of(ts: SystemTime, interval: u64) -> i64 {
-    let (secs, _) = epoch_parts(ts).unwrap_or_default();
-    secs / interval as i64
 }
 
 struct Bin {

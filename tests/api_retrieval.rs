@@ -641,6 +641,32 @@ async fn test_get_data_at_time_takes_the_sample_at_at() {
     assert_eq!(json["T:At"]["val"].as_f64(), Some(1.0));
 }
 
+/// A sample before 1970 is answered with its epoch seconds, rounded
+/// down, not 0.
+#[tokio::test]
+async fn test_get_data_at_time_writes_a_time_before_1970_as_its_epoch_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let before = SystemTime::UNIX_EPOCH - std::time::Duration::new(1, 250_000_000);
+    put(storage.as_ref(), "T:Old", before, 1.0).await;
+    let app = app_over(storage, "T:Old").await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/retrieval/data/getDataAtTime?at=1970-01-01T00:00:00Z")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["T:Old"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["T:Old"]["secs"].as_i64(), Some(-2));
+    assert_eq!(json["T:Old"]["nanos"].as_i64(), Some(750_000_000));
+}
+
 /// A time that does not parse, or a `to` before `from`, is a bad request
 /// (DataRetrievalServlet.getRequestTimes, l.690-713), never a default
 /// window in its place.

@@ -239,11 +239,7 @@ async fn get_data_at_time(
                     .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                     .collect();
                 serde_json::json!({
-                    "secs": s
-                        .timestamp
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
+                    "secs": epoch_parts(s.timestamp).unwrap_or_default().0,
                     "nanos": nanos,
                     "year": year,
                     "secondsIntoYear": secs,

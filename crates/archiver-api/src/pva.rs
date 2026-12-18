@@ -36,7 +36,7 @@ use epics_rs::pva::server_native::{
 use archiver_core::retrieval::query::{Leading, parse_post_processor, query_data, sample_at};
 use archiver_core::retrieval::time::{instant_or, request_window};
 use archiver_core::storage::traits::StoragePlugin;
-use archiver_core::types::{ArchiverSample, ArchiverValue};
+use archiver_core::types::{ArchiverSample, ArchiverValue, epoch_parts};
 
 use crate::pv_data::requested_pv;
 use crate::services::traits::PvQueryRepository;
@@ -266,12 +266,9 @@ fn build_table_value(samples: &[ArchiverSample]) -> PvField {
     let mut statuses: Vec<ScalarValue> = Vec::with_capacity(samples.len());
 
     for s in samples {
-        let dur = s
-            .timestamp
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        secs.push(ScalarValue::Long(dur.as_secs() as i64));
-        nanos.push(ScalarValue::Int(dur.subsec_nanos() as i32));
+        let (s_secs, s_nanos) = epoch_parts(s.timestamp).unwrap_or_default();
+        secs.push(ScalarValue::Long(s_secs));
+        nanos.push(ScalarValue::Int(s_nanos as i32));
         let v = sample_to_double(&s.value);
         values.push(ScalarValue::Double(v));
         severities.push(ScalarValue::Int(s.severity));
@@ -341,6 +338,36 @@ mod tests {
     use std::sync::Arc;
 
     use crate::services::impls::RegistryRepository;
+
+    /// A time before 1970 is written as its epoch seconds, rounded down,
+    /// and the nanoseconds after them.
+    #[test]
+    fn a_time_before_1970_is_written_as_its_epoch_seconds() {
+        let before = SystemTime::UNIX_EPOCH - std::time::Duration::new(1, 250_000_000);
+        let PvField::Structure(table) = build_table_value(&[ArchiverSample::new(
+            before,
+            ArchiverValue::ScalarDouble(1.0),
+        )]) else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(columns))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let column = |name: &str| match columns.fields.iter().find(|(n, _)| n == name) {
+            Some((_, PvField::ScalarArray(v))) => v.clone(),
+            _ => panic!("no {name}"),
+        };
+        assert!(matches!(
+            column("secondsPastEpoch")[..],
+            [ScalarValue::Long(-2)]
+        ));
+        assert!(matches!(
+            column("nanoseconds")[..],
+            [ScalarValue::Int(750_000_000)]
+        ));
+    }
 
     /// Verify the NTTable layout matches what callers expect.
     #[test]

@@ -37,7 +37,7 @@ struct LastSampleStream {
     input: Box<dyn EventStream>,
     interval_secs: u64,
     /// Wall-clock-aligned bin (epoch_secs / interval_secs) of `pending`.
-    current_bin: Option<u64>,
+    current_bin: Option<i64>,
     /// Last sample seen in the current bin, awaiting bin close.
     pending: Option<ArchiverSample>,
 }
