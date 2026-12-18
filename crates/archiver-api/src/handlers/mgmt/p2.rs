@@ -78,6 +78,13 @@ pub async fn append_and_alias_pv(
         Ok(r) => r,
         Err(e) => return ApiError::BadRequest(e).into_response(),
     };
+    // A peer holding only a request for the PV is not its owner to
+    // forward to, yet archiving it here would make a second.
+    if state.pv_query.get_pv(pv_norm).ok().flatten().is_none()
+        && let Err(e) = super::pv_control::refuse_claimed_elsewhere(&state, pv_norm).await
+    {
+        return e.into_response();
+    }
     match state
         .archiver_cmd
         .archive_pv(pv_norm, &requested, protocol)

@@ -903,6 +903,87 @@ async fn test_mgmt_requests_refuse_while_a_peer_does_not_answer() {
     }
 }
 
+/// A peer holding a request for every `REQ:` name and archiving every
+/// `OWNED:` one.
+async fn start_claiming_peer() -> String {
+    #[derive(serde::Deserialize)]
+    struct Pv {
+        pv: String,
+    }
+    let app = axum::Router::new().route(
+        "/mgmt/bpl/getPVStatus",
+        axum::routing::get(
+            |axum::extract::Query(q): axum::extract::Query<Pv>| async move {
+                let status = if q.pv.starts_with("REQ:") {
+                    "Initial sampling"
+                } else if q.pv.starts_with("OWNED:") {
+                    "Being archived"
+                } else {
+                    "Not being archived"
+                };
+                axum::Json(serde_json::json!({"pvName": q.pv, "status": status}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A name a peer archives or holds a request for gets no row here, by
+/// any of the requests that would make one.
+#[tokio::test]
+async fn test_a_name_a_peer_claims_gets_no_row_here() {
+    let peer_url = start_claiming_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .import_pv(
+            "HERE:Source",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+            Some(archiver_core::registry::PvStatus::Paused),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            archiver_core::registry::Protocol::Ca,
+        )
+        .unwrap();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    let type_info = serde_json::json!({"DBRType": 6, "samplingMethod": "MONITOR"});
+    for (req, name) in [
+        (
+            get_request("/mgmt/bpl/appendAndAliasPV?pv=REQ:Append&aliasname=REQ:AppendAlias"),
+            "REQ:Append",
+        ),
+        (
+            Request::builder()
+                .method("POST")
+                .uri("/mgmt/bpl/putPVTypeInfo?pv=REQ:Typed&createnew=true")
+                .header("content-type", "application/json")
+                .body(Body::from(type_info.to_string()))
+                .unwrap(),
+            "REQ:Typed",
+        ),
+        (
+            get_request("/mgmt/bpl/renamePV?pv=HERE:Source&newname=OWNED:Renamed"),
+            "OWNED:Renamed",
+        ),
+    ] {
+        let uri = req.uri().to_string();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let text = body_to_string(resp.into_body()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {text}");
+        assert!(local_reg.get_pv(name).unwrap().is_none(), "{uri}");
+    }
+}
+
 /// A peer that says it archives every PV and drops every other request.
 async fn start_owner_that_drops_requests() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -27,6 +27,24 @@ fn peer_archive_request(req: &ArchivePvRequest) -> serde_json::Value {
 pub(super) const PEER_SILENT: &str =
     "a cluster peer did not answer whether it archives this PV; not archived here";
 
+/// Refuse to give `pv` a row here while a peer archives it or holds a
+/// request for it, or one that might did not answer: the name would
+/// have two owners.
+pub(super) async fn refuse_claimed_elsewhere(state: &AppState, pv: &str) -> Result<(), ApiError> {
+    let Some(cluster) = state.cluster.as_ref() else {
+        return Ok(());
+    };
+    match cluster.remote_pv_status_detailed(pv).await {
+        RemoteStatusOutcomeDto::NotArchived => Ok(()),
+        RemoteStatusOutcomeDto::Found(_) => Err(ApiError::Conflict(format!(
+            "PV {pv} is already archived on another appliance"
+        ))),
+        RemoteStatusOutcomeDto::ApplianceDown => {
+            Err(ApiError::Conflict(format!("PV {pv}: {PEER_SILENT}")))
+        }
+    }
+}
+
 /// Whether this appliance archives `pv` or holds a request for it: Java's
 /// ArchivePVAction answers "Already submitted" then, before it looks
 /// elsewhere. The answer must not wait for the PV's op lock, for a
@@ -363,19 +381,8 @@ async fn archive_single_pv(
         return crate::usecases::archive_pv::already_submitted(pv).into_response();
     }
 
-    if !is_proxied && let Some(ref cluster) = state.cluster {
-        match cluster.remote_pv_status_detailed(pv).await {
-            RemoteStatusOutcomeDto::NotArchived => {}
-            RemoteStatusOutcomeDto::Found(_) => {
-                return ApiError::Conflict(format!(
-                    "PV {pv} is already archived on another appliance"
-                ))
-                .into_response();
-            }
-            RemoteStatusOutcomeDto::ApplianceDown => {
-                return ApiError::Conflict(format!("PV {pv}: {PEER_SILENT}")).into_response();
-            }
-        }
+    if !is_proxied && let Err(e) = refuse_claimed_elsewhere(state, pv).await {
+        return e.into_response();
     }
 
     match crate::usecases::archive_pv::archive_pv(

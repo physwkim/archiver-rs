@@ -245,6 +245,9 @@ pub async fn put_pv_type_info(
             q.pv
         )));
     }
+    if !exists {
+        super::pv_control::refuse_claimed_elsewhere(&state, &q.pv).await?;
+    }
 
     // Defaults pulled from the existing record on override, or from body alone
     // on create. Required fields (dbr_type, sample mode) must be present on
@@ -492,6 +495,9 @@ pub async fn rename_pv(
             q.pv
         ))
         .into_response();
+    }
+    if let Err(e) = super::pv_control::refuse_claimed_elsewhere(&state, &q.newname).await {
+        return e.into_response();
     }
     // Both names are held from the checks on: a resume of the source, or
     // an archive of the destination, waits until the copy and both rows
