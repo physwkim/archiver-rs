@@ -1736,15 +1736,17 @@ impl ChannelManager {
     /// registry record.
     async fn resubscribe_pva(&self, pv_name: &str) -> anyhow::Result<()> {
         let _g = self.lock_op(pv_name).await?;
+        // Read before the old generation stops: past that point only a
+        // shutdown, which stops every PV, can keep the new one out.
+        let record = self
+            .registry
+            .get_pv(pv_name)?
+            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
         let Some((_key, old)) = self.channels.remove(pv_name) else {
             return Ok(());
         };
         old.cancel_token.cancel();
         old.tasks.close();
-        let record = self
-            .registry
-            .get_pv(pv_name)?
-            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
         self.start_archiving_internal(&record).await
     }
 
