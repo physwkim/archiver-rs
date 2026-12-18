@@ -362,28 +362,22 @@ pub async fn reassign_appliance(
     let preflight_pv = canonical.clone();
     let preflight = tokio::task::spawn_blocking(move || {
         let preflight_deadline = std::time::Instant::now() + PREFLIGHT_MAX_DURATION;
-        let mut preflight_count = 0usize;
-        if let Some(mut s) = merged(preflight_streams) {
-            while let Ok(Some(_)) = s.next_event() {
-                preflight_count += 1;
-                if preflight_count > MAX_MIGRATION_SAMPLES {
-                    return Err(ApiError::BadRequest(format!(
-                        "PV '{}' has more than {} samples; split the migration \
-                         by time window before retrying",
-                        preflight_pv, MAX_MIGRATION_SAMPLES,
-                    )));
-                }
+        walk_capped(
+            &preflight_pv,
+            preflight_streams,
+            MAX_MIGRATION_SAMPLES,
+            |_| {
                 if std::time::Instant::now() > preflight_deadline {
                     return Err(ApiError::Internal(format!(
                         "preflight scan for '{}' exceeded {}s; try a narrower \
-                         time window or check storage health",
+                     time window or check storage health",
                         preflight_pv,
                         PREFLIGHT_MAX_DURATION.as_secs(),
                     )));
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     })
     .await;
     match preflight {
@@ -453,42 +447,35 @@ async fn migrate_held(
         .await
         .map_err(ApiError::internal)?;
 
+    let owned_pv = pv.to_string();
     let read = tokio::task::spawn_blocking(move || {
         let mut samples_json: Vec<serde_json::Value> = Vec::new();
-        if let Some(mut s) = merged(streams) {
-            while let Some(sample) = s.next_event()? {
-                if samples_json.len() >= MAX_MIGRATION_SAMPLES {
-                    // Reached the cap during the post-pause re-read
-                    // (a few samples landed between preflight and
-                    // pause). Accept what we have — operator can run
-                    // again to migrate the rest.
-                    break;
-                }
-                let secs = sample
-                    .timestamp
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let nanos = sample
-                    .timestamp
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos())
-                    .unwrap_or(0);
-                samples_json.push(serde_json::json!({
-                    "secs": secs,
-                    "nanos": nanos,
-                    "value": archiver_value_to_json_v4(&sample.value),
-                    "severity": sample.severity,
-                    "status": sample.status,
-                }));
-            }
-        }
-        anyhow::Ok(samples_json)
+        walk_capped(&owned_pv, streams, MAX_MIGRATION_SAMPLES, |sample| {
+            let secs = sample
+                .timestamp
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let nanos = sample
+                .timestamp
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            samples_json.push(serde_json::json!({
+                "secs": secs,
+                "nanos": nanos,
+                "value": archiver_value_to_json_v4(&sample.value),
+                "severity": sample.severity,
+                "status": sample.status,
+            }));
+            Ok(())
+        })?;
+        Ok(samples_json)
     })
     .await;
     let samples_json = match read {
         Ok(Ok(samples)) => samples,
-        Ok(Err(e)) => return Err(ApiError::internal(e)),
+        Ok(Err(e)) => return Err(e),
         Err(e) => return Err(ApiError::internal(e)),
     };
 
@@ -535,6 +522,32 @@ async fn migrate_held(
         tracing::warn!(pv, "failed to delete migrated source data: {e}");
     }
     Ok(count)
+}
+
+/// Hands each of `pv`'s samples to `each`, failing past `cap` samples:
+/// a migration hands over all of a PV's samples or none, as the source's
+/// are deleted after.
+fn walk_capped(
+    pv: &str,
+    streams: Vec<Box<dyn EventStream>>,
+    cap: usize,
+    mut each: impl FnMut(archiver_core::types::ArchiverSample) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let Some(mut s) = merged(streams) else {
+        return Ok(());
+    };
+    let mut count = 0usize;
+    while let Some(sample) = s.next_event().map_err(ApiError::internal)? {
+        count += 1;
+        if count > cap {
+            return Err(ApiError::BadRequest(format!(
+                "PV '{pv}' has more than {cap} samples; split the migration \
+                 by time window before retrying",
+            )));
+        }
+        each(sample)?;
+    }
+    Ok(())
 }
 
 const MAX_MIGRATION_SAMPLES: usize = 500_000;
@@ -1156,4 +1169,55 @@ pub async fn creation_time_report_for_appliance(State(state): State<AppState>) -
             .cmp(b["createdAt"].as_str().unwrap_or(""))
     });
     axum::Json(entries).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use archiver_core::storage::partition::PartitionGranularity;
+    use archiver_core::storage::plainpb::PlainPbStoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    use super::*;
+
+    /// A PV past the cap fails whole, never cut at the cap: what is not
+    /// handed over would be deleted with the rest.
+    #[tokio::test]
+    async fn walk_capped_fails_a_pv_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            PlainPbStoragePlugin::new("sts", dir.path().to_path_buf(), PartitionGranularity::Hour);
+        for i in 0..3 {
+            let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i);
+            storage
+                .append_event(
+                    "PV:Cap",
+                    ArchDbType::ScalarDouble,
+                    &ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let storage = &storage;
+        let walk = |cap| async move {
+            let streams = storage
+                .get_data(
+                    "PV:Cap",
+                    UNIX_EPOCH,
+                    UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+                )
+                .await
+                .unwrap();
+            let mut seen = 0;
+            walk_capped("PV:Cap", streams, cap, |_| {
+                seen += 1;
+                Ok(())
+            })
+            .map(|()| seen)
+        };
+        assert_eq!(walk(3).await.unwrap(), 3);
+        assert!(matches!(walk(2).await, Err(ApiError::BadRequest(_))));
+    }
 }
