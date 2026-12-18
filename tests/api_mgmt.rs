@@ -2402,6 +2402,34 @@ async fn test_registry_rewrites_keep_the_pva_protocol() {
     );
 }
 
+/// importConfig refuses a record whose DBR type it does not know instead
+/// of archiving the PV as a double.
+#[tokio::test]
+async fn test_import_config_refuses_an_unknown_dbr_type() {
+    let (app, _engine, registry, _dir) = build_test_app_with_fake_engine().await;
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([{
+                "pvName": "IMPORT:Odd",
+                "DBRType": 99,
+                "samplingMethod": "Monitor",
+                "samplingPeriod": 0.0,
+                "elementCount": 1,
+            }]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert_eq!(body["imported"], 0);
+    assert_eq!(
+        body["errors"],
+        serde_json::json!(["IMPORT:Odd: unknown DBRType 99"])
+    );
+    assert!(registry.get_pv("IMPORT:Odd").unwrap().is_none());
+}
+
 #[tokio::test]
 async fn test_receive_pv_migration_keeps_the_protocol() {
     let (app, registry, _dir) = build_test_app_with_pvs().await;

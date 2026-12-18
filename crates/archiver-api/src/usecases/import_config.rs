@@ -28,8 +28,10 @@ pub async fn import_config(
             errors.push(format!("{}: already being archived", r.pv_name));
             continue;
         }
-        let dbr_type = archiver_core::types::ArchDbType::from_i32(r.dbr_type)
-            .unwrap_or(archiver_core::types::ArchDbType::ScalarDouble);
+        let Some(dbr_type) = archiver_core::types::ArchDbType::from_i32(r.dbr_type) else {
+            errors.push(format!("{}: unknown DBRType {}", r.pv_name, r.dbr_type));
+            continue;
+        };
         let sample_mode = match parse_sample_mode(
             Some(r.sampling_method.as_str()),
             if r.sampling_period > 0.0 {
