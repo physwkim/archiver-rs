@@ -72,6 +72,7 @@ pub trait PvCommandRepository: Send + Sync {
         protocol: Protocol,
     ) -> anyhow::Result<()>;
 
+    fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool>;
     fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<bool>;
     fn update_policy_name(&self, pv: &str, policy_name: Option<&str>) -> anyhow::Result<bool>;
     fn add_alias(&self, alias: &str, target: &str) -> anyhow::Result<()>;

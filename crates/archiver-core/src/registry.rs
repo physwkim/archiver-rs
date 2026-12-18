@@ -491,7 +491,7 @@ impl PvRegistry {
         if let Some((_, Some(target))) = &existing {
             anyhow::bail!("'{pv_name}' is an alias for '{target}'; archive the target PV instead");
         }
-        // Only changeTypeForPV (import_pv, after converting the stored
+        // Only changeTypeForPV (retype_pv, after converting the stored
         // partitions) may change a PV's type. A re-archive that finds
         // another native type at the IOC would flip the registry while
         // the current partition keeps its header type, and every append
@@ -744,6 +744,17 @@ impl PvRegistry {
         Ok(rows > 0)
     }
 
+    /// Set a PV's DBR type: changeTypeForPV's, once it has converted the
+    /// PV's stored partitions to `dbr_type`.
+    pub fn retype_pv(&self, pv_name: &str, dbr_type: ArchDbType) -> anyhow::Result<bool> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute(
+            "UPDATE pv_info SET dbr_type = ?1, updated_at = ?2 WHERE pv_name = ?3",
+            params![dbr_type as i32, Utc::now().to_rfc3339(), pv_name],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Update PREC and EGU metadata for a PV.
     pub fn update_metadata(
         &self,
@@ -790,6 +801,22 @@ impl PvRegistry {
         let conn = self.lock_conn()?;
         if alias_for.is_none() {
             refuse_shared_storage_key(&conn, pv_name)?;
+        }
+        let stored: Option<i32> = conn
+            .query_row(
+                "SELECT dbr_type FROM pv_info WHERE pv_name = ?1",
+                params![pv_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(stored) = stored
+            && stored != dbr_type as i32
+        {
+            anyhow::bail!(
+                "'{pv_name}' is registered as {:?}; an import cannot change it to \
+                 {dbr_type:?} — use changeTypeForPV",
+                ArchDbType::from_i32(stored)
+            );
         }
         let now = Utc::now().to_rfc3339();
         let (mode_str, period) = sample_mode.to_db()?;
@@ -1584,7 +1611,7 @@ mod tests {
 
     /// An import owns the metadata columns only: the committed
     /// last_timestamp of an archived PV survives putPVTypeInfo and
-    /// changeTypeForPV, which both go through `import_pv`.
+    /// changeTypeForPV.
     #[test]
     fn import_pv_keeps_the_committed_last_timestamp() {
         let reg = PvRegistry::in_memory().unwrap();
@@ -1600,7 +1627,7 @@ mod tests {
 
         reg.import_pv(
             "PV:Imported",
-            ArchDbType::ScalarInt,
+            ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
             PvStatus::Paused,
@@ -1613,12 +1640,51 @@ mod tests {
             Protocol::Ca,
         )
         .unwrap();
+        assert!(reg.retype_pv("PV:Imported", ArchDbType::ScalarInt).unwrap());
 
         let r = reg.get_pv("PV:Imported").unwrap().unwrap();
         assert_eq!(r.last_timestamp, Some(ts));
         assert_eq!(r.dbr_type, ArchDbType::ScalarInt);
         assert_eq!(r.status, PvStatus::Paused);
         assert_eq!(r.prec.as_deref(), Some("0"));
+    }
+
+    /// Only changeTypeForPV, which converts the stored partitions, changes
+    /// a PV's type: an import of another type, or of another element
+    /// count that makes a waveform of a scalar, is refused.
+    #[test]
+    fn import_pv_refuses_to_change_a_stored_type() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv(
+            "PV:Typed",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+        let import = |dbr_type, element_count| {
+            reg.import_pv(
+                "PV:Typed",
+                dbr_type,
+                &SampleMode::Monitor,
+                element_count,
+                PvStatus::Paused,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import(ArchDbType::ScalarInt, 1).is_err());
+        assert!(import(ArchDbType::ScalarDouble, 4).is_err());
+        assert_eq!(
+            reg.get_pv("PV:Typed").unwrap().unwrap().dbr_type,
+            ArchDbType::ScalarDouble
+        );
+        import(ArchDbType::ScalarDouble, 1).unwrap();
     }
 
     #[test]

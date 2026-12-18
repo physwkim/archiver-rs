@@ -246,20 +246,7 @@ pub async fn change_type_for_pv(
         }
     };
     drop(no_moves_in_flight);
-    if let Err(e) = state.pv_cmd.import_pv(
-        &canonical,
-        new_type,
-        &record.sample_mode,
-        record.element_count,
-        PvStatus::Paused,
-        Some(&record.created_at.to_rfc3339()),
-        record.prec.as_deref(),
-        record.egu.as_deref(),
-        record.alias_for.as_deref(),
-        &record.archive_fields,
-        record.policy_name.as_deref(),
-        record.protocol,
-    ) {
+    if let Err(e) = state.pv_cmd.retype_pv(&canonical, new_type) {
         return ApiError::internal(e).into_response();
     }
     axum::Json(serde_json::json!({

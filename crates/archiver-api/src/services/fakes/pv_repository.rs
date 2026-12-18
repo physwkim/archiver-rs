@@ -325,6 +325,16 @@ impl PvCommandRepository for InMemoryPvRepository {
         Ok(())
     }
 
+    fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool> {
+        if let Some(record) = self.pvs.lock().unwrap().get_mut(pv) {
+            record.dbr_type = dbr_type;
+            record.updated_at = chrono::Utc::now();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<bool> {
         if let Some(record) = self.pvs.lock().unwrap().get_mut(pv) {
             record.archive_fields = fields.to_vec();

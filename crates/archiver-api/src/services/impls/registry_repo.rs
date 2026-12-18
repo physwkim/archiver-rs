@@ -145,6 +145,10 @@ impl PvCommandRepository for RegistryRepository {
         )
     }
 
+    fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool> {
+        self.inner.retype_pv(pv, dbr_type)
+    }
+
     fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<bool> {
         self.inner.update_archive_fields(pv, fields)
     }

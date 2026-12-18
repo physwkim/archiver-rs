@@ -297,6 +297,15 @@ pub async fn put_pv_type_info(
         .element_count
         .or_else(|| existing.as_ref().map(|r| r.element_count))
         .unwrap_or(1);
+    if let Some(r) = &existing
+        && r.dbr_type != dbr_type.with_element_count(element_count)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "'{}' is registered as {:?}; its stored data is not converted here — \
+             use changeTypeForPV",
+            q.pv, r.dbr_type
+        )));
+    }
 
     // A new type info starts paused (PutPVTypeInfo.java:81-84, 186); an
     // override keeps the status, which only pause/resume may change.

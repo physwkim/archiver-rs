@@ -2494,6 +2494,34 @@ async fn test_rename_pv_refuses_an_invalid_new_name_before_touching_data() {
     assert_eq!(src.status, PvStatus::Paused);
 }
 
+/// putPVTypeInfo does not convert stored data, so it refuses to change an
+/// archived PV's type; changeTypeForPV does that.
+#[tokio::test]
+async fn test_put_pv_type_info_refuses_a_type_change() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    for body in [
+        serde_json::json!({"DBRType": archiver_core::types::ArchDbType::ScalarInt as i32}),
+        serde_json::json!({"elementCount": 8}),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/mgmt/bpl/putPVTypeInfo?pv=SIM:Sine&override=true",
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        let r = reg.get_pv("SIM:Sine").unwrap().unwrap();
+        assert_eq!(
+            r.dbr_type,
+            archiver_core::types::ArchDbType::ScalarDouble,
+            "{body}"
+        );
+        assert_eq!(r.element_count, 1, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn test_put_pv_type_info_pauses_only_a_new_type_info() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
