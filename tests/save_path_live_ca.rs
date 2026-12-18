@@ -1523,6 +1523,93 @@ async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
     s.finish().await;
 }
 
+/// A re-archive of a PV the registry holds is not kept when the PV does
+/// not connect: Java's archive workflow is only for a PV it does not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rearchive_of_a_known_pv_that_does_not_connect_is_not_kept() {
+    const PV: &str = "SMOKE:CA:KNOWN";
+    let s = Stack::start(PV).await;
+    s.registry
+        .register_pv(
+            MISSING_PV,
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    s.registry.set_status(MISSING_PV, PvStatus::Paused).unwrap();
+    let err = s
+        .mgr
+        .archive_pv(
+            MISSING_PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("connect"), "{err}");
+    assert!(s.registry.archive_requests().unwrap().is_empty());
+    assert!(
+        !s.mgr
+            .get_never_connected_pvs()
+            .contains(&MISSING_PV.to_string())
+    );
+    s.finish().await;
+}
+
+/// A kept request whose PV is registered meanwhile ends when its PV
+/// connects, leaving the registered PV as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_request_ends_when_its_pv_was_registered_meanwhile() {
+    const PV: &str = "SMOKE:CA:REGISTERED";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+    registry
+        .register_pv(PV, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    registry.set_status(PV, PvStatus::Paused).unwrap();
+
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !registry.archive_requests().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request was never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        registry.get_pv(PV).unwrap().unwrap().status,
+        PvStatus::Paused
+    );
+    assert!(mgr.get_connection_info(PV).is_none());
+    mgr.shutdown().await;
+    server_task.abort();
+}
+
 /// A request kept by an earlier run resumes, and archives its PV once
 /// an IOC serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1276,7 +1276,9 @@ impl ChannelManager {
             .await
         {
             Ok(()) => Ok(Archived::Started),
-            Err(e) if e.is::<NotConnected>() => {
+            // Java's archive workflow is for a PV it holds no record of; a
+            // re-archive of a known one fails as it did.
+            Err(e) if e.is::<NotConnected>() && self.registry.get_pv(pv_name)?.is_none() => {
                 let requested_at = self
                     .registry
                     .put_archive_request(pv_name, requested, protocol)?;
@@ -1384,6 +1386,17 @@ impl ChannelManager {
                         "Archive request given up: not connected in {ARCHIVE_GIVE_UP:?}"
                     );
                     break;
+                }
+                match mgr.registry.get_pv(pv) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        info!(pv, "Archive request ended: the PV was registered meanwhile");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(pv, "Archive request not tried: {e:#}");
+                        continue;
+                    }
                 }
                 match mgr
                     .attempt_archive(pv, &request.sampling, request.protocol, &pending)
