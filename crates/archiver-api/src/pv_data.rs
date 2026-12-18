@@ -467,10 +467,13 @@ fn resolve_post_processor(
     rp: &RetrievalParams,
 ) -> Option<Box<dyn archiver_core::storage::traits::PostProcessor>> {
     if let Some(ref spec) = rp.pp_spec {
-        if let Some(points) = spec
-            .strip_prefix("optimized_")
-            .and_then(|s| s.parse::<u64>().ok())
-        {
+        // Java's default is 1000 points (Optimized.java:36).
+        let points = match spec.strip_prefix("optimized") {
+            Some("") => Some(1000),
+            Some(rest) => rest.strip_prefix('_').and_then(|n| n.parse::<u64>().ok()),
+            None => None,
+        };
+        if let Some(points) = points {
             return Some(Box::new(Optimized::new(points, rp.start, rp.end)));
         }
         return parse_post_processor(spec, rp.start, rp.end);

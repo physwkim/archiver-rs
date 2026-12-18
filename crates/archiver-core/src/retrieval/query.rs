@@ -199,7 +199,9 @@ impl EventStream for SingleSampleStream {
 }
 
 /// Parse a post-processor spec like "mean_600" or "firstSample_3600" for
-/// a request over `[start, end]`.
+/// a request over `[start, end]`. Named without an interval, it takes
+/// Java's default of [`DEFAULT_SUMMARIZING_INTERVAL_SECS`]
+/// (SummaryStatsPostProcessor.java:117-127); `ncount` takes none.
 ///
 /// Java's `SummaryStatsPostProcessor` enforces `intervalSecs >= 1`
 /// (CSSTUDIO-2134) — without that floor, `mean_0` makes every sample its
@@ -212,16 +214,15 @@ pub fn parse_post_processor(
     start: SystemTime,
     end: SystemTime,
 ) -> Option<Box<dyn PostProcessor>> {
-    let parts: Vec<&str> = spec.splitn(2, '_').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let interval = u64::try_from(parts[1].parse::<i32>().ok()?).ok()?;
+    let (name, interval) = match spec.split_once('_') {
+        Some((name, interval)) => (name, u64::try_from(interval.parse::<i32>().ok()?).ok()?),
+        None => (spec, DEFAULT_SUMMARIZING_INTERVAL_SECS),
+    };
     if interval == 0 {
         return None;
     }
     use crate::retrieval::postprocessors::{counts, last_sample, statistics};
-    match parts[0] {
+    match name {
         "firstSample" => Some(Box::new(
             crate::etl::decimation::FirstSampleDecimation::new(interval),
         )),
@@ -246,7 +247,8 @@ use chrono::Datelike;
 // - Data older than 2 weeks: firstSample binning (one per 15-minute bin)
 
 const TWO_WEEKS_SECS: u64 = 2 * 7 * 86400;
-const SPARSIFY_INTERVAL_SECS: u64 = 900; // 15 minutes (PostProcessors.DEFAULT_SUMMARIZING_INTERVAL)
+/// Java's `PostProcessors.DEFAULT_SUMMARIZING_INTERVAL`, 15 minutes.
+pub const DEFAULT_SUMMARIZING_INTERVAL_SECS: u64 = 900;
 
 pub struct TwoWeekRawProcessor;
 
@@ -256,7 +258,7 @@ impl PostProcessor for TwoWeekRawProcessor {
     }
 
     fn interval_secs(&self) -> u64 {
-        SPARSIFY_INTERVAL_SECS
+        DEFAULT_SUMMARIZING_INTERVAL_SECS
     }
 
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
@@ -264,7 +266,7 @@ impl PostProcessor for TwoWeekRawProcessor {
         Box::new(TwoWeekRawStream {
             input,
             two_weeks_ago,
-            interval_secs: SPARSIFY_INTERVAL_SECS,
+            interval_secs: DEFAULT_SUMMARIZING_INTERVAL_SECS,
             last_bin: None,
         })
     }
@@ -402,6 +404,23 @@ mod tests {
         ] {
             assert!(parse_post_processor(spec, t, t).is_none(), "{spec}");
         }
+    }
+
+    /// Named without an interval, a post-processor takes Java's default;
+    /// `ncount` takes none.
+    #[test]
+    fn a_post_processor_without_an_interval_takes_javas_default() {
+        let t = SystemTime::UNIX_EPOCH;
+        for spec in ["mean", "max", "count", "firstSample", "lastSample"] {
+            let pp = parse_post_processor(spec, t, t).unwrap_or_else(|| panic!("{spec}"));
+            assert_eq!(
+                pp.interval_secs(),
+                DEFAULT_SUMMARIZING_INTERVAL_SECS,
+                "{spec}"
+            );
+        }
+        assert!(parse_post_processor("ncount", t, t).is_some());
+        assert!(parse_post_processor("nosuch", t, t).is_none());
     }
 
     #[test]
