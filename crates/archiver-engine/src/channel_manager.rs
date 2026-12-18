@@ -868,8 +868,8 @@ pub struct PvCounters {
     /// loop falling behind producer). Surfaces as
     /// `getDroppedEventsBufferOverflowReport`.
     pub buffer_overflow_drops: AtomicU64,
-    /// Number of events whose timestamp went backwards relative to the
-    /// previously-stored event. Java archiver's
+    /// Samples dropped for their timestamp, as
+    /// [`Self::timestamp_dropped`] counts them. Java archiver's
     /// `DroppedEventsTimestampReport`.
     pub timestamp_drops: AtomicU64,
     /// Number of events whose runtime DBR type didn't match the
@@ -937,6 +937,9 @@ pub struct PvCounters {
     /// PV (the dispatcher's consistent hash pins each PV to one
     /// shard); not part of the reported snapshot.
     pub ordering_last_ts_nanos: AtomicU64,
+    /// The timestamp of the last sample counted in `timestamp_drops`
+    /// since one was stored; 0 when none.
+    last_dropped_ts_nanos: AtomicU64,
     /// `true` once the owning shard seeded `ordering_last_ts_nanos`
     /// from the store (`seed_ordering_gate`): once per life of the
     /// counters, so a resume does not read the store again.
@@ -974,6 +977,7 @@ impl Default for PvCounters {
             shutdown_abandoned_drops: AtomicU64::new(0),
             flush_losses: AtomicU64::new(0),
             ordering_last_ts_nanos: AtomicU64::new(0),
+            last_dropped_ts_nanos: AtomicU64::new(0),
             gate_seeded: AtomicBool::new(false),
             in_flight: AtomicU64::new(0),
             settled: tokio::sync::Notify::new(),
@@ -982,6 +986,20 @@ impl Default for PvCounters {
 }
 
 impl PvCounters {
+    /// A sample at `ts` was dropped for its timestamp. Counted as Java's
+    /// `ArchiveChannel.addValueToBuffer` counts it: not when `ts` is the
+    /// stored high-water (the same event again), nor again for the
+    /// timestamp of the last drop counted.
+    fn timestamp_dropped(&self, ts: SystemTime) {
+        let nanos = unix_nanos(ts);
+        if nanos == self.ordering_last_ts_nanos.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.last_dropped_ts_nanos.swap(nanos, Ordering::Relaxed) != nanos {
+            self.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// An event of this PV arrived at `now`; only [`Link::sample`] says so.
     fn received(&self, now: SystemTime) {
         let secs = unix_secs(now);
@@ -2855,7 +2873,7 @@ fn pva_handle_event(
 
     let reading = Reading::from_pva(value, field);
     if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first) {
-        counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+        counters.timestamp_dropped(reading.timestamp);
         debug!(
             pv = pv_name,
             ts = ?reading.timestamp,
@@ -3401,7 +3419,7 @@ async fn monitor_loop(
                                 server_ioc_drift_secs,
                                 first,
                             ) {
-                                counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+                                counters.timestamp_dropped(reading.timestamp);
                                 debug!(
                                     pv = pv_name,
                                     ts = ?reading.timestamp,
@@ -5914,7 +5932,7 @@ async fn shard_handle_sample(
             }
         }
         if order != Order::Newer {
-            c.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+            c.timestamp_dropped(ts);
             debug!(
                 shard = shard_idx,
                 pv = pv_sample.pv_name,
@@ -5998,6 +6016,7 @@ async fn shard_handle_sample(
     if let Some(ref c) = counters_for_post {
         c.ordering_last_ts_nanos
             .fetch_max(ts_nanos, Ordering::Relaxed);
+        c.last_dropped_ts_nanos.store(0, Ordering::Relaxed);
     }
     match res {
         Ok(Ok(Ok(()))) => {

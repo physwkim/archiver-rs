@@ -366,7 +366,7 @@ async fn resume_does_not_re_store_the_current_value() {
         "the redelivered current value was stored again: {got:?}"
     );
     let c = counters(&s.mgr, PV);
-    assert_eq!(c.timestamp_drops, 1, "{c:?}");
+    assert_eq!(c.timestamp_drops, 0, "{c:?}");
     assert_eq!(c.storage_write_errors, 0, "{c:?}");
     let next = stored_sample(&s, t0, &second).await;
     assert_eq!(
@@ -474,7 +474,7 @@ async fn restart_does_not_re_store_the_committed_value() {
         "the redelivered committed value was stored again: {got:?}"
     );
     let c = counters(&mgr2, PV);
-    assert_eq!(c.timestamp_drops, 1, "{c:?}");
+    assert_eq!(c.timestamp_drops, 0, "{c:?}");
     assert_eq!(c.events_stored, 1, "{c:?}");
     assert_eq!(c.storage_write_errors, 0, "{c:?}");
 
@@ -883,7 +883,7 @@ async fn restart_with_a_registry_behind_the_store_does_not_re_store_the_value() 
         "the redelivered value on disk was stored again: {got:?}"
     );
     let c = counters(&mgr2, PV);
-    assert_eq!(c.timestamp_drops, 1, "{c:?}");
+    assert_eq!(c.timestamp_drops, 0, "{c:?}");
     assert_eq!(c.events_stored, 1, "{c:?}");
 
     stop_restarted(PV, mgr2, pool2, pool2_shutdown).await;

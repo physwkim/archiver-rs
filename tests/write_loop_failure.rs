@@ -2019,7 +2019,8 @@ async fn shutdown_drain_delivers_the_main_queue_tail_to_every_shard() {
 
 /// The ordering gate requires a strictly newer timestamp: a sample
 /// carrying the last accepted timestamp is the same event redelivered
-/// (CA and PVA resend the current value on every connect).
+/// (CA and PVA resend the current value on every connect), dropped
+/// without a count, as Java's `ArchiveChannel.addValueToBuffer` drops it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn equal_timestamp_sample_is_dropped_as_a_redelivery() {
     let cfg = fast_cfg();
@@ -2046,7 +2047,7 @@ async fn equal_timestamp_sample_is_dropped_as_a_redelivery() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    assert_eq!(counters.timestamp_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.timestamp_drops.load(Ordering::Relaxed), 0);
     let stored: Vec<SystemTime> = storage
         .appends_snapshot()
         .into_iter()
@@ -2055,6 +2056,29 @@ async fn equal_timestamp_sample_is_dropped_as_a_redelivery() {
     assert_eq!(stored, vec![t1, t2]);
 
     shutdown(sd_tx, join).await;
+}
+
+/// An older sample is counted once for its timestamp until a newer one
+/// is stored, as Java's `PVMetrics.addTimestampWrongEventCount` counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_timestamp_counts_once_until_a_sample_is_stored() {
+    let (t1, t2, t3) = (ts(1000), ts(1001), ts(1002));
+    let (stored, drops) = seed_case(
+        None,
+        None,
+        &[
+            (t2, 1.0),
+            (t1, 2.0),
+            (t1, 3.0),
+            (t3, 4.0),
+            (t1, 5.0),
+            (t3, 6.0),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(stored, vec![t2, t3]);
+    assert_eq!(drops, 2);
 }
 
 fn nanos(t: SystemTime) -> u64 {
@@ -2136,7 +2160,7 @@ async fn gate_seeds_from_a_store_tail_ahead_of_the_registry() {
     )
     .await;
     assert_eq!(stored, vec![ts(1001)]);
-    assert_eq!(drops, 1);
+    assert_eq!(drops, 0);
 }
 
 /// A tier under `SKIP_<TIER>_FOR_RETRIEVAL` is hidden from readers,
@@ -2155,7 +2179,7 @@ async fn gate_seeds_from_a_tail_hidden_from_retrieval() {
     )
     .await;
     assert_eq!(stored, vec![ts(1001)]);
-    assert_eq!(drops, 1);
+    assert_eq!(drops, 0);
 }
 
 /// A registry seed ahead of the store (power loss with
