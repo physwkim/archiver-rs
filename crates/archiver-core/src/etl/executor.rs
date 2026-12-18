@@ -254,23 +254,26 @@ impl EtlExecutor {
         Ok(runs)
     }
 
-    /// One PV's ETL as of `now`, as its own task holding the PV's files;
-    /// `None`, for a later run, when another move or a mgmt change works
-    /// on them now. Work still going after one ETL period, as on a file
-    /// whose I/O hangs, is left running, failed, so the run goes on to
-    /// the next PV; later runs skip the PV until that work ends. Only one
-    /// PV is left at a time: on a dead mount every PV hangs, and leaving
-    /// each would pile up blocking threads.
+    /// One PV's ETL as of `now`, as its own task holding the PV's files.
+    /// A run waits up to one ETL period for another move or a mgmt change
+    /// to free the files, and `None`, for a later run, past that or when
+    /// that work was left running: a PV the other stage holds at each of
+    /// its runs would otherwise never move. Work still going after one
+    /// period, as on a file whose I/O hangs, is left running, failed, so
+    /// the run goes on to the next PV; later runs skip the PV until that
+    /// work ends. Only one PV is left at a time: on a dead mount every PV
+    /// hangs, and leaving each would pile up blocking threads.
     async fn run_pv(&self, pv: &str, now: SystemTime) -> Option<anyhow::Result<()>> {
-        let held = self.pv_locks.try_lock(pv)?;
+        let wait = Duration::from_secs(self.period_secs);
+        let held = self.pv_locks.lock_within(pv, wait).await?;
         let (this, owned) = (self.mover(), pv.to_string());
         let mut work =
             tokio::spawn(async move { Self::run_pv_owned(&this, &held, &owned, now).await });
-        let wait = Duration::from_secs(self.period_secs);
         let done = match tokio::time::timeout(wait, &mut work).await {
             Ok(done) => done,
             Err(_) => match self.left_running.clone().try_acquire_owned() {
                 Ok(slot) => {
+                    self.pv_locks.mark_left_running(pv);
                     let pv = pv.to_string();
                     tokio::spawn(async move {
                         match work.await {
@@ -1665,13 +1668,13 @@ mod tests {
     }
 
     /// A run leaves a PV whose files another move or a mgmt change works
-    /// on for a later run, and moves the other PVs meanwhile.
+    /// on past one ETL period for a later run, and moves the other PVs.
     #[tokio::test]
     async fn a_busy_pv_holds_up_no_other_pv_of_the_run() {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest, 3600, 0, 0)
+        let exec = EtlExecutor::new(src.clone(), dest, 1, 0, 0)
             .with_pv_registry(registry_with(&["ETL:Busy", "ETL:Free"]));
         let mut older = Vec::new();
         for pv in ["ETL:Busy", "ETL:Free"] {
@@ -1734,7 +1737,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 1, 0, 0)
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 2, 0, 0)
             .with_pv_registry(registry_with(&["ETL:A-Hung", "ETL:B-Free"]));
         let mut older = Vec::new();
         for pv in ["ETL:A-Hung", "ETL:B-Free"] {
@@ -1746,8 +1749,9 @@ mod tests {
         };
 
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
-        for run in 0..2 {
-            tokio::time::timeout(Duration::from_secs(5), exec.run_once(at))
+        for (run, takes) in [(0, Duration::from_secs(5)), (1, Duration::from_secs(1))] {
+            // The second run skips the PV left running at once.
+            tokio::time::timeout(takes, exec.run_once(at))
                 .await
                 .expect("the run goes on past the hung PV")
                 .unwrap();
@@ -1809,6 +1813,34 @@ mod tests {
         assert_eq!(failed, ["ETL:A-Hung"]);
     }
 
+    /// A run waits for a PV's files that another move or a mgmt change
+    /// holds for a moment: both ETL stages walk the PVs in one order, and
+    /// one skipping each PV the other held would leave it unmoved.
+    #[tokio::test]
+    async fn a_pv_busy_for_a_moment_moves_in_the_same_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:Busy"]));
+        let older = write_source_partition(&src, "ETL:Busy", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:Busy", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+
+        let busy = exec.pv_locks().lock("ETL:Busy").await;
+        let freed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(busy);
+        });
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        tokio::time::timeout(Duration::from_secs(5), exec.run_once(at))
+            .await
+            .expect("the run ends once the files are freed")
+            .unwrap();
+        freed.await.unwrap();
+        assert!(!older.exists(), "moved in the same run");
+        assert!(exec.failures().is_empty());
+    }
+
     /// A PV a run leaves for later, its files busy, keeps the failure the
     /// last run that looked at it found.
     #[cfg(unix)]
@@ -1819,7 +1851,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+        let exec = EtlExecutor::new(src.clone(), dest, 1, 5, 3)
             .with_pv_registry(registry_with(&["LOCKED:Pv"]));
         write_source_partition(&src, "LOCKED:Pv", &[sample_at(BASE_SECS, 1.0)]).await;
         let locked = tmp.path().join("sts/LOCKED");
