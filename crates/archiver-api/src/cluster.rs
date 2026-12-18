@@ -150,23 +150,28 @@ impl ClusterClient {
 
     /// [`Self::resolve_peer`] for each of `pvs`, in their order.
     pub async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeer>> {
-        let mut found: Vec<Option<ResolvedPeer>> =
+        let found = self.locate_pvs(pvs).await;
+        found.into_iter().map(PeerLookup::owner).collect()
+    }
+
+    /// [`Self::locate_pv`] for each of `pvs`, in their order.
+    pub async fn locate_pvs(&self, pvs: &[String]) -> Vec<PeerLookup> {
+        let cached: Vec<Option<ResolvedPeer>> =
             pvs.iter().map(|pv| self.cached_owner(pv)).collect();
         let asked: Vec<String> = pvs
             .iter()
-            .zip(&found)
+            .zip(&cached)
             .filter(|(_, owner)| owner.is_none())
             .map(|(pv, _)| pv.clone())
             .collect();
         let mut probes = self.probe_peers_many(&asked).await.into_iter();
-        for (pv, owner) in pvs.iter().zip(&mut found) {
-            if owner.is_none() {
-                *owner = self
-                    .lookup_of(pv, probes.next().unwrap_or_default())
-                    .owner();
-            }
-        }
-        found
+        pvs.iter()
+            .zip(cached)
+            .map(|(pv, owner)| match owner {
+                Some(peer) => PeerLookup::Owner(peer),
+                None => self.lookup_of(pv, probes.next().unwrap_or_default()),
+            })
+            .collect()
     }
 
     /// Which peer archives `pv`, with "no peer does" kept apart from "a

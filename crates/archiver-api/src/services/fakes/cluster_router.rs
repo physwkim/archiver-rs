@@ -5,7 +5,8 @@ use axum::body::Bytes;
 use axum::response::Response;
 
 use crate::services::traits::{
-    ApplianceIdentityDto, ClusterRouter, PeerDto, RemoteStatusOutcomeDto, ResolvedPeerDto,
+    ApplianceIdentityDto, ClusterRouter, PeerDto, PeerLookupDto, RemoteStatusOutcomeDto,
+    ResolvedPeerDto,
 };
 
 pub struct FakeClusterRouter {
@@ -39,6 +40,21 @@ impl ClusterRouter for FakeClusterRouter {
         pvs.iter()
             .map(|pv| self.peer_pvs.get(pv).cloned())
             .collect()
+    }
+
+    async fn locate_peer(&self, pv: &str) -> PeerLookupDto {
+        match self.peer_pvs.get(pv) {
+            Some(peer) => PeerLookupDto::Owner(peer.clone()),
+            None => PeerLookupDto::NotArchived,
+        }
+    }
+
+    async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto> {
+        let mut found = Vec::with_capacity(pvs.len());
+        for pv in pvs {
+            found.push(self.locate_peer(pv).await);
+        }
+        found
     }
 
     fn identity_name(&self) -> &str {

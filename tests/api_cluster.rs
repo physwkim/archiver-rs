@@ -864,6 +864,95 @@ async fn test_archive_pv_refuses_while_a_peer_does_not_answer() {
     assert!(local_reg.get_pv("SILENT:PV2").unwrap().is_none());
 }
 
+/// A change to a PV no peer could be asked about is refused, not made
+/// here, where it would make a second owner or deny the real one.
+#[tokio::test]
+async fn test_mgmt_requests_refuse_while_a_peer_does_not_answer() {
+    let peer_url = start_refusing_peer().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    for uri in [
+        "/mgmt/bpl/appendAndAliasPV?pv=SILENT:PV&aliasname=SILENT:Alias",
+        "/mgmt/bpl/pauseArchivingPV?pv=SILENT:PV",
+    ] {
+        let resp = app.clone().oneshot(get_request(uri)).await.unwrap();
+        let status = resp.status();
+        let text = body_to_string(resp.into_body()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {text}");
+        assert!(text.contains("did not answer"), "{uri}: {text}");
+    }
+    assert!(local_reg.get_pv("SILENT:PV").unwrap().is_none());
+
+    // In bulk, each such PV is reported so, as Java reports it.
+    for (uri, said) in [
+        ("/mgmt/bpl/pauseArchivingPV", "did not answer"),
+        ("/mgmt/bpl/deletePV", "did not answer"),
+        ("/mgmt/bpl/getPVStatus?cluster=true", "Appliance Down"),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"["SILENT:PV"]"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let json = body_to_json(resp.into_body()).await;
+        let status = json[0]["status"].as_str().unwrap_or_default();
+        assert!(status.contains(said), "{uri}: {json}");
+    }
+}
+
+/// A peer that says it archives every PV and drops every other request.
+async fn start_owner_that_drops_requests() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with(b"GET /mgmt/bpl/getPVStatus") {
+                    let body = r#"{"status":"Being archived"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = conn.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// A change the owner never received is reported failed, not made here.
+#[tokio::test]
+async fn test_mgmt_request_the_owner_did_not_take_is_not_made_here() {
+    let peer_url = start_owner_that_drops_requests().await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg.clone(), local_storage, &peer_url).await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/appendAndAliasPV?pv=OWNED:PV&aliasname=OWNED:Alias",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(local_reg.get_pv("OWNED:PV").unwrap().is_none());
+    assert!(local_reg.get_pv("OWNED:Alias").unwrap().is_none());
+}
+
 /// A PV this appliance archives is answered as already submitted, without
 /// waiting on a peer that does not answer.
 #[tokio::test]

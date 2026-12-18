@@ -10,14 +10,17 @@ mod reports;
 mod system;
 mod type_info;
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::AppState;
 use crate::dto::mgmt::BulkResult;
-use crate::services::traits::ClusterRouter;
+use crate::errors::ApiError;
+use crate::services::traits::{ClusterRouter, PeerLookupDto, ResolvedPeerDto};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -374,6 +377,22 @@ pub(super) async fn try_mgmt_dispatch(
     qs: &str,
     headers: &HeaderMap,
 ) -> Option<Response> {
+    let (cluster, owner) = match mgmt_owner(state, pv, headers).await? {
+        Ok(owner) => owner,
+        Err(refused) => return Some(refused),
+    };
+    let forwarded = cluster.proxy_mgmt_get(&owner.mgmt_url, endpoint, qs).await;
+    Some(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+}
+
+/// The peer a management request for `pv` goes to, `None` when it is
+/// answered here; a refusal when a peer that might own it did not
+/// answer, since answering here could make a second owner or deny one.
+async fn mgmt_owner(
+    state: &AppState,
+    pv: &str,
+    headers: &HeaderMap,
+) -> Option<Result<(Arc<dyn ClusterRouter>, ResolvedPeerDto), Response>> {
     if headers.get("X-Archiver-Proxied").is_some() {
         return None;
     }
@@ -385,11 +404,15 @@ pub(super) async fn try_mgmt_dispatch(
     {
         return None;
     }
-    let resolved = cluster.resolve_peer(&canonical).await?;
-    cluster
-        .proxy_mgmt_get(&resolved.mgmt_url, endpoint, qs)
-        .await
-        .ok()
+    match cluster.locate_peer(&canonical).await {
+        PeerLookupDto::Owner(owner) => Some(Ok((cluster.clone(), owner))),
+        PeerLookupDto::NotArchived => None,
+        PeerLookupDto::Unknown => Some(Err(ApiError::Conflict(format!(
+            "PV {canonical}: {}",
+            pv_control::PEER_SILENT
+        ))
+        .into_response())),
+    }
 }
 
 /// POST counterpart of [`try_mgmt_dispatch`] — forwards the body so
@@ -403,46 +426,41 @@ pub(super) async fn try_mgmt_dispatch_post(
     body: axum::body::Bytes,
     headers: &HeaderMap,
 ) -> Option<Response> {
-    if headers.get("X-Archiver-Proxied").is_some() {
-        return None;
-    }
-    let cluster = state.cluster.as_ref()?;
-    let canonical = state.pv_query.canonical_name(pv).ok()?;
-    if let Ok(Some(rec)) = state.pv_query.get_pv(&canonical)
-        && rec.alias_for.is_none()
-    {
-        return None;
-    }
-    let resolved = cluster.resolve_peer(&canonical).await?;
+    let (cluster, owner) = match mgmt_owner(state, pv, headers).await? {
+        Ok(owner) => owner,
+        Err(refused) => return Some(refused),
+    };
     let endpoint_with_qs = if qs.is_empty() {
         endpoint.to_string()
     } else {
         format!("{endpoint}?{qs}")
     };
-    cluster
-        .proxy_mgmt_post(&resolved.mgmt_url, &endpoint_with_qs, body)
-        .await
-        .ok()
+    let forwarded = cluster
+        .proxy_mgmt_post(&owner.mgmt_url, &endpoint_with_qs, body)
+        .await;
+    Some(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+}
+
+/// Where each PV of a bulk request goes, by cluster ownership.
+#[derive(Default)]
+pub(super) struct Routed {
+    pub local: Vec<String>,
+    /// By the owning peer's mgmt URL.
+    pub remote: std::collections::HashMap<String, Vec<String>>,
+    /// Those a peer that might own them did not answer for, answered
+    /// neither here nor there.
+    pub silent: Vec<String>,
 }
 
 /// Route PVs to local vs remote batches based on cluster ownership.
-/// Returns (local_pvs, remote_batches_by_mgmt_url).
-pub(super) async fn route_pvs(
-    state: &AppState,
-    pvs: &[String],
-    is_proxied: bool,
-) -> (Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let mut local = Vec::new();
-    let mut remote: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-
-    if is_proxied {
-        return (pvs.to_vec(), remote);
-    }
-
-    let cluster = match state.cluster.as_ref() {
+pub(super) async fn route_pvs(state: &AppState, pvs: &[String], is_proxied: bool) -> Routed {
+    let mut routed = Routed::default();
+    let cluster = match state.cluster.as_ref().filter(|_| !is_proxied) {
         Some(c) => c,
-        None => return (pvs.to_vec(), remote),
+        None => {
+            routed.local = pvs.to_vec();
+            return routed;
+        }
     };
 
     // Pre-fetch all real local PV names and the alias map in two single
@@ -470,23 +488,32 @@ pub(super) async fn route_pvs(
         .filter(|c| !local_set.contains(*c))
         .cloned()
         .collect();
-    let mut owners = cluster.resolve_peers(&asked).await.into_iter();
+    let mut owners = cluster.locate_peers(&asked).await.into_iter();
     for (pv, canonical) in pvs.iter().zip(&canonicals) {
         let owner = if local_set.contains(canonical) {
-            None
+            PeerLookupDto::NotArchived
         } else {
-            owners.next().flatten()
+            owners.next().unwrap_or(PeerLookupDto::Unknown)
         };
         match owner {
-            Some(resolved) => remote
+            PeerLookupDto::Owner(resolved) => routed
+                .remote
                 .entry(resolved.mgmt_url)
                 .or_default()
                 .push(pv.clone()),
-            None => local.push(pv.clone()),
+            PeerLookupDto::NotArchived => routed.local.push(pv.clone()),
+            PeerLookupDto::Unknown => routed.silent.push(pv.clone()),
         }
     }
+    routed
+}
 
-    (local, remote)
+/// A bulk result for each of `silent`, as [`Routed::silent`] has them.
+pub(super) fn silent_results(silent: Vec<String>) -> impl Iterator<Item = BulkResult> {
+    silent.into_iter().map(|pv_name| BulkResult {
+        pv_name,
+        status: pv_control::PEER_SILENT.to_string(),
+    })
 }
 
 /// Forward all remote PV batches to their respective peers and collect results.

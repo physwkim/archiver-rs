@@ -200,6 +200,13 @@ pub struct ResolvedPeerDto {
     pub retrieval_url: String,
 }
 
+/// Service-layer mirror of `cluster::PeerLookup`.
+pub enum PeerLookupDto {
+    Owner(ResolvedPeerDto),
+    NotArchived,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerDto {
     pub name: String,
@@ -222,6 +229,12 @@ pub trait ClusterRouter: Send + Sync {
     /// `resolve_peer` for each of `pvs`, in their order, asking each peer
     /// once.
     async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>>;
+    /// Which peer archives `pv`, with "none does" kept apart from "one
+    /// that might did not answer".
+    async fn locate_peer(&self, pv: &str) -> PeerLookupDto;
+    /// `locate_peer` for each of `pvs`, in their order, asking each peer
+    /// once.
+    async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto>;
     fn identity_name(&self) -> &str;
     fn identity(&self) -> ApplianceIdentityDto;
     fn peers(&self) -> Vec<PeerDto>;

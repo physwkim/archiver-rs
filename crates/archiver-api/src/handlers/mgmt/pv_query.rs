@@ -277,7 +277,19 @@ pub async fn get_pv_status_post(
     // proxied dispatch from a peer), group peer-owned PVs by appliance
     // and issue ONE POST per peer instead of N×M HTTP probes.
     let local_pvs = if cluster_enabled && !is_proxied && state.cluster.is_some() {
-        let (local, by_peer) = super::route_pvs(&state, &pvs, false).await;
+        let super::Routed {
+            local,
+            remote: by_peer,
+            silent,
+        } = super::route_pvs(&state, &pvs, false).await;
+        out.extend(silent.into_iter().map(|pv| PvStatusResponse {
+            pv_name: pv,
+            status: "Appliance Down".to_string(),
+            dbr_type: None,
+            sample_mode: None,
+            element_count: None,
+            last_event_timestamp: None,
+        }));
         if let Some(ref cluster) = state.cluster {
             for (mgmt_url, batch) in by_peer {
                 let body = serde_json::to_vec(&batch).unwrap_or_default();

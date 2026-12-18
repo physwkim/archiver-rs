@@ -495,7 +495,11 @@ async fn pause_pvs_bulk(
     RealPvNames(pvs): RealPvNames,
 ) -> Response {
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
-    let (local_pvs, remote_batches) = super::route_pvs(state, &pvs, is_proxied).await;
+    let super::Routed {
+        local: local_pvs,
+        remote: remote_batches,
+        silent,
+    } = super::route_pvs(state, &pvs, is_proxied).await;
     let mut results = Vec::with_capacity(pvs.len());
     if let Some(ref cluster) = state.cluster {
         results.extend(
@@ -503,6 +507,7 @@ async fn pause_pvs_bulk(
                 .await,
         );
     }
+    results.extend(super::silent_results(silent));
     for pv in &local_pvs {
         let status = match crate::usecases::pause_resume::pause_pv(
             state.pv_query.as_ref(),
@@ -534,7 +539,11 @@ async fn resume_pvs_bulk(
     RealPvNames(pvs): RealPvNames,
 ) -> Response {
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
-    let (local_pvs, remote_batches) = super::route_pvs(state, &pvs, is_proxied).await;
+    let super::Routed {
+        local: local_pvs,
+        remote: remote_batches,
+        silent,
+    } = super::route_pvs(state, &pvs, is_proxied).await;
     let mut results = Vec::with_capacity(pvs.len());
     if let Some(ref cluster) = state.cluster {
         results.extend(
@@ -542,6 +551,7 @@ async fn resume_pvs_bulk(
                 .await,
         );
     }
+    results.extend(super::silent_results(silent));
     for pv in &local_pvs {
         let status = match crate::usecases::pause_resume::resume_pv(
             state.pv_query.as_ref(),
@@ -672,7 +682,11 @@ pub async fn bulk_delete_pv(
         Err(e) => return e.into_response(),
     };
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
-    let (local_pvs, remote_batches) = route_pvs(&state, &pvs, is_proxied).await;
+    let super::Routed {
+        local: local_pvs,
+        remote: remote_batches,
+        silent,
+    } = route_pvs(&state, &pvs, is_proxied).await;
 
     let mut results = Vec::with_capacity(pvs.len());
 
@@ -683,6 +697,7 @@ pub async fn bulk_delete_pv(
         };
         results.extend(forward_all_peer_batches(cluster.as_ref(), remote_batches, endpoint).await);
     }
+    results.extend(super::silent_results(silent));
 
     for pv in &local_pvs {
         let status = match delete_local_pv(&state, pv, params.delete_data.unwrap_or(false)).await {

@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::cluster::{ClusterClient, RemoteStatusOutcome, ResolvedPeer};
+use crate::cluster::{ClusterClient, PeerLookup, RemoteStatusOutcome, ResolvedPeer};
 use crate::services::traits::{
-    ApplianceIdentityDto, ClusterRouter, PeerDto, RemoteStatusOutcomeDto, ResolvedPeerDto,
+    ApplianceIdentityDto, ClusterRouter, PeerDto, PeerLookupDto, RemoteStatusOutcomeDto,
+    ResolvedPeerDto,
 };
 
 pub struct ClusterClientRouter {
@@ -26,6 +27,15 @@ impl ClusterRouter for ClusterClientRouter {
     async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
         let owners = self.inner.resolve_peers(pvs).await;
         owners.into_iter().map(|r| r.map(resolved_dto)).collect()
+    }
+
+    async fn locate_peer(&self, pv: &str) -> PeerLookupDto {
+        lookup_dto(self.inner.locate_pv(pv).await)
+    }
+
+    async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto> {
+        let found = self.inner.locate_pvs(pvs).await;
+        found.into_iter().map(lookup_dto).collect()
     }
 
     fn identity_name(&self) -> &str {
@@ -159,6 +169,14 @@ fn resolved_dto(r: ResolvedPeer) -> ResolvedPeerDto {
     ResolvedPeerDto {
         mgmt_url: r.mgmt_url,
         retrieval_url: r.retrieval_url,
+    }
+}
+
+fn lookup_dto(lookup: PeerLookup) -> PeerLookupDto {
+    match lookup {
+        PeerLookup::Owner(peer) => PeerLookupDto::Owner(resolved_dto(peer)),
+        PeerLookup::NotArchived => PeerLookupDto::NotArchived,
+        PeerLookup::Unknown => PeerLookupDto::Unknown,
     }
 }
 
