@@ -307,7 +307,6 @@ async function showPvDetail(pv) {
     html += `<button class="btn-primary btn-sm" onclick="viewData('${esc(pv)}')">View Data</button>`;
     html += `<button class="btn-secondary btn-sm" onclick="pausePV('${esc(pv)}');closePvDetail()">Pause</button>`;
     html += `<button class="btn-secondary btn-sm" onclick="resumePV('${esc(pv)}');closePvDetail()">Resume</button>`;
-    html += `<button class="btn-secondary btn-sm" onclick="abortPV('${esc(pv)}');closePvDetail()">Abort</button>`;
     html += `<button class="btn-danger btn-sm" onclick="deletePV('${esc(pv)}');closePvDetail()">Delete</button>`;
     html += '</div>';
 
@@ -343,15 +342,6 @@ async function deletePV(pv) {
   let qs = 'pv=' + encodeURIComponent(pv);
   if (deleteData) qs += '&deleteData=true';
   const r = await api('deletePV?' + qs);
-  const t = await r.text();
-  alert(t);
-  loadStats();
-  loadAllPVs();
-}
-
-async function abortPV(pv) {
-  if (!confirm('Abort archiving ' + pv + '? Data is retained but archiving stops.')) return;
-  const r = await api('abortArchivingPV?pv=' + encodeURIComponent(pv));
   const t = await r.text();
   alert(t);
   loadStats();
