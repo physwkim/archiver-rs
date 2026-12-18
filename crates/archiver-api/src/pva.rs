@@ -262,6 +262,8 @@ async fn read_from_owner(
     rp: &RetrievalParams,
 ) -> anyhow::Result<Vec<ArchiverSample>> {
     let pv = rp.pv_name.as_str();
+    // The owner sends no more than this answer keeps of it.
+    let limit = PVA_RPC_LIMIT.to_string();
     let query = [
         ("pv", Some(&params.pv)),
         ("from", params.from.as_ref()),
@@ -269,6 +271,7 @@ async fn read_from_owner(
         ("pp", params.pp.as_ref()),
         ("usereduced", params.usereduced.as_ref()),
         ("timeranges", params.timeranges.as_ref()),
+        ("limit", Some(&limit)),
     ]
     .into_iter()
     .filter_map(|(name, value)| Some(format!("{name}={}", urlencoding::encode(value?))))
@@ -288,7 +291,7 @@ async fn read_from_owner(
     if body.is_empty() {
         return Ok(Vec::new());
     }
-    let reader = PbBytesReader::from_bytes(body.to_vec())?;
+    let reader = PbBytesReader::from_bytes(body.into())?;
     Ok(drained(Box::new(reader), rp))
 }
 
@@ -684,7 +687,7 @@ mod tests {
         }
         let asked = |pv: &str| {
             format!(
-                "http://owner/retrieval/data/getData.raw?pv={}&from={}",
+                "http://owner/retrieval/data/getData.raw?pv={}&from={}&limit={PVA_RPC_LIMIT}",
                 urlencoding::encode(pv),
                 urlencoding::encode(&from)
             )
@@ -735,7 +738,9 @@ mod tests {
         assert!(values.is_empty());
         assert_eq!(
             router.retrievals(),
-            ["http://owner/retrieval/data/getData.raw?pv=MTR%3AX.RBV"]
+            [format!(
+                "http://owner/retrieval/data/getData.raw?pv=MTR%3AX.RBV&limit={PVA_RPC_LIMIT}"
+            )]
         );
     }
 
