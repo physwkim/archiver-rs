@@ -1092,6 +1092,39 @@ type ExtraFieldsCache = DashMap<String, String>;
 /// At ~200 bytes per sample, 500K entries ≈ 100 MB worst-case.
 const SAMPLE_CHANNEL_CAPACITY: usize = 500_000;
 
+/// The row an archive request registered under the PV's op lock, where
+/// none was. Until its task started it goes again on every exit, an
+/// error or the request dropped, so no row says Active for a PV nothing
+/// archives.
+struct Registered<'a> {
+    registry: &'a PvRegistry,
+    pv: &'a str,
+    started: bool,
+}
+
+impl<'a> Registered<'a> {
+    fn new(registry: &'a PvRegistry, pv: &'a str) -> Self {
+        Self {
+            registry,
+            pv,
+            started: false,
+        }
+    }
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if !self.started
+            && let Err(e) = self.registry.remove_pv(self.pv)
+        {
+            warn!(
+                pv = self.pv,
+                "row of a PV that did not start not removed: {e:#}"
+            );
+        }
+    }
+}
+
 /// An archive request from its start until it registers the PV: the
 /// window `abortArchivingPV` can end (Java `MgmtRuntimeState.abortPVWorkflow`).
 struct PendingArchive {
@@ -1836,17 +1869,14 @@ impl ChannelManager {
         // entry point, so this branch is always Protocol::Ca.)
         self.registry
             .register_pv(pv_name, dbr_type, &effective_mode, element_count)?;
+        let registered = Registered::new(&self.registry, pv_name);
         // Java parity (b30f1a6): persist the matched policy's stable name so
         // audit / metrics paths know which policy governed this archive.
         if let Some(ref name) = matched_policy_name {
             self.registry.update_policy_name(pv_name, Some(name))?;
         }
 
-        let record = self
-            .registry
-            .get_pv(pv_name)?
-            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
-        self.start_archiving_internal(&record).await?;
+        let record = self.start_registered(registered).await?;
 
         metrics::gauge!("archiver_pvs_active").increment(1.0);
         info!(
@@ -1913,6 +1943,7 @@ impl ChannelManager {
             element_count,
             Protocol::Pva,
         )?;
+        let registered = Registered::new(&self.registry, pv_name);
         if let Some(ref name) = matched_policy_name {
             self.registry.update_policy_name(pv_name, Some(name))?;
         }
@@ -1927,11 +1958,7 @@ impl ChannelManager {
             debug!(pv = pv_name, "Failed to persist PVA PREC/EGU: {e}");
         }
 
-        let record = self
-            .registry
-            .get_pv(pv_name)?
-            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
-        self.start_archiving_internal(&record).await?;
+        self.start_registered(registered).await?;
 
         metrics::gauge!("archiver_pvs_active").increment(1.0);
         info!(
@@ -1942,6 +1969,18 @@ impl ChannelManager {
             "Started archiving"
         );
         Ok(())
+    }
+
+    /// Start the PV an archive request just registered.
+    async fn start_registered(&self, mut registered: Registered<'_>) -> anyhow::Result<PvRecord> {
+        let pv_name = registered.pv;
+        let record = self
+            .registry
+            .get_pv(pv_name)?
+            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
+        self.start_archiving_internal(&record).await?;
+        registered.started = true;
+        Ok(record)
     }
 
     /// Internal: start a subscription for a PV record. Routes by

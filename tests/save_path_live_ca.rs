@@ -190,6 +190,26 @@ impl Stack {
     }
 }
 
+/// An archive request whose PV cannot start leaves no row: the registry
+/// does not say Active for a PV nothing archives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pv_that_cannot_start_leaves_no_row() {
+    const PV: &str = "SMOKE:CA:NOSTART";
+    let s = Stack::start(PV).await;
+    s.mgr.shutdown().await;
+    let archived = s
+        .mgr
+        .archive_pv(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca,
+        )
+        .await;
+    assert!(archived.is_err(), "{archived:?}");
+    assert!(s.registry.get_pv(PV).unwrap().is_none());
+    s.finish().await;
+}
+
 /// A CA array channel registers as the waveform type and its array
 /// samples reach the disk as `VectorDouble`, with no type-change drops.
 /// The one-element put sets NORD to 1, which CA delivers as a scalar
