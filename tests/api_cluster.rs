@@ -1408,6 +1408,46 @@ async fn test_a_batch_probe_reaches_a_peer_with_keys_from_one_without() {
     assert_ne!(results[0]["status"], "Not being archived", "{text}");
 }
 
+/// A peer that takes API keys reads its engine's values for an appliance
+/// holding the cluster key, and refuses, so said, one holding none.
+#[tokio::test]
+async fn test_engine_values_of_a_peer_with_keys_need_the_cluster_key() {
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .register_pv(
+            "KEYED:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (peer_url, _handle) = start_mock_peer_with_auth(peer_reg, peer_storage).await;
+    let (keyed_reg, keyed_storage, _keyed_dir) = new_registry_and_storage();
+    let keyed = build_cluster_test_app_with_auth(keyed_reg, keyed_storage, &peer_url).await;
+    let (bare_reg, bare_storage, _bare_dir) = new_registry_and_storage();
+    let bare = build_cluster_test_app(bare_reg, bare_storage, &peer_url).await;
+
+    for endpoint in ["getEngineDataAction", "getDataAtTimeEngine"] {
+        for (app, key, refused) in [
+            (&keyed, Some("test-cluster-key"), false),
+            (&bare, None, true),
+        ] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(format!("/mgmt/bpl/{endpoint}?timeout=1"))
+                .header("content-type", "application/json");
+            if let Some(key) = key {
+                req = req.header("authorization", format!("Bearer {key}"));
+            }
+            let req = req.body(Body::from(r#"["KEYED:PV"]"#)).unwrap();
+            let json = body_to_json(app.clone().oneshot(req).await.unwrap().into_body()).await;
+            let error = json["KEYED:PV"]["error"].as_str().unwrap_or_default();
+            assert_eq!(error.contains("401"), refused, "{endpoint}: {json}");
+            assert!(json["KEYED:PV"].is_object(), "{endpoint}: {json}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_cluster_proxy_authenticates_with_internal_key() {
     // Peer has auth enabled — proxied requests authenticate via the shared cluster api_key.

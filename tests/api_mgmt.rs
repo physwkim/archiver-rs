@@ -823,16 +823,16 @@ async fn test_auth_allows_read_without_key() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-/// A getPVStatus or engine-value list by POST needs no key, as a peer
-/// forwarding one may hold none; a getMatchingPVs list, whose patterns
-/// each fan out to every peer, does.
+/// A getPVStatus list by POST needs no key, as one PV by GET does; a
+/// getMatchingPVs list, whose patterns each fan out to every peer, does,
+/// as does an engine-value list, each name a live read.
 #[tokio::test]
 async fn test_auth_allows_a_pv_status_list_post_without_key() {
     let (app, _dir) = build_test_app_with_auth().await;
     for (path, status) in [
         ("getPVStatus", StatusCode::OK),
-        ("getEngineDataAction", StatusCode::OK),
-        ("getDataAtTimeEngine", StatusCode::OK),
+        ("getEngineDataAction", StatusCode::UNAUTHORIZED),
+        ("getDataAtTimeEngine", StatusCode::UNAUTHORIZED),
         ("getMatchingPVs", StatusCode::UNAUTHORIZED),
     ] {
         let req = Request::builder()

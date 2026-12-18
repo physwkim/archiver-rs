@@ -189,18 +189,12 @@ pub(crate) async fn api_key_auth(
         "/mgmt/bpl/getLatestMetaDataAction",
         "/mgmt/bpl/pvStatusAction",
     ];
-    // A peer asks getPVStatus and the engine's values for a batch by
-    // POST, one request a peer, and may hold no key for this appliance;
-    // a getMatchingPVs POST, whose patterns each fan out to every peer,
-    // still needs one.
-    const READ_ONLY_MGMT_POSTS: &[&str] = &[
-        "/mgmt/bpl/getPVStatus",
-        "/mgmt/bpl/getEngineDataAction",
-        "/mgmt/bpl/getDataAtTimeEngine",
-    ];
+    // A peer asks getPVStatus for a batch by POST; a getMatchingPVs POST,
+    // whose patterns each fan out to every peer, or one for the engine's
+    // values, each a live read, still needs a key.
     let is_read_only_mgmt = match *request.method() {
         axum::http::Method::GET => READ_ONLY_MGMT_PATHS.contains(&path),
-        axum::http::Method::POST => READ_ONLY_MGMT_POSTS.contains(&path),
+        axum::http::Method::POST => path == "/mgmt/bpl/getPVStatus",
         _ => false,
     };
 

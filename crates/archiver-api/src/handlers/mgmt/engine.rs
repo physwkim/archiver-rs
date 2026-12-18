@@ -151,6 +151,16 @@ async fn dispatch_engine_pvs(
             .proxy_mgmt_post(&peer_mgmt_url, &endpoint_with_qs, body.into())
             .await
         {
+            Ok(resp) if !resp.status().is_success() => {
+                let status = resp.status();
+                tracing::warn!(peer = peer_mgmt_url, "engine peer answered {status}");
+                for pv in &batch {
+                    remote_results.push((
+                        pv.clone(),
+                        serde_json::json!({"error": format!("peer answered {status}")}),
+                    ));
+                }
+            }
             Ok(resp) => {
                 let (_, body) = resp.into_parts();
                 // 64 MB cap on peer responses — engine BPL replies are
