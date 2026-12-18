@@ -449,6 +449,49 @@ async fn test_delete_dispatches_to_peer() {
     assert!(peer_reg.get_pv("PEER:Del").unwrap().is_none());
 }
 
+/// A bulk deletePV with deleteData=true deletes the data of a PV a peer
+/// owns too.
+#[tokio::test]
+async fn test_bulk_delete_with_data_deletes_a_peers_data() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use std::time::SystemTime;
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    peer_reg
+        .register_pv(
+            "PEER:Del",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let sample = archiver_core::types::ArchiverSample::new(
+        SystemTime::now(),
+        archiver_core::types::ArchiverValue::ScalarDouble(1.0),
+    );
+    peer_storage
+        .append_event("PEER:Del", sample.value.db_type(), &sample)
+        .await
+        .unwrap();
+    peer_storage.flush_writes().await.unwrap();
+    let file = peer_storage.file_path_for("PEER:Del", sample.timestamp);
+    assert!(file.exists());
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage).await;
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let app = build_cluster_test_app(local_reg, local_storage, &peer_url).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/deletePV?deleteData=true")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["PEER:Del"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(peer_reg.get_pv("PEER:Del").unwrap().is_none());
+    assert!(!file.exists(), "the peer kept {}", file.display());
+}
+
 #[tokio::test]
 async fn test_x_archiver_proxied_prevents_loop() {
     let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();

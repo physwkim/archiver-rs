@@ -651,8 +651,11 @@ pub async fn bulk_delete_pv(
     let mut results = Vec::with_capacity(pvs.len());
 
     if let Some(ref cluster) = state.cluster {
-        results
-            .extend(forward_all_peer_batches(cluster.as_ref(), remote_batches, "deletePV").await);
+        let endpoint = match params.delete_data.unwrap_or(false) {
+            true => "deletePV?deleteData=true",
+            false => "deletePV",
+        };
+        results.extend(forward_all_peer_batches(cluster.as_ref(), remote_batches, endpoint).await);
     }
 
     for pv in &local_pvs {
