@@ -2649,6 +2649,56 @@ async fn test_a_failed_receive_pv_migration_can_be_sent_again() {
     assert_eq!(again.status(), StatusCode::OK);
 }
 
+/// receivePVMigration refuses a name with data stored here and no PV, as
+/// a failure would delete that data with its own.
+#[tokio::test]
+async fn test_receive_pv_migration_refuses_a_name_with_data_stored_here() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    storage
+        .append_event(
+            "MIGRATED:Orphan",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(9.0)),
+        )
+        .await
+        .unwrap();
+    storage.flush_writes().await.unwrap();
+    let app = app_over(storage.clone()).await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Orphan",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5)],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(storage.file_path_for("MIGRATED:Orphan", at).exists());
+    let info = app
+        .oneshot(get_request("/mgmt/bpl/getPVTypeInfo?pv=MIGRATED:Orphan"))
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::NOT_FOUND);
+}
+
 /// A migration bundle's sample: its year and its stored bytes, in hex.
 fn bundled(secs: u64, value: f64) -> serde_json::Value {
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};

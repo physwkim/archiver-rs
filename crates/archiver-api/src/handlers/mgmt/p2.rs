@@ -664,6 +664,20 @@ pub async fn receive_pv_migration(
                     "'{pv}' already exists on this appliance"
                 )));
             }
+            // A failed receive deletes what is stored under the name, so
+            // nothing may be stored there but what it stores.
+            let stored_files: u64 = st
+                .storage
+                .stores_for_pv(&pv)
+                .map_err(ApiError::internal)?
+                .iter()
+                .filter_map(|s| s.pv_file_count)
+                .sum();
+            if stored_files > 0 {
+                return Err(ApiError::Conflict(format!(
+                    "'{pv}' has data stored on this appliance"
+                )));
+            }
             st.pv_cmd
                 .import_pv(
                     &pv,
