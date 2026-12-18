@@ -86,15 +86,20 @@ impl PostProcessor for Summary {
         Box::new(SummaryStream {
             desc,
             admitted: Admitted::new(input, self.start, self.end),
-            bins: Bins::new(self),
+            bins: Bins::new(
+                Kind::Stat(self.stat),
+                self.interval_secs,
+                (self.start, self.end),
+                self.fill,
+            ),
         })
     }
 }
 
-/// Java's `optimized_N` (Optimized.java:118-124): the samples a mean's
-/// bins take, raw, when they are `points` or fewer, else the mean of the
-/// window cut in `points` bins. Java's bins carry mean, std, min, max and
-/// count; these carry the mean alone.
+/// Java's `optimized_N` (Optimized.java:118-124): the samples its bins
+/// take, raw, when they are `points` or fewer, else the window cut in
+/// `points` bins, each Java's statistics waveform of mean, std, min, max
+/// and count (Optimized.java:57-64).
 pub struct Optimized {
     points: u64,
     start: SystemTime,
@@ -137,17 +142,18 @@ impl PostProcessor for Optimized {
     }
 
     fn process(&self, input: Box<dyn EventStream>) -> Box<dyn EventStream> {
-        let mean = Summary {
-            fill: self.fill,
-            ..Summary::new(Stat::Mean, self.interval_secs(), self.start, self.end)
-        };
+        let bins = Bins::new(
+            Kind::Statistics,
+            self.interval_secs(),
+            (self.start, self.end),
+            self.fill,
+        );
         Box::new(OptimizedStream {
-            // The answer's type is known only once the window is read;
-            // each sample carries its own.
+            // The input's until the window is read and binned.
             desc: input.description().clone(),
             admitted: Admitted::new(input, self.start, self.end),
             points: self.points,
-            bins: Bins::new(&mean),
+            bins,
             binned: None,
         })
     }
@@ -171,7 +177,14 @@ impl EventStream for OptimizedStream {
     fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
         let binned = match self.binned {
             Some(binned) => binned,
-            None => *self.binned.insert(self.admitted.more_than(self.points)?),
+            None => {
+                let binned = self.admitted.more_than(self.points)?;
+                if binned {
+                    self.desc.db_type = ArchDbType::WaveformDouble;
+                    self.desc.element_count = Some(STATISTICS.len() as i32);
+                }
+                *self.binned.insert(binned)
+            }
         };
         match binned {
             true => self.bins.next(&mut self.admitted),
@@ -283,7 +296,7 @@ impl Admitted {
 /// What a bin sends: Java's `SummaryValue`.
 #[derive(Clone)]
 struct BinValue {
-    value: f64,
+    value: ArchiverValue,
     severity: i32,
     connection_changed: bool,
 }
@@ -322,9 +335,20 @@ impl EventStream for SummaryStream {
     }
 }
 
+/// What each bin of a summary sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Stat(Stat),
+    /// Java's statistics waveform, [`STATISTICS`] of the bin.
+    Statistics,
+}
+
+/// The stats, in order, of Java's statistics waveform.
+const STATISTICS: [Stat; 5] = [Stat::Mean, Stat::Std, Stat::Min, Stat::Max, Stat::Count];
+
 /// A summary's bins of what it admits.
 struct Bins {
-    stat: Stat,
+    kind: Kind,
     interval: u64,
     fill: bool,
     first_bin: i64,
@@ -337,13 +361,13 @@ struct Bins {
 }
 
 impl Bins {
-    fn new(summary: &Summary) -> Self {
+    fn new(kind: Kind, interval: u64, (start, end): (SystemTime, SystemTime), fill: bool) -> Self {
         Self {
-            stat: summary.stat,
-            interval: summary.interval_secs,
-            fill: summary.fill,
-            first_bin: bin_of(summary.start, summary.interval_secs),
-            last_bin: bin_of(summary.end, summary.interval_secs),
+            kind,
+            interval,
+            fill,
+            first_bin: bin_of(start, interval),
+            last_bin: bin_of(end, interval),
             open: None,
             ready: None,
             sent: None,
@@ -374,7 +398,7 @@ impl Bins {
             // Its severity is not kept (Java's `switchToNewBin` then
             // `addEvent`).
             let mut bin = Bin::new(self.first_bin - 1);
-            bin.collector.add(admit.number, self.stat);
+            bin.collector.add(admit.number, self.kind);
             self.open = Some(bin);
             return;
         }
@@ -384,7 +408,7 @@ impl Bins {
             self.close();
         }
         let bin = self.open.get_or_insert_with(|| Bin::new(num));
-        bin.collector.add(admit.number, self.stat);
+        bin.collector.add(admit.number, self.kind);
         bin.severity = bin.severity.max(sample.severity);
         bin.connection_changed |= sample
             .field_values
@@ -395,7 +419,7 @@ impl Bins {
     fn close(&mut self) {
         if let Some(mut bin) = self.open.take() {
             let value = BinValue {
-                value: bin.collector.stat(self.stat),
+                value: bin.collector.value(self.kind),
                 severity: bin.severity,
                 connection_changed: bin.connection_changed,
             };
@@ -413,9 +437,9 @@ impl Bins {
         };
         let next = match &self.sent {
             Some((num, held)) if self.fill && num + 1 < bound => {
-                let fill = match self.stat {
-                    Stat::Count => BinValue {
-                        value: 0.0,
+                let fill = match self.kind {
+                    Kind::Stat(Stat::Count) => BinValue {
+                        value: ArchiverValue::ScalarDouble(0.0),
                         severity: 0,
                         connection_changed: false,
                     },
@@ -439,7 +463,7 @@ impl Bins {
             true => UNIX_EPOCH - middle,
             false => UNIX_EPOCH + middle,
         };
-        let mut sample = ArchiverSample::new(at, ArchiverValue::ScalarDouble(bin.value));
+        let mut sample = ArchiverSample::new(at, bin.value.clone());
         sample.severity = bin.severity;
         if bin.connection_changed {
             sample
@@ -465,7 +489,7 @@ struct Collector {
 
 impl Collector {
     /// Adds `x`; a NaN is skipped, as every collector does.
-    fn add(&mut self, x: f64, stat: Stat) {
+    fn add(&mut self, x: f64, kind: Kind) {
         if x.is_nan() {
             return;
         }
@@ -483,8 +507,17 @@ impl Collector {
         self.m1 += n_dev;
         self.m2 += (n - 1.0) * dev * n_dev;
         self.sum_sq += x * x;
-        if stat == Stat::Median {
+        if kind == Kind::Stat(Stat::Median) {
             self.values.push(x);
+        }
+    }
+
+    fn value(&mut self, kind: Kind) -> ArchiverValue {
+        match kind {
+            Kind::Stat(stat) => ArchiverValue::ScalarDouble(self.stat(stat)),
+            Kind::Statistics => {
+                ArchiverValue::VectorDouble(STATISTICS.map(|stat| self.stat(stat)).to_vec())
+            }
         }
     }
 
@@ -614,9 +647,17 @@ mod tests {
         }));
         let mut out = Vec::new();
         while let Some(s) = stream.next_event()? {
-            out.push((offset(s.timestamp), s.value.as_f64().unwrap()));
+            out.push((offset(s.timestamp), mean_of(&s.value)));
         }
         Ok(out)
+    }
+
+    /// A bin's number: of a statistics waveform, its mean.
+    fn mean_of(value: &ArchiverValue) -> f64 {
+        match value {
+            ArchiverValue::VectorDouble(stats) => stats[0],
+            value => value.as_f64().unwrap(),
+        }
     }
 
     fn before(secs: u64, value: f64) -> ArchiverSample {
@@ -693,6 +734,37 @@ mod tests {
             items: vec![text].into_iter(),
         }));
         assert!(stream.next_event().is_err());
+    }
+
+    /// `optimized_N`'s bins are Java's statistics waveform of mean, std,
+    /// min, max and count, typed a 5-element double waveform; sent raw, the
+    /// samples keep the input's type.
+    #[test]
+    fn optimized_bins_send_javas_statistics_waveform() {
+        let items = || vec![sample(10, 1.0), sample(20, 3.0), sample(30, f64::NAN)];
+        let stream = |points| {
+            Optimized::new(points, at(T0), at(T0 + 1000)).process(Box::new(VecStream {
+                desc: desc(ArchDbType::ScalarDouble),
+                items: items().into_iter(),
+            }))
+        };
+
+        let mut binned = stream(1);
+        let first = binned.next_event().unwrap().unwrap();
+        let stats = vec![2.0, 2f64.sqrt(), 1.0, 3.0, 2.0];
+        assert_eq!(first.value, ArchiverValue::VectorDouble(stats));
+        assert_eq!(binned.description().db_type, ArchDbType::WaveformDouble);
+        assert_eq!(binned.description().element_count, Some(5));
+        let repeated = binned.next_event().unwrap().unwrap();
+        assert_eq!(repeated.value, first.value);
+        assert!(binned.next_event().unwrap().is_none());
+
+        let mut raw = stream(5);
+        assert_eq!(
+            raw.next_event().unwrap().unwrap().value,
+            ArchiverValue::ScalarDouble(1.0)
+        );
+        assert_eq!(raw.description().db_type, ArchDbType::ScalarDouble);
     }
 
     /// `optimized_N` reads nothing until its first sample is asked for, as
@@ -827,7 +899,7 @@ mod tests {
             }));
             let mut out = Vec::new();
             while let Some(s) = stream.next_event().unwrap() {
-                out.push((offset(s.timestamp), s.value.as_f64().unwrap()));
+                out.push((offset(s.timestamp), mean_of(&s.value)));
             }
             out
         };
