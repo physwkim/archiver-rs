@@ -1,4 +1,4 @@
-use archiver_core::registry::{RequestedProtocol, RequestedSampling};
+use archiver_core::registry::{Archived, RequestedProtocol, RequestedSampling};
 
 use crate::errors::ApiError;
 use crate::services::traits::ArchiverCommand;
@@ -9,7 +9,7 @@ pub async fn archive_pv(
     requested: &RequestedSampling,
     protocol: RequestedProtocol,
 ) -> Result<String, ApiError> {
-    archiver_cmd
+    let archived = archiver_cmd
         .archive_pv(pv, requested, protocol)
         .await
         .map_err(|e| {
@@ -17,5 +17,10 @@ pub async fn archive_pv(
             ApiError::Internal(format!("Failed to archive PV {pv}"))
         })?;
 
-    Ok(format!("Successfully started archiving PV {pv}"))
+    Ok(match archived {
+        Archived::Started => format!("Successfully started archiving PV {pv}"),
+        Archived::Kept => {
+            format!("Archive request submitted for PV {pv}; it is archived once it connects")
+        }
+    })
 }

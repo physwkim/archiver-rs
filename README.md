@@ -589,7 +589,7 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | `/mgmt/bpl/getAllPVs` | GET | List all PV names (`?cluster=true` for cluster-wide) |
 | `/mgmt/bpl/getMatchingPVs?pv=<pattern>` | GET | Glob-pattern search (`?cluster=true` supported) |
 | `/mgmt/bpl/getPVStatus?pv=<name>` | GET | PV status and metadata (`?cluster=true` supported) |
-| `/mgmt/bpl/archivePV` | POST | Start archiving (JSON or text body) |
+| `/mgmt/bpl/archivePV` | POST | Start archiving (JSON or text body); a PV that does not connect is retried every 10 s, across restarts, until it connects, `abortArchivingPV`, or 24 h |
 | `/mgmt/bpl/pauseArchivingPV?pv=<name>` | GET | Pause archiving |
 | `/mgmt/bpl/pauseArchivingPV` | POST | Bulk pause (text body) |
 | `/mgmt/bpl/resumeArchivingPV?pv=<name>` | GET | Resume archiving |
@@ -598,7 +598,7 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | `/mgmt/bpl/getPVCount` | GET | Total, active, and paused counts |
 | `/mgmt/bpl/changeArchivalParameters` | GET | Update sampling (`?pv=<name>&samplingmethod=scan&samplingperiod=5`) |
 | `/mgmt/bpl/getPausedPVsReport` | GET | List paused PVs |
-| `/mgmt/bpl/getNeverConnectedPVs` | GET | PVs that never connected |
+| `/mgmt/bpl/getNeverConnectedPVs` | GET | PVs that never connected, archive requests still waiting on their PV included |
 | `/mgmt/bpl/getCurrentlyDisconnectedPVs` | GET | Currently offline PVs |
 | `/mgmt/bpl/getRecentlyAddedPVs` | GET | PVs added in last 24h |
 | `/mgmt/bpl/getRecentlyModifiedPVs` | GET | PVs modified in last 24h |

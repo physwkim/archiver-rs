@@ -203,6 +203,8 @@ async fn main() -> anyhow::Result<()> {
     // Restore PVs from registry.
     let restored = channel_mgr.restore_from_registry().await?;
     info!(restored, "PVs restored from registry");
+    let requests = channel_mgr.resume_archive_requests()?;
+    info!(requests, "Archive requests resumed");
 
     // Use configured write period for timestamp flush interval.
     let flush_period = Duration::from_secs(config.engine.write_period_secs);

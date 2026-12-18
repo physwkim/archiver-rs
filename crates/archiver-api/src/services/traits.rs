@@ -2,7 +2,9 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::{Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode};
+use archiver_core::registry::{
+    Archived, Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode,
+};
 use archiver_core::types::ArchDbType;
 
 // --- PvQueryRepository (sync — read-only operations) ---
@@ -150,7 +152,7 @@ pub trait ArchiverCommand: Send + Sync {
         pv: &str,
         requested: &RequestedSampling,
         protocol: archiver_core::registry::RequestedProtocol,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<Archived>;
     /// End `pv`'s archive request if it has not registered the PV yet;
     /// whether it did.
     fn abort_archive_request(&self, pv: &str) -> bool;

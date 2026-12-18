@@ -251,6 +251,24 @@ pub enum RequestedSampling {
     Fallback(SampleMode),
 }
 
+/// What an archive request did: started archiving its PV, or, the PV
+/// not connected, was kept to be tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Archived {
+    Started,
+    Kept,
+}
+
+/// An archive request whose PV has not connected yet: Java's archive PV
+/// workflow, which outlives a restart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchiveRequest {
+    pub pv_name: String,
+    pub sampling: RequestedSampling,
+    pub protocol: RequestedProtocol,
+    pub requested_at: SystemTime,
+}
+
 /// Java's ArchivePVAction.minimumSamplingPeriod default.
 pub const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
 
@@ -385,6 +403,15 @@ impl PvRegistry {
 
             CREATE INDEX IF NOT EXISTS idx_pv_status ON pv_info(status);
             CREATE INDEX IF NOT EXISTS idx_pv_prefix ON pv_info(pv_name COLLATE NOCASE);
+
+            CREATE TABLE IF NOT EXISTS archive_requests (
+                pv_name         TEXT PRIMARY KEY NOT NULL,
+                sample_mode     TEXT NOT NULL,
+                sample_period   REAL NOT NULL,
+                explicit        INTEGER NOT NULL,
+                protocol        TEXT,
+                requested_at    TEXT NOT NULL
+            );
             ",
         )?;
         // Step 2: migrations for tables created with older schemas. Each statement
@@ -968,6 +995,69 @@ impl PvRegistry {
         Ok(())
     }
 
+    /// Keep `pv`'s archive request until its PV connects; a request
+    /// already kept keeps its first time. When it was first made.
+    pub fn put_archive_request(
+        &self,
+        pv: &str,
+        sampling: &RequestedSampling,
+        protocol: RequestedProtocol,
+    ) -> anyhow::Result<SystemTime> {
+        let (mode, explicit) = match sampling {
+            RequestedSampling::Explicit(mode) => (mode, true),
+            RequestedSampling::Fallback(mode) => (mode, false),
+        };
+        let (mode_str, period) = mode.to_db()?;
+        let protocol = match protocol {
+            RequestedProtocol::Named(p) => Some(p.as_str()),
+            RequestedProtocol::Unnamed => None,
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO archive_requests
+             (pv_name, sample_mode, sample_period, explicit, protocol, requested_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                pv,
+                mode_str,
+                period,
+                explicit,
+                protocol,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        let request = conn.query_row(
+            "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+             FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+            row_to_archive_request,
+        )?;
+        Ok(request.requested_at)
+    }
+
+    /// Forget `pv`'s archive request: its PV was archived, or the request
+    /// was aborted or given up.
+    pub fn remove_archive_request(&self, pv: &str) -> anyhow::Result<()> {
+        self.lock_conn()?.execute(
+            "DELETE FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+        )?;
+        Ok(())
+    }
+
+    /// The archive requests kept, oldest first.
+    pub fn archive_requests(&self) -> anyhow::Result<Vec<ArchiveRequest>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+             FROM archive_requests ORDER BY requested_at, pv_name",
+        )?;
+        let requests = stmt
+            .query_map([], row_to_archive_request)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(requests)
+    }
+
     /// Remove an alias row. Returns true if removed, false if the row was not
     /// an alias or did not exist. Real PVs are not removed by this method.
     pub fn remove_alias(&self, alias: &str) -> anyhow::Result<bool> {
@@ -1110,6 +1200,30 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<PvRecord> {
     })
 }
 
+fn row_to_archive_request(row: &rusqlite::Row) -> rusqlite::Result<ArchiveRequest> {
+    let pv_name: String = row.get(0)?;
+    let mode: String = row.get(1)?;
+    let period: f64 = row.get(2)?;
+    let explicit: bool = row.get(3)?;
+    let protocol: Option<String> = row.get(4)?;
+    let requested_at: String = row.get(5)?;
+    let mode = SampleMode::from_db(&pv_name, &mode, period);
+    Ok(ArchiveRequest {
+        sampling: match explicit {
+            true => RequestedSampling::Explicit(mode),
+            false => RequestedSampling::Fallback(mode),
+        },
+        protocol: protocol
+            .as_deref()
+            .and_then(Protocol::parse)
+            .map_or(RequestedProtocol::Unnamed, RequestedProtocol::Named),
+        requested_at: DateTime::parse_from_rfc3339(&requested_at)
+            .map(|dt| dt.with_timezone(&Utc).into())
+            .unwrap_or_else(|_| SystemTime::now()),
+        pv_name,
+    })
+}
+
 /// SQLite returns generic `Error` for ALTER TABLE failures. Match on the
 /// message because rusqlite doesn't expose a structured "duplicate column"
 /// extended-code; the SQLite error string is `duplicate column name: <name>`.
@@ -1218,6 +1332,39 @@ mod tests {
             reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode,
             SampleMode::Monitor
         );
+    }
+
+    /// A kept archive request reads back as made, keeps the time it was
+    /// first made, and is gone once removed.
+    #[test]
+    fn an_archive_request_is_kept_until_removed() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let scan = RequestedSampling::Explicit(SampleMode::scan(2.0).unwrap());
+        let first = reg
+            .put_archive_request("PV:Late", &scan, Protocol::Pva.into())
+            .unwrap();
+        let again = reg
+            .put_archive_request(
+                "PV:Late",
+                &RequestedSampling::Fallback(SampleMode::Monitor),
+                RequestedProtocol::Unnamed,
+            )
+            .unwrap();
+        assert_eq!(again, first);
+        reg.put_archive_request(
+            "PV:Other",
+            &RequestedSampling::Fallback(SampleMode::Monitor),
+            RequestedProtocol::Unnamed,
+        )
+        .unwrap();
+        let requests = reg.archive_requests().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].pv_name, "PV:Late");
+        assert_eq!(requests[0].sampling, scan);
+        assert_eq!(requests[0].protocol, Protocol::Pva.into());
+        assert_eq!(requests[1].protocol, RequestedProtocol::Unnamed);
+        reg.remove_archive_request("PV:Late").unwrap();
+        assert_eq!(reg.archive_requests().unwrap().len(), 1);
     }
 
     /// An alias row always has the status every other-status query

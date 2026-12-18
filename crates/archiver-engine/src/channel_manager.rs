@@ -20,7 +20,8 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
 use archiver_core::registry::{
-    Protocol, PvRecord, PvRegistry, PvStatus, RequestedProtocol, RequestedSampling, SampleMode,
+    ArchiveRequest, Archived, Protocol, PvRecord, PvRegistry, PvStatus, RequestedProtocol,
+    RequestedSampling, SampleMode,
 };
 use archiver_core::storage::traits::{AppendMeta, IngestFlushResult, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
@@ -881,15 +882,29 @@ impl PendingArchive {
         }
     }
 
-    /// Run the request's connect step, ending it early on an abort.
+    /// Run the request's connect step, ending it early on an abort. A
+    /// step that fails is a [`NotConnected`].
     async fn connecting<T>(
         &self,
         pv_name: &str,
         step: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
+        let step = async {
+            step.await
+                .map_err(|e| anyhow::Error::new(NotConnected(format!("{e:#}"))))
+        };
+        self.until_aborted(pv_name, step).await
+    }
+
+    /// `fut`, ended early on an abort.
+    async fn until_aborted<T>(
+        &self,
+        pv_name: &str,
+        fut: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
         tokio::select! {
             _ = self.aborted.cancelled() => anyhow::bail!("archive request for {pv_name} aborted"),
-            r = step => r,
+            r = fut => r,
         }
     }
 
@@ -924,14 +939,35 @@ impl PendingArchive {
     }
 }
 
+/// An archive request's PV did not connect: Java keeps the request and
+/// tries again.
+#[derive(Debug)]
+struct NotConnected(String);
+
+impl std::fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotConnected {}
+
+/// How often a kept archive request tries its PV again (Java's
+/// `archivePVWorkflowTickSeconds`).
+const ARCHIVE_RETRY: Duration = Duration::from_secs(10);
+
+/// How long a kept archive request is tried before it is given up (Java's
+/// `abortArchiveWorkflowInMins` default).
+const ARCHIVE_GIVE_UP: Duration = Duration::from_secs(24 * 3600);
+
 /// RAII guard that removes a key from `pending_archives` on drop,
 /// ensuring cleanup even if the owning future is cancelled.
-struct PendingGuard<'a> {
-    map: &'a DashMap<String, Arc<PendingArchive>>,
+struct PendingGuard {
+    map: Arc<DashMap<String, Arc<PendingArchive>>>,
     key: String,
 }
 
-impl Drop for PendingGuard<'_> {
+impl Drop for PendingGuard {
     fn drop(&mut self) {
         self.map.remove(&self.key);
     }
@@ -947,9 +983,10 @@ pub struct ChannelManager {
     pva_client: PvaClient,
     /// Active channels: PV name → handle with cancellation.
     channels: DashMap<String, PvHandle>,
-    /// PVs currently being archived (in-progress CA connect). Prevents TOCTOU races
-    /// where two concurrent `archive_pv` calls could double-subscribe the same PV.
-    pending_archives: DashMap<String, Arc<PendingArchive>>,
+    /// PVs whose archive request has not registered them: connecting, or
+    /// kept and retried. Prevents TOCTOU races where two concurrent
+    /// `archive_pv` calls could double-subscribe the same PV.
+    pending_archives: Arc<DashMap<String, Arc<PendingArchive>>>,
     /// Per-PV mutex serialising archive/pause/resume/stop/destroy on a single
     /// PV. Without this, e.g. `pause_pv` racing with `resume_pv` can leave
     /// the registry status and the channel map disagreeing.
@@ -975,6 +1012,9 @@ pub struct ChannelManager {
     /// (see [`Self::task_counters`]). `destroy_pv` removes the entry.
     /// Shared with the stop transitions, which run in their own tasks.
     counters: Arc<DashMap<String, Arc<PvCounters>>>,
+    /// Cancelled by [`Self::shutdown`]: ends the tasks that retry kept
+    /// archive requests, leaving the requests stored.
+    closing: CancellationToken,
 }
 
 /// A sample ready to be written to storage. Built only through
@@ -1082,7 +1122,7 @@ impl ChannelManager {
             ca_client,
             pva_client,
             channels: DashMap::new(),
-            pending_archives: DashMap::new(),
+            pending_archives: Arc::new(DashMap::new()),
             op_locks: DashMap::new(),
             registry,
             sample_tx: tx,
@@ -1090,6 +1130,7 @@ impl ChannelManager {
             server_ioc_drift_secs,
             tasks: TaskTracker::new(),
             lifecycle: tokio::sync::RwLock::new(false),
+            closing: CancellationToken::new(),
             counters: Arc::new(DashMap::new()),
         };
 
@@ -1132,6 +1173,7 @@ impl ChannelManager {
     /// pool's receiver went away. Starts requested after this point are
     /// refused; the PV handles (and their counters) stay visible.
     pub async fn shutdown(&self) {
+        self.closing.cancel();
         {
             let mut closed = self.lifecycle.write().await;
             *closed = true;
@@ -1218,17 +1260,61 @@ impl ChannelManager {
         Ok(restored)
     }
 
-    /// Start archiving a new PV.
+    /// Start archiving a new PV. A PV that does not connect keeps its
+    /// request, tried again until it connects, is aborted, or
+    /// [`ARCHIVE_GIVE_UP`] passes (Java's archive PV workflow).
     pub async fn archive_pv(
-        &self,
+        self: &Arc<Self>,
         pv_name: &str,
         requested: &RequestedSampling,
         protocol: impl Into<RequestedProtocol>,
-    ) -> anyhow::Result<()> {
-        // Claimed before the op lock, so a second request for the PV is
-        // refused rather than queued where an abort cannot reach it (Java
-        // ArchivePVAction answers it "Already submitted"). The guard
-        // ensures cleanup even if this future is cancelled.
+    ) -> anyhow::Result<Archived> {
+        let protocol = protocol.into();
+        let (pending, claim) = self.claim_archive(pv_name)?;
+        match self
+            .attempt_archive(pv_name, requested, protocol, &pending)
+            .await
+        {
+            Ok(()) => Ok(Archived::Started),
+            Err(e) if e.is::<NotConnected>() => {
+                let requested_at = self
+                    .registry
+                    .put_archive_request(pv_name, requested, protocol)?;
+                info!(pv = pv_name, "{e:#}; keeping the archive request");
+                self.keep_archive_request(
+                    ArchiveRequest {
+                        pv_name: pv_name.to_string(),
+                        sampling: requested.clone(),
+                        protocol,
+                        requested_at,
+                    },
+                    pending,
+                    claim,
+                );
+                Ok(Archived::Kept)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Resume the archive requests a previous run kept, as Java restarts
+    /// its archive PV workflows. How many.
+    pub fn resume_archive_requests(self: &Arc<Self>) -> anyhow::Result<usize> {
+        let requests = self.registry.archive_requests()?;
+        let count = requests.len();
+        for request in requests {
+            let (pending, claim) = self.claim_archive(&request.pv_name)?;
+            self.keep_archive_request(request, pending, claim);
+        }
+        Ok(count)
+    }
+
+    /// Claim `pv_name` for an archive request: before the op lock, so a
+    /// second request for the PV is refused rather than queued where an
+    /// abort cannot reach it (Java ArchivePVAction answers it "Already
+    /// submitted"). The guard frees the claim even if its owner is
+    /// cancelled.
+    fn claim_archive(&self, pv_name: &str) -> anyhow::Result<(Arc<PendingArchive>, PendingGuard)> {
         let pending = Arc::new(PendingArchive::new());
         match self.pending_archives.entry(pv_name.to_string()) {
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -1238,27 +1324,83 @@ impl ChannelManager {
                 v.insert(pending.clone());
             }
         }
-        let _guard = PendingGuard {
-            map: &self.pending_archives,
+        let claim = PendingGuard {
+            map: self.pending_archives.clone(),
             key: pv_name.to_string(),
         };
+        Ok((pending, claim))
+    }
 
+    /// One try at an archive request: connect, register, start.
+    async fn attempt_archive(
+        &self,
+        pv_name: &str,
+        requested: &RequestedSampling,
+        protocol: RequestedProtocol,
+        pending: &PendingArchive,
+    ) -> anyhow::Result<()> {
         // Serialise with pause/resume/stop/destroy on the same PV.
-        let _g = pending.connecting(pv_name, self.lock_op(pv_name)).await?;
+        let _g = pending
+            .until_aborted(pv_name, self.lock_op(pv_name))
+            .await?;
         if self.channels.contains_key(pv_name) {
             anyhow::bail!("PV {pv_name} is already being archived");
         }
-        let protocol = protocol
-            .into()
-            .or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
+        let protocol = protocol.or_stored(self.registry.get_pv(pv_name)?.map(|r| r.protocol));
 
         match protocol {
-            Protocol::Ca => self.archive_pv_inner(pv_name, requested, &pending).await,
-            Protocol::Pva => {
-                self.archive_pv_inner_pva(pv_name, requested, &pending)
-                    .await
-            }
+            Protocol::Ca => self.archive_pv_inner(pv_name, requested, pending).await,
+            Protocol::Pva => self.archive_pv_inner_pva(pv_name, requested, pending).await,
         }
+    }
+
+    /// Try a kept archive request every [`ARCHIVE_RETRY`] until its PV is
+    /// archived, the request is aborted, or [`ARCHIVE_GIVE_UP`] passes;
+    /// this task alone then forgets the stored request. At shutdown the
+    /// request stays stored, for the next start.
+    fn keep_archive_request(
+        self: &Arc<Self>,
+        request: ArchiveRequest,
+        pending: Arc<PendingArchive>,
+        claim: PendingGuard,
+    ) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let _claim = claim;
+            let pv = request.pv_name.as_str();
+            let give_up_at = request.requested_at + ARCHIVE_GIVE_UP;
+            loop {
+                tokio::select! {
+                    _ = mgr.closing.cancelled() => return,
+                    _ = pending.aborted.cancelled() => {
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
+                    _ = tokio::time::sleep(ARCHIVE_RETRY) => {}
+                }
+                if SystemTime::now() >= give_up_at {
+                    warn!(
+                        pv,
+                        "Archive request given up: not connected in {ARCHIVE_GIVE_UP:?}"
+                    );
+                    break;
+                }
+                match mgr
+                    .attempt_archive(pv, &request.sampling, request.protocol, &pending)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(e) if e.is::<NotConnected>() => debug!(pv, "{e:#}; retrying"),
+                    Err(e) => {
+                        warn!(pv, "Archive request ended: {e:#}");
+                        break;
+                    }
+                }
+            }
+            if let Err(e) = mgr.registry.remove_archive_request(pv) {
+                warn!(pv, "Failed to forget the archive request: {e:#}");
+            }
+        });
     }
 
     /// End `pv_name`'s archive request if it has not registered the PV
@@ -1920,13 +2062,20 @@ impl ChannelManager {
         self.channels.get(pv).map(|h| h.link.info())
     }
 
-    /// Get PV names that have never received any event (connected_since == None).
+    /// The PVs that have never connected: those archived with no event
+    /// yet, and those whose archive request has not connected (Java's
+    /// never-connected report lists its archive workflow requests).
     pub fn get_never_connected_pvs(&self) -> Vec<String> {
-        self.channels
+        let mut pvs: Vec<String> = self
+            .channels
             .iter()
             .filter(|entry| entry.value().link.info().connected_since.is_none())
             .map(|entry| entry.key().clone())
-            .collect()
+            .chain(self.pending_archives.iter().map(|e| e.key().clone()))
+            .collect();
+        pvs.sort();
+        pvs.dedup();
+        pvs
     }
 
     /// The live counters of one PV: any PV this process has started

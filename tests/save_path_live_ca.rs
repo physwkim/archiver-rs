@@ -12,7 +12,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use archiver_core::registry::{Protocol, PvRegistry, PvStatus, RequestedSampling, SampleMode};
+use archiver_core::registry::{
+    Archived, Protocol, PvRegistry, PvStatus, RequestedSampling, SampleMode,
+};
 use archiver_core::retrieval::query::query_data;
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
@@ -1435,6 +1437,7 @@ async fn a_policy_yields_to_an_explicit_sampling() {
         common::ca_client(loopback(port)).await,
         pva,
     );
+    let mgr = Arc::new(mgr);
 
     let monitor = || RequestedSampling::Fallback(SampleMode::Monitor);
     let explicit = RequestedSampling::Explicit(SampleMode::Scan { period_secs: 2.0 });
@@ -1466,5 +1469,102 @@ async fn a_policy_yields_to_an_explicit_sampling() {
         )
     );
     assert_eq!(stored("FREE:Fallback"), (SampleMode::Monitor, None));
+    server_task.abort();
+}
+
+/// A request for a PV that does not connect is kept, stored and
+/// reported, refuses a second request, and an abort ends and forgets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
+    const PV: &str = "SMOKE:CA:KEPT";
+    let s = Stack::start(PV).await;
+    let monitor = RequestedSampling::Explicit(SampleMode::Monitor);
+    let archived = s
+        .mgr
+        .archive_pv(MISSING_PV, &monitor, Protocol::Ca)
+        .await
+        .expect("the request is kept");
+    assert_eq!(archived, Archived::Kept);
+    let kept: Vec<String> = s
+        .registry
+        .archive_requests()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.pv_name)
+        .collect();
+    assert_eq!(kept, [MISSING_PV]);
+    assert!(
+        s.mgr
+            .get_never_connected_pvs()
+            .contains(&MISSING_PV.to_string())
+    );
+    let again = s
+        .mgr
+        .archive_pv(MISSING_PV, &monitor, Protocol::Ca)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(again.contains("already in progress"), "{again}");
+
+    assert!(s.mgr.abort_pending_archive(MISSING_PV));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !s.registry.archive_requests().unwrap().is_empty()
+        || s.mgr
+            .get_never_connected_pvs()
+            .contains(&MISSING_PV.to_string())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the aborted request is still kept"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(s.registry.get_pv(MISSING_PV).unwrap().is_none());
+    s.finish().await;
+}
+
+/// A request kept by an earlier run resumes, and archives its PV once
+/// an IOC serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_request_archives_its_pv_once_it_is_served() {
+    const PV: &str = "SMOKE:CA:LATE";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let scan = RequestedSampling::Explicit(SampleMode::scan(2.0).unwrap());
+    registry
+        .put_archive_request(PV, &scan, Protocol::Ca.into())
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+    assert!(mgr.get_never_connected_pvs().contains(&PV.to_string()));
+
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while registry.get_pv(PV).unwrap().is_none() || !registry.archive_requests().unwrap().is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the kept request never archived its PV"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rec = registry.get_pv(PV).unwrap().unwrap();
+    assert_eq!(rec.status, PvStatus::Active);
+    assert_eq!(rec.sample_mode, SampleMode::Scan { period_secs: 2.0 });
+    assert!(mgr.get_connection_info(PV).is_some());
+    mgr.shutdown().await;
     server_task.abort();
 }

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::{RequestedProtocol, RequestedSampling};
+use archiver_core::registry::{Archived, RequestedProtocol, RequestedSampling};
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
@@ -13,6 +13,9 @@ struct FakeState {
     paused: HashSet<String>,
     stopped: HashSet<String>,
     counters: HashMap<String, PvCountersDto>,
+    /// PVs that do not connect: a request for one is kept.
+    unconnected: HashSet<String>,
+    kept: HashSet<String>,
 }
 
 pub struct FakeArchiverControl {
@@ -28,6 +31,8 @@ impl FakeArchiverControl {
                 paused: HashSet::new(),
                 stopped: HashSet::new(),
                 counters: HashMap::new(),
+                unconnected: HashSet::new(),
+                kept: HashSet::new(),
             }),
         }
     }
@@ -37,6 +42,20 @@ impl FakeArchiverControl {
         let mut state = self.state.lock().unwrap();
         state.archived.insert(pv.to_string());
         state.counters.insert(pv.to_string(), counters);
+    }
+
+    /// Make `pv` one that does not connect.
+    pub fn set_unconnected(&self, pv: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .unconnected
+            .insert(pv.to_string());
+    }
+
+    /// Whether a request for `pv` is kept.
+    pub fn is_kept(&self, pv: &str) -> bool {
+        self.state.lock().unwrap().kept.contains(pv)
     }
 
     /// The sampling and protocol of the last `archive_pv` call for `pv`.
@@ -117,17 +136,21 @@ impl ArchiverCommand for FakeArchiverControl {
         pv: &str,
         requested: &RequestedSampling,
         protocol: RequestedProtocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Archived> {
         let mut state = self.state.lock().unwrap();
-        state.archived.insert(pv.to_string());
         state
             .requests
             .insert(pv.to_string(), (requested.clone(), protocol));
-        Ok(())
+        if state.unconnected.contains(pv) {
+            state.kept.insert(pv.to_string());
+            return Ok(Archived::Kept);
+        }
+        state.archived.insert(pv.to_string());
+        Ok(Archived::Started)
     }
 
-    fn abort_archive_request(&self, _pv: &str) -> bool {
-        false
+    fn abort_archive_request(&self, pv: &str) -> bool {
+        self.state.lock().unwrap().kept.remove(pv)
     }
 
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()> {

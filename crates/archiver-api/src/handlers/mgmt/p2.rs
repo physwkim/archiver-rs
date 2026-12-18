@@ -74,12 +74,21 @@ pub async fn append_and_alias_pv(
         Ok(r) => r,
         Err(e) => return ApiError::BadRequest(e).into_response(),
     };
-    if let Err(e) = state
+    match state
         .archiver_cmd
         .archive_pv(pv_norm, &requested, protocol)
         .await
     {
-        return ApiError::internal(e).into_response();
+        Ok(archiver_core::registry::Archived::Started) => {}
+        // The alias needs the PV registered, which waits on its connect.
+        Ok(archiver_core::registry::Archived::Kept) => {
+            state.archiver_cmd.abort_archive_request(pv_norm);
+            return ApiError::Internal(format!(
+                "PV {pv_norm} did not connect; archive request withdrawn"
+            ))
+            .into_response();
+        }
+        Err(e) => return ApiError::internal(e).into_response(),
     }
     if let Err(e) = state.pv_cmd.add_alias(&q.aliasname, pv_norm) {
         // Roll back the archive so the caller doesn't end up with a

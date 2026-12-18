@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::RequestedSampling;
+use archiver_core::registry::{Archived, RequestedSampling};
 use archiver_engine::channel_manager::ChannelManager;
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
@@ -96,7 +96,7 @@ impl ArchiverCommand for ChannelArchiverControl {
         pv: &str,
         requested: &RequestedSampling,
         protocol: archiver_core::registry::RequestedProtocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Archived> {
         self.inner.archive_pv(pv, requested, protocol).await
     }
 

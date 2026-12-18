@@ -199,7 +199,7 @@ async fn bulk_archive_requests(
             .archive_pv(pv, &requested, protocol)
             .await
         {
-            Ok(()) => "Archive request submitted".to_string(),
+            Ok(_) => "Archive request submitted".to_string(),
             Err(e) => {
                 tracing::warn!(pv, "Failed to archive: {e}");
                 format!("Failed to archive: {e}")

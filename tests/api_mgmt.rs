@@ -2831,6 +2831,48 @@ async fn test_append_and_alias_pv_aliases_a_prefixed_name() {
     );
 }
 
+/// archivePV tells the client a request whose PV has not connected is
+/// kept, not started.
+#[tokio::test]
+async fn test_archive_pv_reports_a_kept_request() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("LATE:PV");
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "LATE:PV"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("Archive request submitted for PV LATE:PV"),
+        "{body}"
+    );
+    assert!(engine.is_kept("LATE:PV"));
+}
+
+/// appendAndAliasPV withdraws a request whose PV has not connected: the
+/// alias needs the PV registered.
+#[tokio::test]
+async fn test_append_and_alias_pv_withdraws_a_kept_request() {
+    let (app, engine, reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("AA:LATE");
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/appendAndAliasPV?pv=AA%3ALATE&aliasname=AA%3ALATEALIAS",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!engine.is_kept("AA:LATE"));
+    assert!(reg.get_pv("AA:LATEALIAS").unwrap().is_none());
+}
+
 /// A plain-list archivePV body archives a `pva://` name over PVA.
 #[tokio::test]
 async fn test_archive_pv_plain_list_keeps_the_protocol_prefix() {
