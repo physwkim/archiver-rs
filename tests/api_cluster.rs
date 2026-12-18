@@ -67,6 +67,23 @@ async fn build_cluster_test_app_with(
     peer_url: &str,
     reassign_appliance_enabled: bool,
 ) -> axum::Router {
+    build_cluster_test_app_with_etl(
+        local_registry,
+        local_storage,
+        peer_url,
+        reassign_appliance_enabled,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn build_cluster_test_app_with_etl(
+    local_registry: Arc<PvRegistry>,
+    local_storage: Arc<dyn archiver_core::storage::traits::StoragePlugin>,
+    peer_url: &str,
+    reassign_appliance_enabled: bool,
+    etl_chain: Vec<Arc<archiver_core::etl::executor::EtlExecutor>>,
+) -> axum::Router {
     let (channel_mgr, _rx) = common::manager(local_registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
 
@@ -107,7 +124,7 @@ async fn build_cluster_test_app_with(
         rate_limiter: None,
         trust_proxy_headers: false,
         failover: None,
-        etl_chain: Vec::new(),
+        etl_chain,
         reassign_appliance_enabled,
     };
     build_router(state, &SecurityConfig::default())
@@ -1378,6 +1395,94 @@ async fn test_reassign_appliance_sends_samples_two_tiers_share_once() {
         }
     }
     assert_eq!(got, stamps);
+}
+
+/// reassignAppliance reads the PV's samples, hands them over and deletes
+/// them while no ETL move of the PV is in flight: a move between one
+/// tier's copy and the other's delete hides samples from the read, which
+/// the delete would then remove for good.
+#[tokio::test]
+async fn test_reassign_appliance_reads_and_deletes_while_no_move_of_the_pv_runs() {
+    use archiver_core::etl::executor::EtlExecutor;
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (peer_reg, peer_storage, _peer_dir) = new_registry_and_storage();
+    let (peer_url, _handle) = start_mock_peer(peer_reg.clone(), peer_storage).await;
+
+    let (local_reg, local_storage, local_dir) = new_registry_and_storage();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+    local_storage
+        .append_event(
+            "MOVE:Held",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0)),
+        )
+        .await
+        .unwrap();
+    local_storage.flush_writes().await.unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Held",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let mts = Arc::new(PlainPbStoragePlugin::new(
+        "mts",
+        local_dir.path().join("mts"),
+        PartitionGranularity::Day,
+    ));
+    let executor = Arc::new(EtlExecutor::new(local_storage.clone(), mts, 3600, 5, 3));
+    let locks = executor.pv_locks();
+    let app = build_cluster_test_app_with_etl(
+        local_reg.clone(),
+        local_storage.clone(),
+        &peer_url,
+        true,
+        vec![executor],
+    )
+    .await;
+
+    let in_flight_move = locks.lock("MOVE:Held").await;
+    let request = tokio::spawn(async move {
+        app.oneshot(get_request(
+            "/mgmt/bpl/reassignAppliance?pv=MOVE:Held&appliance=peer0",
+        ))
+        .await
+        .unwrap()
+    });
+    // Paused comes just before the read; the hand-over gets a moment.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while local_reg.get_pv("MOVE:Held").unwrap().unwrap().status
+            != archiver_core::registry::PvStatus::Paused
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("paused");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!request.is_finished(), "answered during the move");
+    assert!(
+        peer_reg.get_pv("MOVE:Held").unwrap().is_none(),
+        "handed over during the move"
+    );
+    drop(in_flight_move);
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+        .await
+        .expect("answered once the PV's files are free")
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    assert!(peer_reg.get_pv("MOVE:Held").unwrap().is_some());
+    assert!(!local_storage.file_path_for("MOVE:Held", at).exists());
 }
 
 #[tokio::test]

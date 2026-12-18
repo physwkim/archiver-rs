@@ -31,12 +31,13 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use archiver_core::registry::PvStatus;
-use archiver_core::storage::traits::EventStream;
+use archiver_core::registry::{PvRecord, PvStatus};
+use archiver_core::storage::traits::{EventStream, StoragePlugin};
 
 use crate::AppState;
 use crate::dto::mgmt::{MatchingPvsParams, PvNameParam, requested_sampling};
 use crate::errors::ApiError;
+use crate::services::traits::ClusterRouter;
 
 // ─── AppendAndAliasPV ─────────────────────────────────────────────────
 
@@ -398,10 +399,59 @@ pub async fn reassign_appliance(
         return ApiError::internal(e).into_response();
     }
 
-    let streams = match state.storage.get_data(&canonical, start, end).await {
-        Ok(s) => s,
-        Err(e) => return ApiError::internal(e).into_response(),
+    // The re-read, the hand-over and the delete hold the PV's files: an
+    // ETL move of the PV in flight could hide samples from the re-read,
+    // between one tier's copy and the other's delete, that the delete
+    // would then remove for good.
+    let migration = {
+        let (storage, cluster) = (state.storage.clone(), cluster.clone());
+        let (peer_url, pv, record) = (peer.mgmt_url.clone(), canonical.clone(), record.clone());
+        move |_| async move {
+            migrate_held(
+                storage.as_ref(),
+                cluster.as_ref(),
+                &peer_url,
+                &pv,
+                &record,
+                start,
+                end,
+            )
+            .await
+        }
     };
+    let count = match state.with_pv_files_locked(&[&canonical], migration).await {
+        Ok(Ok(count)) => count,
+        Ok(Err(e)) | Err(e) => return e.into_response(),
+    };
+    if let Err(e) = state.archiver_cmd.destroy_pv(&canonical).await {
+        tracing::warn!(pv = canonical, "failed to destroy source channel: {e}");
+    }
+
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "pv": canonical,
+        "from": identity,
+        "to": q.appliance,
+        "samplesMigrated": count,
+    }))
+    .into_response()
+}
+
+/// Re-read `pv`'s samples, hand them to the peer at `peer_url`, and
+/// delete them here; the number handed over.
+async fn migrate_held(
+    storage: &dyn StoragePlugin,
+    cluster: &dyn ClusterRouter,
+    peer_url: &str,
+    pv: &str,
+    record: &PvRecord,
+    start: std::time::SystemTime,
+    end: std::time::SystemTime,
+) -> Result<usize, ApiError> {
+    let streams = storage
+        .get_data(pv, start, end)
+        .await
+        .map_err(ApiError::internal)?;
 
     let read = tokio::task::spawn_blocking(move || {
         let mut samples_json: Vec<serde_json::Value> = Vec::new();
@@ -438,12 +488,12 @@ pub async fn reassign_appliance(
     .await;
     let samples_json = match read {
         Ok(Ok(samples)) => samples,
-        Ok(Err(e)) => return ApiError::internal(e).into_response(),
-        Err(e) => return ApiError::internal(e).into_response(),
+        Ok(Err(e)) => return Err(ApiError::internal(e)),
+        Err(e) => return Err(ApiError::internal(e)),
     };
 
     let bundle = serde_json::json!({
-        "pvName": canonical,
+        "pvName": pv,
         "dbrType": record.dbr_type as i32,
         "samplingMethod": match &record.sample_mode {
             archiver_core::registry::SampleMode::Monitor => "Monitor",
@@ -463,11 +513,11 @@ pub async fn reassign_appliance(
     let body = axum::body::Bytes::from(bundle.to_string());
 
     let resp = match cluster
-        .proxy_mgmt_post(&peer.mgmt_url, "receivePVMigration", body)
+        .proxy_mgmt_post(peer_url, "receivePVMigration", body)
         .await
     {
         Ok(r) => r,
-        Err(e) => return ApiError::bad_gateway(e).into_response(),
+        Err(e) => return Err(ApiError::bad_gateway(e)),
     };
     if !resp.status().is_success() {
         let status = resp.status();
@@ -475,36 +525,16 @@ pub async fn reassign_appliance(
             .await
             .unwrap_or_default();
         let body_str = String::from_utf8_lossy(&body_bytes);
-        return ApiError::bad_gateway(anyhow::anyhow!(
+        return Err(ApiError::bad_gateway(anyhow::anyhow!(
             "peer rejected migration ({status}): {body_str}"
-        ))
-        .into_response();
+        )));
     }
 
     let count = samples_json.len();
-    let (storage, pv) = (state.storage.clone(), canonical.clone());
-    let deleted = state
-        .with_pv_files_locked(&[&canonical], move |_| async move {
-            storage.delete_pv_data(&pv).await
-        })
-        .await;
-    match deleted {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!(pv = canonical, "failed to delete migrated source data: {e}"),
-        Err(e) => tracing::warn!(pv = canonical, "failed to delete migrated source data: {e}"),
+    if let Err(e) = storage.delete_pv_data(pv).await {
+        tracing::warn!(pv, "failed to delete migrated source data: {e}");
     }
-    if let Err(e) = state.archiver_cmd.destroy_pv(&canonical).await {
-        tracing::warn!(pv = canonical, "failed to destroy source channel: {e}");
-    }
-
-    axum::Json(serde_json::json!({
-        "status": "ok",
-        "pv": canonical,
-        "from": identity,
-        "to": q.appliance,
-        "samplesMigrated": count,
-    }))
-    .into_response()
+    Ok(count)
 }
 
 const MAX_MIGRATION_SAMPLES: usize = 500_000;
