@@ -47,6 +47,66 @@ async fn build_test_app() -> (axum::Router, tempfile::TempDir) {
     (build_router(state, &SecurityConfig::default()), dir)
 }
 
+/// archivePV of a PV held here answers at once, as Java does, and does not
+/// wait for the PV's op lock: a reassign that holds it would leave the PV
+/// archived here again once it moved it away.
+#[tokio::test]
+async fn test_archive_pv_answers_a_held_pv_without_its_op_lock() {
+    use archiver_api::services::traits::ArchiverCommand as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "HELD:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver.clone(),
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let _held = archiver.hold_pvs(&["HELD:PV"]).await.unwrap();
+
+    for body in [r#"{"pv":"HELD:PV"}"#, r#"[{"pv":"HELD:PV"}]"#] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/archivePV")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+            .await
+            .expect("archivePV waited for the op lock")
+            .unwrap();
+        let text = String::from_utf8(body_to_bytes(resp.into_body()).await).unwrap();
+        assert!(text.to_lowercase().contains("already submitted"), "{text}");
+    }
+}
+
 async fn build_test_app_with_pvs() -> (axum::Router, Arc<PvRegistry>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(PlainPbStoragePlugin::new(

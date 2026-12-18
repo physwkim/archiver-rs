@@ -28,7 +28,9 @@ const PEER_SILENT: &str =
     "a cluster peer did not answer whether it archives this PV; not archived here";
 
 /// Whether this appliance archives `pv` or holds a request for it: Java's
-/// ArchivePVAction answers "Already submitted" before it looks elsewhere.
+/// ArchivePVAction answers "Already submitted" then, before it looks
+/// elsewhere. The answer must not wait for the PV's op lock, for a
+/// reassign that holds it would leave the PV to be archived here again.
 fn held_here(state: &AppState, pv: &str) -> bool {
     matches!(state.pv_query.get_pv(pv), Ok(Some(_))) || state.archiver_query.archive_requested(pv)
 }
@@ -137,15 +139,24 @@ async fn bulk_archive_requests(
     let is_proxied = headers.get("X-Archiver-Proxied").is_some();
     let mut results = Vec::with_capacity(reqs.len());
 
+    let here = |req: &ArchivePvRequest| is_proxied || req.appliance.is_none();
+    let names: Vec<&str> = reqs
+        .iter()
+        .filter(|req| here(req))
+        .filter_map(|req| req.pv.as_deref())
+        .map(|raw| archiver_core::registry::parse_pv_with_protocol(raw).1)
+        .collect();
+    let held: std::collections::HashSet<&str> = names
+        .iter()
+        .copied()
+        .filter(|pv| held_here(state, pv))
+        .collect();
     let mut elsewhere = std::collections::HashMap::new();
     if !is_proxied && let Some(ref cluster) = state.cluster {
-        let asked: Vec<String> = reqs
+        let asked: Vec<String> = names
             .iter()
-            .filter(|req| req.appliance.is_none())
-            .filter_map(|req| req.pv.as_deref())
-            .map(|raw| archiver_core::registry::parse_pv_with_protocol(raw).1)
-            .filter(|pv| !held_here(state, pv))
-            .map(str::to_string)
+            .filter(|pv| !held.contains(*pv))
+            .map(|pv| pv.to_string())
             .collect();
         let outcomes = cluster.remote_pv_statuses_detailed(&asked).await;
         elsewhere.extend(asked.into_iter().zip(outcomes));
@@ -161,6 +172,13 @@ async fn bulk_archive_requests(
             continue;
         };
         let (protocol, pv) = archiver_core::registry::parse_pv_with_protocol(pv_raw);
+        if here(req) && held.contains(pv) {
+            results.push(BulkResult {
+                pv_name: pv.to_string(),
+                status: "Already submitted".to_string(),
+            });
+            continue;
+        }
         let requested = match req.requested_sampling() {
             Ok(r) => r,
             Err(e) => {
@@ -327,39 +345,40 @@ async fn archive_single_pv(
         .into_response();
     }
 
-    if !is_proxied {
-        if let Some(target) = appliance
-            && let Some(ref cluster) = state.cluster
-            && target != cluster.identity_name()
-        {
-            if let Some(peer) = cluster.find_peer_by_name(target) {
-                let bytes = axum::body::Bytes::from(peer_archive_request(req).to_string());
-                return match cluster
-                    .proxy_mgmt_post(&peer.mgmt_url, "archivePV", bytes)
-                    .await
-                {
-                    Ok(resp) => resp,
-                    Err(e) => ApiError::bad_gateway(e).into_response(),
-                };
-            }
-            return ApiError::NotFound(format!("Appliance '{target}' not found in cluster"))
-                .into_response();
+    if !is_proxied
+        && let Some(target) = appliance
+        && let Some(ref cluster) = state.cluster
+        && target != cluster.identity_name()
+    {
+        if let Some(peer) = cluster.find_peer_by_name(target) {
+            let bytes = axum::body::Bytes::from(peer_archive_request(req).to_string());
+            return match cluster
+                .proxy_mgmt_post(&peer.mgmt_url, "archivePV", bytes)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => ApiError::bad_gateway(e).into_response(),
+            };
         }
+        return ApiError::NotFound(format!("Appliance '{target}' not found in cluster"))
+            .into_response();
+    }
 
-        if let Some(ref cluster) = state.cluster
-            && !held_here(state, pv)
-        {
-            match cluster.remote_pv_status_detailed(pv).await {
-                RemoteStatusOutcomeDto::NotArchived => {}
-                RemoteStatusOutcomeDto::Found(_) => {
-                    return ApiError::Conflict(format!(
-                        "PV {pv} is already archived on another appliance"
-                    ))
-                    .into_response();
-                }
-                RemoteStatusOutcomeDto::ApplianceDown => {
-                    return ApiError::Conflict(format!("PV {pv}: {PEER_SILENT}")).into_response();
-                }
+    if held_here(state, pv) {
+        return crate::usecases::archive_pv::already_submitted(pv).into_response();
+    }
+
+    if !is_proxied && let Some(ref cluster) = state.cluster {
+        match cluster.remote_pv_status_detailed(pv).await {
+            RemoteStatusOutcomeDto::NotArchived => {}
+            RemoteStatusOutcomeDto::Found(_) => {
+                return ApiError::Conflict(format!(
+                    "PV {pv} is already archived on another appliance"
+                ))
+                .into_response();
+            }
+            RemoteStatusOutcomeDto::ApplianceDown => {
+                return ApiError::Conflict(format!("PV {pv}: {PEER_SILENT}")).into_response();
             }
         }
     }
