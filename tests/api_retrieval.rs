@@ -660,6 +660,34 @@ async fn test_get_data_at_time_takes_the_sample_at_at() {
     assert_eq!(json["T:At"]["val"].as_f64(), Some(1.0));
 }
 
+/// Each answer is keyed by the name requested, `.VAL` and all
+/// (GetDataAtTime.java:194-208 maps it back to `nameFromRequest`).
+#[tokio::test]
+async fn test_get_data_at_time_keys_each_answer_by_the_name_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    put(storage.as_ref(), "T:At", on_day(10, 0, 0), 1.0).await;
+    let app = app_over(storage, "T:At").await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/retrieval/data/getDataAtTime?at={}",
+            to_rfc3339(on_day(10, 0, 10))
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"["T:At.VAL", "T:At"]"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["T:At.VAL"]["val"].as_f64(), Some(1.0), "{json}");
+    assert_eq!(json["T:At"]["val"].as_f64(), Some(1.0), "{json}");
+}
+
 /// A sample before 1970 is answered with its epoch seconds, rounded
 /// down, not 0.
 #[tokio::test]

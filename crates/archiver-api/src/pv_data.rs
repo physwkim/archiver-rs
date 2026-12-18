@@ -129,7 +129,7 @@ async fn get_data_at_time(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Query(p): axum::extract::Query<GetDataAtTimeParams>,
-    crate::pv_input::PvListInput(pvs): crate::pv_input::PvListInput,
+    crate::pv_input::RequestedPvList(pvs): crate::pv_input::RequestedPvList,
 ) -> Response {
     let target = match instant_or(p.at.as_deref(), SystemTime::now()) {
         Ok(t) => t,
@@ -165,12 +165,13 @@ async fn get_data_at_time(
         let mut by_peer: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         for pv in pvs {
-            let canonical = alias_map.get(&pv).cloned().unwrap_or_else(|| pv.clone());
-            if local_set.contains(&canonical) {
+            let name = archiver_core::registry::normalize_pv_name(&pv);
+            let canonical = alias_map.get(name).map_or(name, String::as_str);
+            if local_set.contains(canonical) {
                 local_pvs.push(pv);
                 continue;
             }
-            match cluster.resolve_peer(&canonical).await {
+            match cluster.resolve_peer(canonical).await {
                 Some(resolved) => by_peer.entry(resolved.retrieval_url).or_default().push(pv),
                 None => local_pvs.push(pv),
             }
@@ -204,10 +205,11 @@ async fn get_data_at_time(
     }
 
     for pv in local_pvs {
+        let name = archiver_core::registry::normalize_pv_name(&pv);
         let canonical = state
             .pv_query
-            .canonical_name(&pv)
-            .unwrap_or_else(|_| pv.clone());
+            .canonical_name(name)
+            .unwrap_or_else(|_| name.to_string());
 
         let pick = match archiver_core::retrieval::query::sample_at(
             state.storage.as_ref(),

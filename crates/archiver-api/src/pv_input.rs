@@ -28,22 +28,10 @@ pub fn parse_pv_list(body: &str) -> Vec<String> {
 /// As [`parse_pv_list`], but each name keeps the `ca://`/`pva://`
 /// prefix that names its archive protocol.
 pub fn parse_archive_pv_list(body: &str) -> Vec<String> {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-
-    // Try JSON array first.
-    let raw: Vec<String> = if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
-        arr
-    } else {
-        // Fallback: newline-delimited.
-        trimmed.lines().map(|l| l.to_string()).collect()
-    };
-
     // Deduplicate by the normalized name while preserving order.
     let mut seen = HashSet::new();
-    raw.into_iter()
+    listed(body)
+        .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| {
             let name = archiver_core::registry::normalize_pv_name(s);
@@ -52,11 +40,60 @@ pub fn parse_archive_pv_list(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// The entries of a body: a JSON array, else its lines.
+fn listed(body: &str) -> Vec<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Vec<String>>(trimmed) {
+        Ok(arr) => arr,
+        Err(_) => trimmed.lines().map(|l| l.to_string()).collect(),
+    }
+}
+
 /// Axum extractor that parses a bulk PV list from the request body.
 ///
 /// - `application/json` content type → JSON array
 /// - `text/plain` or other → newline-delimited
 pub struct PvListInput(pub Vec<String>);
+
+/// As [`PvListInput`], but each name as the client wrote it: an answer
+/// keyed by name is keyed by the name requested, as Java keys it.
+pub struct RequestedPvList(pub Vec<String>);
+
+/// A bulk body's names, trimmed and in order, with none that normalizes
+/// to nothing.
+async fn listed_names<S: Send + Sync>(
+    req: Request<axum::body::Body>,
+    state: &S,
+) -> Result<Vec<String>, ApiError> {
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let bytes = Bytes::from_request(req, state)
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let body = String::from_utf8(bytes.to_vec())
+        .map_err(|_| ApiError::BadRequest("Invalid UTF-8 body".to_string()))?;
+
+    let names = if content_type.contains("application/json") {
+        serde_json::from_str::<Vec<String>>(&body)
+            .map_err(|e| ApiError::BadRequest(format!("Invalid JSON array: {e}")))?
+    } else {
+        listed(&body)
+    };
+    Ok(names
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !archiver_core::registry::normalize_pv_name(s).is_empty())
+        .collect())
+}
 
 impl<S> FromRequest<S> for PvListInput
 where
@@ -68,35 +105,36 @@ where
         req: Request<axum::body::Body>,
         state: &S,
     ) -> Result<Self, Self::Rejection> {
-        let content_type = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
+        let mut seen = HashSet::new();
+        Ok(PvListInput(
+            listed_names(req, state)
+                .await?
+                .into_iter()
+                .map(|s| archiver_core::registry::normalize_pv_name(&s).to_string())
+                .filter(|s| seen.insert(s.clone()))
+                .collect(),
+        ))
+    }
+}
 
-        let bytes = Bytes::from_request(req, state)
-            .await
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+impl<S> FromRequest<S> for RequestedPvList
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
 
-        let body = String::from_utf8(bytes.to_vec())
-            .map_err(|_| ApiError::BadRequest("Invalid UTF-8 body".to_string()))?;
-
-        let pvs = if content_type.contains("application/json") {
-            let raw: Vec<String> = serde_json::from_str(&body)
-                .map_err(|e| ApiError::BadRequest(format!("Invalid JSON array: {e}")))?;
-            // Same normalize+dedup as the newline-delimited path so the
-            // wire format the caller picks doesn't change behavior.
-            let mut seen = HashSet::new();
-            raw.into_iter()
-                .map(|s| archiver_core::registry::normalize_pv_name(s.trim()).to_string())
-                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
-                .collect()
-        } else {
-            parse_pv_list(&body)
-        };
-
-        Ok(PvListInput(pvs))
+    async fn from_request(
+        req: Request<axum::body::Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut seen = HashSet::new();
+        Ok(RequestedPvList(
+            listed_names(req, state)
+                .await?
+                .into_iter()
+                .filter(|s| seen.insert(s.clone()))
+                .collect(),
+        ))
     }
 }
 

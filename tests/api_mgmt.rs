@@ -2371,6 +2371,26 @@ async fn test_engine_get_latest_meta_data_empty_when_no_extras() {
     assert_eq!(body, serde_json::json!({}));
 }
 
+/// The engine's answers are keyed by the name requested, as Java's
+/// GetDataAtTimeEngine keys them (`nameFromUser`).
+#[tokio::test]
+async fn test_engine_answers_are_keyed_by_the_name_requested() {
+    let (app, _reg, _dir) = build_test_app_with_pvs().await;
+    for endpoint in ["getEngineDataAction", "getDataAtTimeEngine"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/mgmt/bpl/{endpoint}?timeout=1"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"["SIM:Sine.VAL"]"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_to_json(resp.into_body()).await;
+        let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["SIM:Sine.VAL"], "{endpoint}");
+    }
+}
+
 #[tokio::test]
 async fn test_engine_data_action_returns_per_pv_entries() {
     let (app, _reg, _dir) = build_test_app_with_pvs().await;
