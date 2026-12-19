@@ -2857,10 +2857,11 @@ fn register_scalar(reg: &PvRegistry, pv: &str) {
 /// PV gone to the peer, where no removeAlias sent to the PV's owner
 /// reaches it; an alias of it is not pointed elsewhere for the peer to
 /// hold it too; the PV's name is not written back here, by
-/// putPVTypeInfo, importConfig, renamePV or addAlias; and a change of its
-/// fields is not answered done once it is gone.
+/// putPVTypeInfo, importConfig, renamePV or addAlias; and a change of the
+/// PV itself is answered 409, to be sent again where it went, not done
+/// or refused as of a PV never here.
 #[tokio::test]
-async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
+async fn test_a_change_sent_during_a_reassign_waits_for_it() {
     let mut peer = start_held_reassign_peer("MOVE:X", true).await;
     let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
     register_scalar(&local_reg, "MOVE:X");
@@ -2914,9 +2915,19 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
         app.clone()
             .oneshot(get_request("/mgmt/bpl/renamePV?pv=MOVE:P&newname=MOVE:X")),
     );
-    let fielded = tokio::spawn(app.clone().oneshot(get_request(
+    let changed: Vec<_> = [
         "/mgmt/bpl/modifyMetaFields?pv=MOVE:X&command=add,HIHI",
-    )));
+        "/mgmt/bpl/pauseArchivingPV?pv=MOVE:X",
+        "/mgmt/bpl/resumeArchivingPV?pv=MOVE:X",
+        "/mgmt/bpl/deletePV?pv=MOVE:X",
+        "/mgmt/bpl/changeArchivalParameters?pv=MOVE:X&samplingperiod=2&samplingmethod=SCAN",
+        "/mgmt/bpl/changeTypeForPV?pv=MOVE:X&newtype=5",
+        "/mgmt/bpl/renamePV?pv=MOVE:X&newname=MOVE:New",
+        "/mgmt/bpl/reassignAppliance?pv=MOVE:X&appliance=peer0",
+    ]
+    .into_iter()
+    .map(|uri| (uri, tokio::spawn(app.clone().oneshot(get_request(uri)))))
+    .collect();
     let named =
         tokio::spawn(app.oneshot(get_request("/mgmt/bpl/addAlias?pv=MOVE:Y&aliasname=MOVE:X")));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2951,11 +2962,15 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     );
     let resp = renamed.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let resp = fielded.await.unwrap().unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    for (uri, change) in changed {
+        let resp = change.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+    }
     let resp = named.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
-    for name in ["MOVE:AL", "MOVE:AL0", "MOVE:AL2", "MOVE:AL3", "MOVE:X"] {
+    for name in [
+        "MOVE:AL", "MOVE:AL0", "MOVE:AL2", "MOVE:AL3", "MOVE:X", "MOVE:New",
+    ] {
         assert!(local_reg.get_pv(name).unwrap().is_none(), "{name}");
     }
 }

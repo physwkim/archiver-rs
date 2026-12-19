@@ -12,21 +12,22 @@ pub async fn change_parameters(
     sampling_method: Option<&str>,
     sampling_period: Option<f64>,
 ) -> Result<String, ApiError> {
-    // One operation on the PV from the status read to the restart, so a
-    // pause or resume cannot land in between and be undone.
-    let held = archiver_cmd
-        .hold_pvs(&[pv])
-        .await
-        .map_err(ApiError::internal)?;
-    let record = match pv_query.get_pv(pv) {
-        Ok(Some(r)) => r,
+    match pv_query.get_pv(pv) {
+        Ok(Some(_)) => {}
         Ok(None) => return Err(ApiError::NotFound(format!("PV {pv} not found"))),
         Err(e) => {
             return Err(ApiError::Internal(format!(
                 "Failed to read parameters for {pv}: {e}"
             )));
         }
-    };
+    }
+    // One operation on the PV from the status read to the restart, so a
+    // pause or resume cannot land in between and be undone.
+    let held = archiver_cmd
+        .hold_pvs(&[pv])
+        .await
+        .map_err(ApiError::internal)?;
+    let record = super::pause_resume::still_here(pv_query, pv)?;
     let new_mode = sample_mode_with(&record.sample_mode, sampling_method, sampling_period)
         .map_err(ApiError::BadRequest)?;
 

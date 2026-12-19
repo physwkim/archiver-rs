@@ -804,6 +804,7 @@ async fn delete_local_pv(
     pv: &str,
     delete_data: bool,
 ) -> Result<crate::usecases::delete_pv::DeletePvResult, ApiError> {
+    crate::usecases::pause_resume::archived_pv(state.pv_query.as_ref(), pv)?;
     let (st, owned) = (state.clone(), pv.to_string());
     state
         .with_pvs_held(&[pv], move |held| async move {

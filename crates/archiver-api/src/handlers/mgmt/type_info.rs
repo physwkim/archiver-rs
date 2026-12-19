@@ -63,17 +63,22 @@ pub async fn modify_meta_fields(
         return resp;
     }
 
+    match state.pv_query.get_pv(&canonical) {
+        Ok(Some(_)) => {}
+        Ok(None) => return ApiError::NotFound(format!("PV '{pv}' not found")).into_response(),
+        Err(e) => return ApiError::internal(e).into_response(),
+    }
     // Read and written holding the PV, so that no reassign, delete or
     // resume of it runs between.
     let held = match state.archiver_cmd.hold_pvs(&[&canonical]).await {
         Ok(held) => held,
         Err(e) => return ApiError::internal(e).into_response(),
     };
-    let record = match state.pv_query.get_pv(&canonical) {
-        Ok(Some(r)) => r,
-        Ok(None) => return ApiError::NotFound(format!("PV '{pv}' not found")).into_response(),
-        Err(e) => return ApiError::internal(e).into_response(),
-    };
+    let record =
+        match crate::usecases::pause_resume::still_here(state.pv_query.as_ref(), &canonical) {
+            Ok(r) => r,
+            Err(e) => return e.into_response(),
+        };
     if record.status != PvStatus::Paused {
         return ApiError::Conflict(format!(
             "PV '{pv}' must be paused before modifying meta-fields",
@@ -263,10 +268,7 @@ pub async fn put_pv_type_info(
     if existing.is_some() != was_here
         || existing.as_ref().and_then(|r| r.alias_for.as_ref()) != before.as_ref()
     {
-        return Err(ApiError::Conflict(format!(
-            "'{}' changed while this waited; send it again",
-            q.pv
-        )));
+        return Err(crate::usecases::pause_resume::changed_while_waiting(&q.pv));
     }
     let exists = existing.is_some();
 
@@ -421,10 +423,7 @@ pub async fn put_pv_type_info(
         )
         .map_err(ApiError::internal)?;
     if !written {
-        return Err(ApiError::Conflict(format!(
-            "'{}' changed while this waited; send it again",
-            q.pv
-        )));
+        return Err(crate::usecases::pause_resume::changed_while_waiting(&q.pv));
     }
 
     let record = state
@@ -563,11 +562,7 @@ pub async fn rename_pv(
     let (st, from, to) = (state.clone(), q.pv.clone(), q.newname.clone());
     let copied = state
         .with_pvs_held(&[&q.pv, &q.newname], move |held| async move {
-            let source = st
-                .pv_query
-                .get_pv(&from)
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::NotFound(format!("PV '{from}' not found")))?;
+            let source = crate::usecases::pause_resume::still_here(st.pv_query.as_ref(), &from)?;
             if source.status != PvStatus::Paused {
                 return Err(ApiError::Conflict(format!(
                     "source PV '{from}' must be paused before renaming (current: {:?})",

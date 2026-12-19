@@ -15,14 +15,35 @@ pub fn archived_pv(pv_query: &dyn PvQueryRepository, pv: &str) -> Result<PvRecor
     }
 }
 
+/// The answer to a request whose PV, here when it came, is gone once it
+/// holds it: a reassign or delete took it meanwhile, and the request sent
+/// again finds where it went.
+pub fn changed_while_waiting(pv: &str) -> ApiError {
+    ApiError::Conflict(format!("'{pv}' changed while this waited; send it again"))
+}
+
+/// `pv`'s row, read under its hold by a request that found it before
+/// waiting for the hold.
+pub fn still_here(pv_query: &dyn PvQueryRepository, pv: &str) -> Result<PvRecord, ApiError> {
+    pv_query
+        .get_pv(pv)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| changed_while_waiting(pv))
+}
+
 pub async fn pause_pv(
     pv_query: &dyn PvQueryRepository,
     archiver_cmd: &dyn ArchiverCommand,
     pv: &str,
 ) -> Result<(), ApiError> {
     archived_pv(pv_query, pv)?;
+    let held = archiver_cmd
+        .hold_pvs(&[pv])
+        .await
+        .map_err(ApiError::internal)?;
+    still_here(pv_query, pv)?;
     archiver_cmd
-        .pause_pv(pv)
+        .pause_held_pv(&held, pv)
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to pause PV {pv}: {e}")))
 }
@@ -33,8 +54,13 @@ pub async fn resume_pv(
     pv: &str,
 ) -> Result<(), ApiError> {
     archived_pv(pv_query, pv)?;
+    let held = archiver_cmd
+        .hold_pvs(&[pv])
+        .await
+        .map_err(ApiError::internal)?;
+    still_here(pv_query, pv)?;
     archiver_cmd
-        .resume_pv(pv)
+        .resume_held_pv(&held, pv)
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to resume PV {pv}: {e}")))
 }

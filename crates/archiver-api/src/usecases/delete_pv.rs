@@ -21,7 +21,7 @@ pub async fn delete_pv(
 ) -> Result<DeletePvResult, ApiError> {
     // As Java's DeletePV, only a paused PV is deleted; `held` keeps a
     // resume from landing between this check and the delete.
-    let status = super::pause_resume::archived_pv(pv_query, pv)?.status;
+    let status = super::pause_resume::still_here(pv_query, pv)?.status;
     if status != PvStatus::Paused {
         return Err(ApiError::Conflict(format!(
             "PV {pv} must be paused before it is deleted (current: {status:?})"

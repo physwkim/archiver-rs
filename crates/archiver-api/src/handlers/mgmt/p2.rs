@@ -265,12 +265,8 @@ pub async fn change_type_for_pv(
     let (st, pv, named) = (state.clone(), canonical.clone(), q.pv.clone());
     let converted = state
         .with_pvs_held(&[&canonical], move |held| async move {
-            let status = st
-                .pv_query
-                .get_pv(&pv)
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::NotFound(format!("PV '{named}' not found")))?
-                .status;
+            let status =
+                crate::usecases::pause_resume::still_here(st.pv_query.as_ref(), &pv)?.status;
             if status != PvStatus::Paused {
                 return Err(ApiError::Conflict(format!(
                     "PV '{named}' must be paused before retype (current: {status:?})"
@@ -421,13 +417,9 @@ pub async fn reassign_appliance(
     // waits until the PV is gone from here.
     let migration = {
         let (st, cluster) = (state.clone(), cluster.clone());
-        let (peer_url, pv, named) = (peer.mgmt_url.clone(), canonical.clone(), q.pv.clone());
+        let (peer_url, pv) = (peer.mgmt_url.clone(), canonical.clone());
         move |held: Arc<PvsHeld>| async move {
-            let record = st
-                .pv_query
-                .get_pv(&pv)
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::NotFound(format!("PV '{named}' not found")))?;
+            let record = crate::usecases::pause_resume::still_here(st.pv_query.as_ref(), &pv)?;
             let aliases = st.pv_query.aliases_for(&pv).map_err(ApiError::internal)?;
             st.archiver_cmd
                 .pause_held_pv(&held.ops, &pv)
