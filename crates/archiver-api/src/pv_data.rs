@@ -406,13 +406,13 @@ pub(crate) fn field_of(name: &str) -> Option<(&str, &str)> {
 pub(crate) fn resolve_requested(
     pv_query: &dyn PvQueryRepository,
     rp: &mut RetrievalParams,
-) -> bool {
-    let Some((pv, field)) = requested_here(pv_query, &rp.pv_name) else {
-        return false;
+) -> anyhow::Result<bool> {
+    let Some((pv, field)) = requested_here(pv_query, &rp.pv_name)? else {
+        return Ok(false);
     };
     rp.pv_name = pv;
     rp.field = field;
-    true
+    Ok(true)
 }
 
 /// The PV here whose data answers `name`, and the archived field of it
@@ -421,24 +421,36 @@ pub(crate) fn resolve_requested(
 pub(crate) fn requested_here(
     pv_query: &dyn PvQueryRepository,
     name: &str,
-) -> Option<(String, Option<String>)> {
-    let row = |pv: &str| pv_query.get_pv(pv).ok().flatten();
-    let real = |pv: &str| row(pv).filter(|r| r.alias_for.is_none());
-    let aliased = |pv: &str| row(pv).and_then(|r| r.alias_for).and_then(|t| real(&t));
-    let Some((pv, field)) = field_of(name) else {
-        return real(name)
-            .or_else(|| aliased(name))
-            .map(|r| (r.pv_name, None));
+) -> anyhow::Result<Option<(String, Option<String>)>> {
+    use archiver_core::registry::PvRecord;
+    let real = |pv: &str| -> anyhow::Result<Option<PvRecord>> {
+        Ok(pv_query.get_pv(pv)?.filter(|r| r.alias_for.is_none()))
     };
-    let archives =
-        |r: &archiver_core::registry::PvRecord| r.archive_fields.iter().any(|f| f == field);
-    let with_field = |r: archiver_core::registry::PvRecord| (r.pv_name, Some(field.to_string()));
-    real(pv)
-        .filter(archives)
-        .map(with_field)
-        .or_else(|| real(name).map(|r| (r.pv_name, None)))
-        .or_else(|| aliased(pv).filter(archives).map(with_field))
-        .or_else(|| aliased(name).map(|r| (r.pv_name, None)))
+    let aliased = |pv: &str| -> anyhow::Result<Option<PvRecord>> {
+        match pv_query.get_pv(pv)?.and_then(|r| r.alias_for) {
+            Some(target) => real(&target),
+            None => Ok(None),
+        }
+    };
+    let Some((pv, field)) = field_of(name) else {
+        let found = match real(name)? {
+            Some(r) => Some(r),
+            None => aliased(name)?,
+        };
+        return Ok(found.map(|r| (r.pv_name, None)));
+    };
+    let archives = |r: &PvRecord| r.archive_fields.iter().any(|f| f == field);
+    let with_field = |r: PvRecord| (r.pv_name, Some(field.to_string()));
+    if let Some(r) = real(pv)?.filter(archives) {
+        return Ok(Some(with_field(r)));
+    }
+    if let Some(r) = real(name)? {
+        return Ok(Some((r.pv_name, None)));
+    }
+    if let Some(r) = aliased(pv)?.filter(archives) {
+        return Ok(Some(with_field(r)));
+    }
+    Ok(aliased(name)?.map(|r| (r.pv_name, None)))
 }
 
 /// Point `rp` at the PV here it names, or answer it: from the peer that
@@ -453,8 +465,10 @@ async fn locate(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
 ) -> Option<Response> {
-    if resolve_requested(state.pv_query.as_ref(), rp) {
-        return None;
+    match resolve_requested(state.pv_query.as_ref(), rp) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(e) => return Some(ApiError::internal(e).into_response()),
     }
     // A request a peer sent is not sent on, so none goes round; the peer
     // sent it here by a lookup the PV has since left.

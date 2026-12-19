@@ -3214,6 +3214,41 @@ async fn test_an_alias_removed_while_its_pv_comes_here_is_removed_here() {
     assert!(local_reg.get_pv("COME:T").unwrap().is_some());
 }
 
+/// A registry this appliance cannot read is not answered as one without
+/// the name: a peer asking whether it holds a name, or sending it a
+/// request, gets an error, not "Not being archived" or 421, on which the
+/// peer would take the name itself.
+#[tokio::test]
+async fn test_an_unreadable_registry_is_not_answered_as_empty() {
+    let (_, local_storage, local_dir) = new_registry_and_storage();
+    let db = local_dir.path().join("registry.db");
+    let local_reg = Arc::new(PvRegistry::open(&db).unwrap());
+    let app = build_cluster_test_app(local_reg, local_storage, "http://127.0.0.1:1").await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE pv_info RENAME TO pv_info_gone;")
+        .unwrap();
+    let proxied = |uri: &str| get_request_with_header(uri, "X-Archiver-Proxied", "true");
+    let asked_in_bulk = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/getPVStatus")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "true")
+        .body(Body::from(r#"["GONE:PV"]"#))
+        .unwrap();
+
+    for req in [
+        get_request("/mgmt/bpl/getPVStatus?pv=GONE:PV"),
+        asked_in_bulk,
+        proxied("/mgmt/bpl/pauseArchivingPV?pv=GONE:PV"),
+        proxied("/retrieval/data/getData.json?pv=GONE:PV"),
+    ] {
+        let uri = req.uri().to_string();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+    }
+}
+
 /// A reassign whose PV stays registered here, its row not removed, is
 /// not answered as done.
 #[tokio::test]

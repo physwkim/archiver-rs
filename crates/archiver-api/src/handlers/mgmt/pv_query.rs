@@ -155,10 +155,12 @@ fn status_name(state: &AppState, requested: &str) -> String {
 /// `requested`'s status as this appliance alone knows it, as Java's
 /// GetPVStatusAction finds it: the PV whose data answers the name, or an
 /// archive request for it.
-fn local_pv_status(state: &AppState, requested: &str) -> Option<PvStatusResponse> {
+fn local_pv_status(state: &AppState, requested: &str) -> anyhow::Result<Option<PvStatusResponse>> {
     let name = archiver_core::registry::normalize_pv_name(requested);
-    let answering = crate::pv_data::requested_here(state.pv_query.as_ref(), name)
-        .and_then(|(pv, _)| state.pv_query.get_pv(&pv).ok().flatten());
+    let answering = match crate::pv_data::requested_here(state.pv_query.as_ref(), name)? {
+        Some((pv, _)) => state.pv_query.get_pv(&pv)?,
+        None => None,
+    };
     if let Some(record) = answering {
         let status_str = match record.status {
             PvStatus::Active => "Being archived",
@@ -174,14 +176,14 @@ fn local_pv_status(state: &AppState, requested: &str) -> Option<PvStatusResponse
         let last_ts = record
             .last_timestamp
             .map(|ts| chrono::DateTime::<chrono::Utc>::from(ts).to_rfc3339());
-        return Some(PvStatusResponse {
+        return Ok(Some(PvStatusResponse {
             pv_name: requested.to_string(),
             status: status_str.to_string(),
             dbr_type: Some(record.dbr_type as i32),
             sample_mode: Some(sample_mode_str),
             element_count: Some(record.element_count),
             last_event_timestamp: last_ts,
-        });
+        }));
     }
 
     // Java GetPVStatusAction: a peer probing before it archives the PV
@@ -190,16 +192,16 @@ fn local_pv_status(state: &AppState, requested: &str) -> Option<PvStatusResponse
         .archiver_query
         .archive_requested(&status_name(state, requested))
     {
-        return Some(PvStatusResponse {
+        return Ok(Some(PvStatusResponse {
             pv_name: requested.to_string(),
             status: "Initial sampling".to_string(),
             dbr_type: None,
             sample_mode: None,
             element_count: None,
             last_event_timestamp: None,
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 /// Resolve a single PV's status (Java parity c84c12a — factored out of
@@ -211,9 +213,9 @@ async fn resolve_pv_status(
     state: &AppState,
     requested: &str,
     cluster_enabled: bool,
-) -> PvStatusResponse {
-    if let Some(status) = local_pv_status(state, requested) {
-        return status;
+) -> anyhow::Result<PvStatusResponse> {
+    if let Some(status) = local_pv_status(state, requested)? {
+        return Ok(status);
     }
     // A peer finds the name as this appliance does.
     let canonical = status_name(state, requested);
@@ -227,41 +229,43 @@ async fn resolve_pv_status(
                 if let Ok(parsed) =
                     serde_json::from_value::<PvStatusResponse>(remote_status.clone())
                 {
-                    return PvStatusResponse {
+                    return Ok(PvStatusResponse {
                         pv_name: requested.to_string(),
                         ..parsed
-                    };
+                    });
                 }
             }
             RemoteStatusOutcomeDto::ApplianceDown => {
-                return PvStatusResponse {
+                return Ok(PvStatusResponse {
                     pv_name: requested.to_string(),
                     status: "Appliance Down".to_string(),
                     dbr_type: None,
                     sample_mode: None,
                     element_count: None,
                     last_event_timestamp: None,
-                };
+                });
             }
             RemoteStatusOutcomeDto::NotArchived => {}
         }
     }
 
-    PvStatusResponse {
+    Ok(PvStatusResponse {
         pv_name: requested.to_string(),
         status: "Not being archived".to_string(),
         dbr_type: None,
         sample_mode: None,
         element_count: None,
         last_event_timestamp: None,
-    }
+    })
 }
 
 pub async fn get_pv_status(
     State(state): State<AppState>,
     Query(params): Query<PvStatusParams>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let resp = resolve_pv_status(&state, &params.pv, params.cluster.unwrap_or(false)).await;
+    let resp = resolve_pv_status(&state, &params.pv, params.cluster.unwrap_or(false))
+        .await
+        .map_err(ApiError::internal)?;
     Ok(axum::Json(resp).into_response())
 }
 
@@ -291,8 +295,9 @@ pub async fn get_pv_status_post(
         let mut elsewhere = Vec::new();
         for pv in pvs {
             match local_pv_status(&state, &pv) {
-                Some(status) => out.push(status),
-                None => elsewhere.push(pv),
+                Ok(Some(status)) => out.push(status),
+                Ok(None) => elsewhere.push(pv),
+                Err(e) => return ApiError::internal(e).into_response(),
             }
         }
         let super::Routed {
@@ -377,7 +382,10 @@ pub async fn get_pv_status_post(
     for pv in &local_pvs {
         // Local-only resolution: pass `false` for cluster so we don't
         // re-fan-out for PVs route_pvs already classified as local.
-        out.push(resolve_pv_status(&state, pv, false).await);
+        match resolve_pv_status(&state, pv, false).await {
+            Ok(status) => out.push(status),
+            Err(e) => return ApiError::internal(e).into_response(),
+        }
     }
     axum::Json(out).into_response()
 }

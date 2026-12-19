@@ -411,25 +411,26 @@ fn dispatch_of(state: &AppState, pv: &str, headers: &HeaderMap) -> Dispatch {
     if headers.get("X-Archiver-Proxied").is_some() {
         let name = archiver_core::registry::normalize_pv_name(pv);
         return match crate::pv_data::requested_here(state.pv_query.as_ref(), name) {
-            Some(_) => Dispatch::Here,
-            None => Dispatch::Refused(crate::cluster::not_held(format!(
+            Ok(Some(_)) => Dispatch::Here,
+            Ok(None) => Dispatch::Refused(crate::cluster::not_held(format!(
                 "PV {name} is not archived on this appliance"
             ))),
+            Err(e) => Dispatch::Refused(ApiError::internal(e).into_response()),
         };
     }
     let Some(cluster) = state.cluster.as_ref() else {
         return Dispatch::Here;
     };
-    let Ok(canonical) = state.pv_query.canonical_name(pv) else {
-        return Dispatch::Here;
+    let canonical = match state.pv_query.canonical_name(pv) {
+        Ok(canonical) => canonical,
+        Err(e) => return Dispatch::Refused(ApiError::internal(e).into_response()),
     };
     // Real PV exists locally → handle locally.
-    if let Ok(Some(rec)) = state.pv_query.get_pv(&canonical)
-        && rec.alias_for.is_none()
-    {
-        return Dispatch::Here;
+    match state.pv_query.get_pv(&canonical) {
+        Ok(Some(rec)) if rec.alias_for.is_none() => Dispatch::Here,
+        Ok(_) => Dispatch::Sent(cluster.clone(), canonical),
+        Err(e) => Dispatch::Refused(ApiError::internal(e).into_response()),
     }
-    Dispatch::Sent(cluster.clone(), canonical)
 }
 
 /// The answer to a management request the cluster gave, `None` when it

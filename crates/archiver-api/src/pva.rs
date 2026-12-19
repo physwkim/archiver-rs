@@ -232,7 +232,7 @@ async fn answer(
     rp: &mut RetrievalParams,
     post: Option<Box<dyn PostProcessor>>,
 ) -> anyhow::Result<Vec<ArchiverSample>> {
-    if !resolve_requested(pv_query, rp) {
+    if !resolve_requested(pv_query, rp)? {
         let mut silent = false;
         if let Some(cluster) = cluster {
             let asked = &*rp;
