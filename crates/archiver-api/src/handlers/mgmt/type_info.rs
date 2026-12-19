@@ -247,6 +247,7 @@ pub async fn put_pv_type_info(
     // delete, which reads and removes a PV and its aliases, runs wholly
     // before or after it.
     let row = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
+    let was_here = row.is_some();
     let before = row.and_then(|r| r.alias_for);
     let names: Vec<&str> = std::iter::once(&q.pv)
         .chain(&before)
@@ -259,7 +260,9 @@ pub async fn put_pv_type_info(
         .await
         .map_err(ApiError::internal)?;
     let existing = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
-    if existing.as_ref().and_then(|r| r.alias_for.as_ref()) != before.as_ref() {
+    if existing.is_some() != was_here
+        || existing.as_ref().and_then(|r| r.alias_for.as_ref()) != before.as_ref()
+    {
         return Err(ApiError::Conflict(format!(
             "'{}' changed while this waited; send it again",
             q.pv

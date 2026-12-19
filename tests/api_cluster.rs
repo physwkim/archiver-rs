@@ -2937,7 +2937,7 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     let resp = retargeted.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let resp = rewritten.await.unwrap().unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
     let resp = imported.await.unwrap().unwrap();
     let json = body_to_json(resp.into_body()).await;
     assert_eq!(json["imported"], 0, "{json}");
