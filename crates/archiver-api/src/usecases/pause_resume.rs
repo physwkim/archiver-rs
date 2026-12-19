@@ -22,12 +22,13 @@ pub fn changed_while_waiting(pv: &str) -> ApiError {
     ApiError::Conflict(format!("'{pv}' changed while this waited; send it again"))
 }
 
-/// `pv`'s row, read under its hold by a request that found it before
-/// waiting for the hold.
+/// `pv`'s row, read under its hold by a request that found it a real PV
+/// before waiting for the hold.
 pub fn still_here(pv_query: &dyn PvQueryRepository, pv: &str) -> Result<PvRecord, ApiError> {
     pv_query
         .get_pv(pv)
         .map_err(ApiError::internal)?
+        .filter(|r| r.alias_for.is_none())
         .ok_or_else(|| changed_while_waiting(pv))
 }
 

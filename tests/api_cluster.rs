@@ -3194,6 +3194,42 @@ async fn test_a_long_import_does_not_hold_what_it_already_wrote() {
     assert!(local_reg.get_pv("MOVE:X").unwrap().is_none());
 }
 
+/// A pause that waited while its PV left and an alias took the name acts
+/// on no alias: it answers 409, to be sent again.
+#[tokio::test]
+async fn test_a_pause_of_a_pv_that_became_an_alias_meanwhile_is_refused() {
+    // The peer takes MOVE:X but answers it does not archive it, which
+    // leaves the name free for the alias.
+    let mut peer = start_held_reassign_peer("MOVE:None", true).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    register_scalar(&local_reg, "MOVE:X");
+    register_scalar(&local_reg, "MOVE:Y");
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer.url, true).await;
+
+    let reassign = tokio::spawn(app.clone().oneshot(get_request(
+        "/mgmt/bpl/reassignAppliance?pv=MOVE:X&appliance=peer0",
+    )));
+    peer.arrived.recv().await.unwrap();
+    let named = tokio::spawn(
+        app.clone()
+            .oneshot(get_request("/mgmt/bpl/addAlias?pv=MOVE:Y&aliasname=MOVE:X")),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let paused = tokio::spawn(app.oneshot(get_request("/mgmt/bpl/pauseArchivingPV?pv=MOVE:X")));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    peer.release.notify_one();
+
+    let resp = reassign.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = named.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = paused.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let alias = local_reg.get_pv("MOVE:X").unwrap().unwrap();
+    assert_eq!(alias.alias_for.as_deref(), Some("MOVE:Y"));
+    assert_eq!(alias.status, archiver_core::registry::PvStatus::Alias);
+}
+
 /// An alias removed while its PV is reassigned is removed where the
 /// reassign took it, not here only, for the peer to keep it.
 #[tokio::test]
