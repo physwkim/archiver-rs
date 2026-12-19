@@ -45,7 +45,9 @@ pub(super) async fn refuse_alias_claimed_elsewhere(
     alias: &str,
     pv: &str,
 ) -> Result<(), ApiError> {
-    // Java refuses an alias name any appliance has a PV of.
+    // A row here is add_alias's to refuse, unless it is this alias
+    // already; the peers answer for the rest, as Java refuses an alias
+    // name any appliance has a PV of.
     if state.pv_query.get_pv(alias).ok().flatten().is_some() {
         return Ok(());
     }
