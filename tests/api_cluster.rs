@@ -2856,8 +2856,9 @@ fn register_scalar(reg: &PvRegistry, pv: &str) {
 /// by addAlias, putPVTypeInfo or importConfig is not left here naming a
 /// PV gone to the peer, where no removeAlias sent to the PV's owner
 /// reaches it; an alias of it is not pointed elsewhere for the peer to
-/// hold it too; and the PV's name is not written back here, by
-/// putPVTypeInfo, importConfig, renamePV or addAlias.
+/// hold it too; the PV's name is not written back here, by
+/// putPVTypeInfo, importConfig, renamePV or addAlias; and a change of its
+/// fields is not answered done once it is gone.
 #[tokio::test]
 async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     let mut peer = start_held_reassign_peer("MOVE:X", true).await;
@@ -2913,6 +2914,9 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
         app.clone()
             .oneshot(get_request("/mgmt/bpl/renamePV?pv=MOVE:P&newname=MOVE:X")),
     );
+    let fielded = tokio::spawn(app.clone().oneshot(get_request(
+        "/mgmt/bpl/modifyMetaFields?pv=MOVE:X&command=add,HIHI",
+    )));
     let named =
         tokio::spawn(app.oneshot(get_request("/mgmt/bpl/addAlias?pv=MOVE:Y&aliasname=MOVE:X")));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2947,6 +2951,8 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     );
     let resp = renamed.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = fielded.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let resp = named.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     for name in ["MOVE:AL", "MOVE:AL0", "MOVE:AL2", "MOVE:AL3", "MOVE:X"] {

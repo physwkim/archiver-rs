@@ -178,7 +178,12 @@ pub trait ArchiverCommand: Send + Sync {
     /// that the engine samples alongside the main value for `pv`. Persists
     /// to the registry and (re)spawns per-field monitor tasks if the PV
     /// is currently active.
-    async fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<()>;
+    async fn update_held_archive_fields(
+        &self,
+        held: &PvOpsHeld,
+        pv: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()>;
 }
 
 // --- DTOs ---

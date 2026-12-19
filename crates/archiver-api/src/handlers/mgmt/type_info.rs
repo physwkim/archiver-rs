@@ -63,6 +63,12 @@ pub async fn modify_meta_fields(
         return resp;
     }
 
+    // Read and written holding the PV, so that no reassign, delete or
+    // resume of it runs between.
+    let held = match state.archiver_cmd.hold_pvs(&[&canonical]).await {
+        Ok(held) => held,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
     let record = match state.pv_query.get_pv(&canonical) {
         Ok(Some(r)) => r,
         Ok(None) => return ApiError::NotFound(format!("PV '{pv}' not found")).into_response(),
@@ -120,7 +126,7 @@ pub async fn modify_meta_fields(
     }
     if let Err(e) = state
         .archiver_cmd
-        .update_archive_fields(&canonical, &new_fields)
+        .update_held_archive_fields(&held, &canonical, &new_fields)
         .await
     {
         return ApiError::internal(e).into_response();

@@ -2282,6 +2282,26 @@ impl ChannelManager {
         pv_name: &str,
         fields: &[String],
     ) -> anyhow::Result<()> {
+        let _g = self.lock_op(pv_name).await?;
+        self.update_archive_fields_locked(pv_name, fields).await
+    }
+
+    /// [`Self::update_archive_fields`] for a PV whose op lock `held` holds.
+    pub async fn update_archive_fields_held(
+        &self,
+        held: &PvOpsHeld,
+        pv_name: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()> {
+        let _g = held.guard(pv_name)?;
+        self.update_archive_fields_locked(pv_name, fields).await
+    }
+
+    async fn update_archive_fields_locked(
+        &self,
+        pv_name: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()> {
         // Persist first so a restart sees the new set even if the engine
         // half of the update fails partway through.
         self.registry.update_archive_fields(pv_name, fields)?;
@@ -2291,7 +2311,7 @@ impl ChannelManager {
             .get_pv(pv_name)?
             .is_some_and(|r| r.protocol == Protocol::Pva)
         {
-            return self.resubscribe_pva(pv_name).await;
+            return self.resubscribe_pva_locked(pv_name).await;
         }
 
         // If the PV isn't currently active there's nothing more to do —
@@ -2397,8 +2417,7 @@ impl ChannelManager {
         slot
     }
 
-    async fn resubscribe_pva(&self, pv_name: &str) -> anyhow::Result<()> {
-        let _g = self.lock_op(pv_name).await?;
+    async fn resubscribe_pva_locked(&self, pv_name: &str) -> anyhow::Result<()> {
         // Read before the old generation stops: past that point only a
         // shutdown, which stops every PV, can keep the new one out.
         let record = self

@@ -144,7 +144,14 @@ impl ArchiverCommand for ChannelArchiverControl {
         self.inner.destroy_pv_held(held, pv).await
     }
 
-    async fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<()> {
-        self.inner.update_archive_fields(pv, fields).await
+    async fn update_held_archive_fields(
+        &self,
+        held: &PvOpsHeld,
+        pv: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()> {
+        self.inner
+            .update_archive_fields_held(held, pv, fields)
+            .await
     }
 }

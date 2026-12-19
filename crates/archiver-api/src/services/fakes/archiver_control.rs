@@ -209,7 +209,12 @@ impl ArchiverCommand for FakeArchiverControl {
         self.destroy_pv(pv).await
     }
 
-    async fn update_archive_fields(&self, _pv: &str, _fields: &[String]) -> anyhow::Result<()> {
+    async fn update_held_archive_fields(
+        &self,
+        _held: &PvOpsHeld,
+        _pv: &str,
+        _fields: &[String],
+    ) -> anyhow::Result<()> {
         // No-op for fakes — the command just persists to the registry which
         // is exercised separately. The real engine respawns CA tasks here.
         Ok(())

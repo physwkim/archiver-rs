@@ -118,6 +118,30 @@ async fn test_archive_pv_answers_a_held_pv_without_its_op_lock() {
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// A PVA PV's fields change under the hold modifyMetaFields takes, not
+/// waiting on that hold for its resubscription.
+#[tokio::test]
+async fn test_modify_meta_fields_of_a_pva_pv_does_not_wait_on_its_own_hold() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    reg.register_pv_with_protocol(
+        "PVA:Fields",
+        archiver_core::types::ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+        archiver_core::registry::Protocol::Pva,
+    )
+    .unwrap();
+    reg.set_status("PVA:Fields", PvStatus::Paused).unwrap();
+    let req = get_request("/mgmt/bpl/modifyMetaFields?pv=PVA:Fields&command=add,HIHI");
+    let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+        .await
+        .expect("modifyMetaFields waited on its own hold")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let row = reg.get_pv("PVA:Fields").unwrap().unwrap();
+    assert_eq!(row.archive_fields, ["HIHI"]);
+}
+
 async fn build_test_app_with_pvs() -> (axum::Router, Arc<PvRegistry>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(PlainPbStoragePlugin::new(
