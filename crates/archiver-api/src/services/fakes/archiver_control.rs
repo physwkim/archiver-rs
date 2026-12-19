@@ -1,16 +1,22 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::SampleMode;
+use archiver_core::registry::{Archived, RequestedProtocol, RequestedSampling};
+use archiver_engine::channel_manager::PvOpsHeld;
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
 struct FakeState {
     archived: HashSet<String>,
+    requests: HashMap<String, (RequestedSampling, RequestedProtocol)>,
     paused: HashSet<String>,
     stopped: HashSet<String>,
+    counters: HashMap<String, PvCountersDto>,
+    /// PVs that do not connect: a request for one is kept.
+    unconnected: HashSet<String>,
+    kept: HashSet<String>,
 }
 
 pub struct FakeArchiverControl {
@@ -22,10 +28,40 @@ impl FakeArchiverControl {
         Self {
             state: Mutex::new(FakeState {
                 archived: HashSet::new(),
+                requests: HashMap::new(),
                 paused: HashSet::new(),
                 stopped: HashSet::new(),
+                counters: HashMap::new(),
+                unconnected: HashSet::new(),
+                kept: HashSet::new(),
             }),
         }
+    }
+
+    /// Report `counters` for `pv` as an archived PV's.
+    pub fn set_counters(&self, pv: &str, counters: PvCountersDto) {
+        let mut state = self.state.lock().unwrap();
+        state.archived.insert(pv.to_string());
+        state.counters.insert(pv.to_string(), counters);
+    }
+
+    /// Make `pv` one that does not connect.
+    pub fn set_unconnected(&self, pv: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .unconnected
+            .insert(pv.to_string());
+    }
+
+    /// Whether a request for `pv` is kept.
+    pub fn is_kept(&self, pv: &str) -> bool {
+        self.state.lock().unwrap().kept.contains(pv)
+    }
+
+    /// The sampling and protocol of the last `archive_pv` call for `pv`.
+    pub fn archive_request(&self, pv: &str) -> Option<(RequestedSampling, RequestedProtocol)> {
+        self.state.lock().unwrap().requests.get(pv).cloned()
     }
 }
 
@@ -59,6 +95,10 @@ impl ArchiverQuery for FakeArchiverControl {
         Vec::new()
     }
 
+    fn archive_requested(&self, pv: &str) -> bool {
+        self.state.lock().unwrap().kept.contains(pv)
+    }
+
     fn get_currently_disconnected_pvs(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         state.paused.iter().cloned().collect()
@@ -82,35 +122,14 @@ impl ArchiverQuery for FakeArchiverControl {
     }
 
     fn all_pv_counters(&self) -> Vec<(String, PvCountersDto)> {
-        // Fake: return a zeroed counter per archived PV so handlers
-        // exercising this path see a sensible shape under test.
         let state = self.state.lock().unwrap();
         state
             .archived
             .iter()
-            .cloned()
+            .filter(|pv| !state.paused.contains(*pv))
             .map(|pv| {
-                (
-                    pv,
-                    PvCountersDto {
-                        events_received: 0,
-                        events_stored: 0,
-                        first_event_unix_secs: None,
-                        buffer_overflow_drops: 0,
-                        timestamp_drops: 0,
-                        type_change_drops: 0,
-                        disconnect_count: 0,
-                        last_disconnect_unix_secs: None,
-                        transient_error_count: 0,
-                        latest_observed_dbr: None,
-                        metadata_fetch_failures: 0,
-                        storage_append_timeouts: 0,
-                        storage_write_errors: 0,
-                        shard_closed_drops: 0,
-                        shutdown_abandoned_drops: 0,
-                        flush_losses: 0,
-                    },
-                )
+                let counters = state.counters.get(pv).cloned().unwrap_or_default();
+                (pv.clone(), counters)
             })
             .collect()
     }
@@ -121,12 +140,26 @@ impl ArchiverCommand for FakeArchiverControl {
     async fn archive_pv(
         &self,
         pv: &str,
-        _mode: &SampleMode,
-        _protocol: archiver_core::registry::Protocol,
-    ) -> anyhow::Result<()> {
+        requested: &RequestedSampling,
+        protocol: RequestedProtocol,
+    ) -> anyhow::Result<Archived> {
         let mut state = self.state.lock().unwrap();
+        if state.kept.contains(pv) || state.archived.contains(pv) {
+            return Ok(Archived::AlreadySubmitted);
+        }
+        state
+            .requests
+            .insert(pv.to_string(), (requested.clone(), protocol));
+        if state.unconnected.contains(pv) {
+            state.kept.insert(pv.to_string());
+            return Ok(Archived::Kept);
+        }
         state.archived.insert(pv.to_string());
-        Ok(())
+        Ok(Archived::Started)
+    }
+
+    fn abort_archive_request(&self, pv: &str) -> bool {
+        self.state.lock().unwrap().kept.remove(pv)
     }
 
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()> {
@@ -156,7 +189,32 @@ impl ArchiverCommand for FakeArchiverControl {
         Ok(())
     }
 
-    async fn update_archive_fields(&self, _pv: &str, _fields: &[String]) -> anyhow::Result<()> {
+    async fn hold_pvs(&self, _pvs: &[&str]) -> anyhow::Result<PvOpsHeld> {
+        Ok(PvOpsHeld::default())
+    }
+
+    async fn pause_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.pause_pv(pv).await
+    }
+
+    async fn resume_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.resume_pv(pv).await
+    }
+
+    async fn restart_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.resume_pv(pv).await
+    }
+
+    async fn destroy_held_pv(&self, _held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.destroy_pv(pv).await
+    }
+
+    async fn update_held_archive_fields(
+        &self,
+        _held: &PvOpsHeld,
+        _pv: &str,
+        _fields: &[String],
+    ) -> anyhow::Result<()> {
         // No-op for fakes — the command just persists to the registry which
         // is exercised separately. The real engine respawns CA tasks here.
         Ok(())

@@ -234,6 +234,26 @@ impl ArchiverValue {
             _ => None,
         }
     }
+
+    /// Java's `SampleValue.getValue()`: the number of a scalar, the first
+    /// element of a vector (NaN when empty); none for text and V4 bytes,
+    /// which Java refuses.
+    pub fn java_number(&self) -> Option<f64> {
+        fn first<T: Copy>(items: &[T], number: impl Fn(T) -> f64) -> f64 {
+            items.first().map_or(f64::NAN, |&x| number(x))
+        }
+        Some(match self {
+            Self::ScalarDouble(v) => *v,
+            Self::ScalarFloat(v) => f64::from(*v),
+            Self::ScalarInt(v) | Self::ScalarShort(v) | Self::ScalarEnum(v) => f64::from(*v),
+            Self::ScalarByte(v) => f64::from(*v.first()? as i8),
+            Self::VectorDouble(v) => first(v, |x| x),
+            Self::VectorFloat(v) => first(v, f64::from),
+            Self::VectorInt(v) | Self::VectorShort(v) | Self::VectorEnum(v) => first(v, f64::from),
+            Self::VectorChar(v) => first(v, |x| f64::from(x as i8)),
+            Self::ScalarString(_) | Self::VectorString(_) | Self::V4GenericBytes(_) => return None,
+        })
+    }
 }
 
 /// A single archived sample — the unified internal representation.
@@ -298,8 +318,8 @@ impl ArchiverSample {
             .and_hms_opt(0, 0, 0)?
             .and_utc();
         let ts = year_start
-            + chrono::Duration::seconds(seconds_into_year as i64)
-            + chrono::Duration::nanoseconds(nanos as i64);
+            .checked_add_signed(chrono::Duration::seconds(seconds_into_year as i64))?
+            .checked_add_signed(chrono::Duration::nanoseconds(nanos as i64))?;
         Some(ts.into())
     }
 
@@ -342,23 +362,28 @@ impl Elem {
 /// timestamp that reaches storage or retrieval goes through here (or
 /// the clamping variant in `partition`) instead.
 pub fn utc_datetime_checked(ts: SystemTime) -> Option<chrono::DateTime<Utc>> {
-    let (secs, nanos) = match ts.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => (i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
+    let (secs, nanos) = epoch_parts(ts)?;
+    chrono::DateTime::<Utc>::from_timestamp(secs, nanos)
+}
+
+/// Epoch seconds of `ts` and the nanoseconds past them, as Java's
+/// `Instant` splits it: before the epoch the seconds round down.
+pub fn epoch_parts(ts: SystemTime) -> Option<(i64, u32)> {
+    match ts.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
         Err(e) => {
-            // Before the epoch: borrow one second so nanos stay positive.
             let d = e.duration();
             let s = i64::try_from(d.as_secs()).ok()?;
-            if d.subsec_nanos() == 0 {
+            Some(if d.subsec_nanos() == 0 {
                 (s.checked_neg()?, 0)
             } else {
                 (
                     s.checked_neg()?.checked_sub(1)?,
                     1_000_000_000 - d.subsec_nanos(),
                 )
-            }
+            })
         }
-    };
-    chrono::DateTime::<Utc>::from_timestamp(secs, nanos)
+    }
 }
 
 /// Description of an event stream (used in reader).
@@ -404,11 +429,14 @@ pub fn archiver_value_to_json(v: &ArchiverValue) -> serde_json::Value {
         ArchiverValue::ScalarEnum(n) => (*n).into(),
         ArchiverValue::ScalarFloat(f) => finite_or_null(*f as f64),
         ArchiverValue::ScalarDouble(f) => finite_or_null(*f),
-        ArchiverValue::ScalarByte(b) => Value::Array(b.iter().map(|x| (*x).into()).collect()),
+        // Java writes a byte as the signed number it holds.
+        ArchiverValue::ScalarByte(b) => b.first().map_or(Value::Null, |x| (*x as i8).into()),
         ArchiverValue::VectorString(arr) => {
             Value::Array(arr.iter().map(|s| Value::String(s.clone())).collect())
         }
-        ArchiverValue::VectorChar(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
+        ArchiverValue::VectorChar(arr) => {
+            Value::Array(arr.iter().map(|x| (*x as i8).into()).collect())
+        }
         ArchiverValue::VectorShort(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
         ArchiverValue::VectorInt(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
         ArchiverValue::VectorEnum(arr) => Value::Array(arr.iter().map(|x| (*x).into()).collect()),
@@ -435,6 +463,20 @@ pub fn finite_or_null(f: f64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A byte is written as Java writes it: a scalar as its signed number,
+    /// a waveform as an array of them.
+    #[test]
+    fn a_byte_is_written_as_its_signed_number() {
+        assert_eq!(
+            archiver_value_to_json(&ArchiverValue::ScalarByte(vec![233])),
+            serde_json::json!(-23)
+        );
+        assert_eq!(
+            archiver_value_to_json(&ArchiverValue::VectorChar(vec![1, 255])),
+            serde_json::json!([1, -1])
+        );
+    }
     use std::time::Duration;
 
     #[test]
@@ -558,6 +600,16 @@ mod tests {
         let err = s.decompose_timestamp().unwrap_err();
         assert!(err.to_string().contains("outside the representable"));
         assert!(utc_datetime_checked(ts).is_none());
+    }
+
+    /// A stored year at chrono's end whose seconds run past it is no
+    /// time, not a panic.
+    #[test]
+    fn epoch_parts_past_the_calendar_are_none() {
+        assert_eq!(
+            ArchiverSample::timestamp_from_epoch_parts(chrono::NaiveDate::MAX.year(), u32::MAX, 0),
+            None
+        );
     }
 
     #[test]

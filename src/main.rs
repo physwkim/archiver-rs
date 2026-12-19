@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::info;
 
 use archiver_api::AppState;
 use archiver_api::cluster::ClusterClient;
@@ -37,6 +37,41 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
             "{}",
             chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f%:z")
         )
+    }
+}
+
+/// Installed before startup: a SIGTERM or Ctrl-C that arrives while PVs
+/// are being restored must still drain and flush, not kill the process.
+struct Termination {
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+}
+
+impl Termination {
+    fn install() -> anyhow::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            int: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .context("Failed to install the SIGINT handler")?,
+            #[cfg(unix)]
+            term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("Failed to install the SIGTERM handler")?,
+        })
+    }
+
+    async fn wait(mut self) -> &'static str {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.int.recv() => "SIGINT",
+            _ = self.term.recv() => "SIGTERM",
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "Ctrl-C"
+        }
     }
 }
 
@@ -93,6 +128,8 @@ async fn main() -> anyhow::Result<()> {
         .with_timer(LocalTimer)
         .init();
 
+    let termination = Termination::install()?;
+
     // Load configuration.
     let config_path = first_arg.unwrap_or_else(|| "archiver.toml".to_string());
     let config_str = tokio::fs::read_to_string(&config_path)
@@ -107,13 +144,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Open SQLite PV registry.
-    let db_path = config
-        .storage
-        .sts
-        .root_folder
-        .parent()
-        .unwrap_or(config.storage.sts.root_folder.as_ref())
-        .join("archiver.db");
+    let db_path = config.storage.registry_path();
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -125,6 +156,24 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize storage.
     let tiered = Arc::new(TieredStorage::from_config(&config.storage));
+    let migration = tiered
+        .migrate_legacy_keys(&registry.all_pv_names()?)
+        .context("Failed to move partitions to the Java PV name keys")?;
+    if !migration.colliding.is_empty() {
+        anyhow::bail!(
+            "PVs {:?} share a storage key with another archived PV (':' and '-' both \
+             map to '/'); their data stays under the old key. Rename or delete one PV \
+             of each pair with the previous release, then start again.",
+            migration.colliding
+        );
+    }
+    if migration.moved > 0 || !migration.refused.is_empty() {
+        info!(
+            moved = migration.moved,
+            refused = migration.refused.len(),
+            "Moved partitions to the Java PV name keys"
+        );
+    }
     let storage: Arc<dyn StoragePlugin> = tiered.clone();
 
     // Shutdown signal.
@@ -132,25 +181,19 @@ async fn main() -> anyhow::Result<()> {
     let mut supervisor = RuntimeSupervisor::new(shutdown_tx.clone());
 
     // Load policy config if specified.
-    let policy =
-        config
-            .engine
-            .policy_file
-            .as_ref()
-            .and_then(|path| match PolicyConfig::load(path) {
-                Ok(p) => {
-                    info!(
-                        ?path,
-                        policies = p.policies.len(),
-                        "Loaded PV policy config"
-                    );
-                    Some(p)
-                }
-                Err(e) => {
-                    error!(?path, "Failed to load policy file: {e}");
-                    None
-                }
-            });
+    let policy = match &config.engine.policy_file {
+        Some(path) => {
+            let p = PolicyConfig::load(path)
+                .with_context(|| format!("Failed to load policy file {path:?}"))?;
+            info!(
+                ?path,
+                policies = p.policies.len(),
+                "Loaded PV policy config"
+            );
+            Some(p)
+        }
+        None => None,
+    };
 
     // Initialize channel manager + write loop. Drift bound is per-site
     // configurable (Java parity 6538631).
@@ -165,6 +208,8 @@ async fn main() -> anyhow::Result<()> {
     // Restore PVs from registry.
     let restored = channel_mgr.restore_from_registry().await?;
     info!(restored, "PVs restored from registry");
+    let requests = channel_mgr.resume_archive_requests()?;
+    info!(requests, "Archive requests resumed");
 
     // Use configured write period for timestamp flush interval.
     let flush_period = Duration::from_secs(config.engine.write_period_secs);
@@ -214,18 +259,20 @@ async fn main() -> anyhow::Result<()> {
         .await;
     });
 
-    // Compute ETL periods from tier config.
-    let sts_period_secs =
-        config.storage.sts.hold as u64 * config.storage.sts.partition_granularity.approx_seconds();
+    // Compute ETL periods from tier config. A later stage never runs more
+    // often than an earlier one (Java ETLStages.addStage).
+    use archiver_core::etl::executor::etl_period_secs;
+    let sts_period_secs = etl_period_secs(config.storage.sts.partition_granularity);
     let mts_period_secs =
-        config.storage.mts.hold as u64 * config.storage.mts.partition_granularity.approx_seconds();
+        etl_period_secs(config.storage.mts.partition_granularity).max(sts_period_secs);
 
-    // One move gate shared across the whole ETL chain. MTS is the dest of
-    // `etl_sts_mts` and the source of `etl_mts_lts` (shared `tiered.mts`),
-    // so `STS→MTS` appending to an MTS partition must never run concurrently
-    // with `MTS→LTS` reading-then-deleting it, or the appended samples are
-    // lost. A per-executor gate can't serialize across this boundary.
-    let etl_move_gate = Arc::new(tokio::sync::Mutex::new(()));
+    // One set of PV file locks for the whole ETL chain and mgmt. MTS is the
+    // dest of `etl_sts_mts` and the source of `etl_mts_lts` (shared
+    // `tiered.mts`), so `STS→MTS` appending to a PV's MTS partition must
+    // never run concurrently with `MTS→LTS` reading-then-deleting it, or the
+    // appended samples are lost; per-executor locks can't serialize across
+    // this boundary.
+    let pv_file_locks = archiver_core::etl::pv_locks::PvFileLocks::default();
     let etl_sts_mts = Arc::new(
         EtlExecutor::new(
             tiered.sts.clone(),
@@ -234,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
             config.storage.sts.hold,
             config.storage.sts.gather,
         )
-        .with_shared_move_gate(etl_move_gate.clone())
+        .with_shared_pv_locks(pv_file_locks.clone())
         .with_pv_registry(registry.clone()),
     );
     let etl_mts_lts = Arc::new(
@@ -245,7 +292,7 @@ async fn main() -> anyhow::Result<()> {
             config.storage.mts.hold,
             config.storage.mts.gather,
         )
-        .with_shared_move_gate(etl_move_gate.clone())
+        .with_shared_pv_locks(pv_file_locks)
         .with_pv_registry(registry.clone()),
     );
     let etl_chain: Vec<Arc<EtlExecutor>> = vec![etl_sts_mts.clone(), etl_mts_lts.clone()];
@@ -366,6 +413,58 @@ async fn main() -> anyhow::Result<()> {
         etl_chain,
         reassign_appliance_enabled,
     };
+    // Stop the sample producers before the write pool is told to drain,
+    // so the queue tail it moves to disk is the whole tail.
+    let begin_shutdown = {
+        let producers = channel_mgr.clone();
+        let shutdown_tx = shutdown_tx.clone();
+        let producer_stop_timeout = Duration::from_secs(10);
+        move || async move {
+            if tokio::time::timeout(producer_stop_timeout, producers.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    timeout = ?producer_stop_timeout,
+                    "PV tasks did not stop in time; draining the write pool anyway"
+                );
+            }
+            let _ = shutdown_tx.send(true);
+        }
+    };
+    // Every exit from here on drains the write pool, a serving error too:
+    // its queued samples and their timestamps reach the disk.
+    let served = serve(
+        config,
+        app_state,
+        termination,
+        &supervisor,
+        begin_shutdown.clone(),
+    )
+    .await;
+    if let Err(e) = &served {
+        tracing::error!("REST API stopped: {e:#}");
+        begin_shutdown().await;
+    }
+    let stopped = supervisor.shutdown(write_pool_shutdown_budget).await;
+    served?;
+    stopped?;
+    info!("Archiver stopped");
+    Ok(())
+}
+
+/// Serve the REST API, and the PVA retrieval server if configured, until
+/// a signal or the supervisor asks to stop; then `begin_shutdown`.
+async fn serve<F>(
+    config: ArchiverConfig,
+    app_state: AppState,
+    termination: Termination,
+    supervisor: &RuntimeSupervisor,
+    begin_shutdown: impl FnOnce() -> F + Send + 'static,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
     // Optional PVA retrieval RPC server. Starts before the HTTP listener
     // so a startup failure surfaces while logs are still attached. The
     // server keeps running concurrently for the lifetime of the process.
@@ -373,6 +472,8 @@ async fn main() -> anyhow::Result<()> {
         let source = archiver_api::pva::build_archiver_pva_source(
             app_state.storage.clone(),
             app_state.pv_query.clone(),
+            app_state.cluster.clone(),
+            app_state.failover.clone(),
         );
         info!(
             tcp = pva_cfg.tcp_port,
@@ -395,27 +496,14 @@ async fn main() -> anyhow::Result<()> {
     // Graceful-shutdown trigger for the HTTP server: the OS signal, or
     // the supervisor flipping the watch because a critical task died.
     let supervisor_shutdown = supervisor.shutdown_requested();
-    let producers = channel_mgr.clone();
-    let producer_stop_timeout = Duration::from_secs(10);
     let shutdown_signal = async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => info!("Shutdown signal received"),
+            signal = termination.wait() => info!(signal, "Shutdown signal received"),
             _ = supervisor_shutdown => {
                 tracing::warn!("Shutdown requested by the supervisor");
             }
         }
-        // Stop the sample producers before the write pool is told to
-        // drain, so the queue tail it moves to disk is the whole tail.
-        if tokio::time::timeout(producer_stop_timeout, producers.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                timeout = ?producer_stop_timeout,
-                "PV tasks did not stop in time; draining the write pool anyway"
-            );
-        }
-        let _ = shutdown_tx.send(true);
+        begin_shutdown().await;
     };
 
     // Serve with optional TLS.
@@ -451,8 +539,5 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal);
         server.await?;
     }
-
-    supervisor.shutdown(write_pool_shutdown_budget).await?;
-    info!("Archiver stopped");
     Ok(())
 }

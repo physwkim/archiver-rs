@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
-use epics_rs::base::server::snapshot::DbrClass;
+use epics_rs::base::server::snapshot::{DbrClass, Snapshot};
 use epics_rs::base::types::{DbFieldType, EpicsValue};
 use epics_rs::ca::CaError;
 use epics_rs::ca::client::{CaChannel, CaClient, ConnectionEvent};
+use epics_rs::ca::protocol::{DBE_ALARM, DBE_LOG};
 use epics_rs::pva::client_native::PvaClient;
 use epics_rs::pva::client_native::ops_v2::{MonitorConnEvent, MonitorEvent, MonitorEventMask};
 use epics_rs::pva::proto::ByteOrder;
@@ -18,7 +19,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
-use archiver_core::registry::{Protocol, PvRecord, PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{
+    ArchiveRequest, Archived, Protocol, PvRecord, PvRegistry, PvStatus, RequestedProtocol,
+    RequestedSampling, SampleMode,
+};
 use archiver_core::storage::traits::{AppendMeta, IngestFlushResult, StoragePlugin};
 use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 
@@ -30,8 +34,9 @@ const CA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CA_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Delay before retrying a failed CA subscription.
 const CA_RETRY_DELAY: Duration = Duration::from_secs(5);
-/// Bound on a scan-mode CA get.
-const CA_GET_TIMEOUT: Duration = Duration::from_secs(30);
+/// Every CA monitor asks for these events. Not `DBE_VALUE`: the IOC's
+/// ADEL, not MDEL, decides what is archived.
+const ARCHIVE_EVENTS: u16 = DBE_LOG | DBE_ALARM;
 /// Longest a caller of `ChannelManager::stop_and_finalize` waits for a
 /// PV's stop transition before it gets an error. The transition itself
 /// is not bounded: it sets the registry status when the PV's tasks
@@ -83,6 +88,31 @@ fn accept_ioc_timestamp(
         return false;
     }
     first_after_connect || unix >= now_unix.saturating_sub(drift)
+}
+
+#[cfg(test)]
+mod timestamp_drop_count_tests {
+    use super::*;
+
+    /// A drop is counted as Java counts one: the first at any timestamp,
+    /// the epoch included, then not again for the same timestamp until
+    /// a sample is stored, and never for the stored high-water.
+    #[test]
+    fn a_drop_counts_once_for_its_timestamp() {
+        let c = PvCounters::default();
+        let drops = || c.timestamp_drops.load(Ordering::Relaxed);
+        let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        c.timestamp_dropped(at(0));
+        c.timestamp_dropped(at(0));
+        assert_eq!(drops(), 1);
+        c.timestamp_dropped(at(5));
+        assert_eq!(drops(), 2);
+        c.sample_stored(unix_nanos(at(10)));
+        c.timestamp_dropped(at(10));
+        assert_eq!(drops(), 2);
+        c.timestamp_dropped(at(5));
+        assert_eq!(drops(), 3);
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +201,675 @@ pub struct ConnectionInfo {
     pub state: PvConnectionState,
 }
 
+/// The connection of one PV as its producer observes it: the only writer
+/// of the PV's [`ConnectionInfo`] and of its disconnect counters. Every
+/// path that sees the channel go away calls [`Link::down`], so a loss is
+/// counted once and the next sample is again the first after a connect
+/// (Java `ArchiveChannel.handleDisconnected`).
+struct Link {
+    state: Mutex<LinkState>,
+    counters: Arc<PvCounters>,
+    /// This link's own, as Java's `PVMetrics` is its `ArchiveChannel`'s:
+    /// a link stopped for a new one cannot touch the new one's.
+    connect: Arc<ConnectMark>,
+}
+
+struct LinkState {
+    info: ConnectionInfo,
+    /// No update has come since the channel (re)connected (Java
+    /// `need_first_sample`): the next is spared the past drift bound and
+    /// passes the scan gate at once.
+    first: bool,
+    scan: Option<ScanGate>,
+    /// Its PV's tasks were stopped: the disconnect their teardown reports
+    /// is no loss (Java counts one only while `is_running`).
+    retired: bool,
+}
+
+/// An update to store: the sample, and the element count the IOC sent.
+struct Update {
+    sample: ArchiverSample,
+    element_count: i32,
+}
+
+/// An update the link let through, stamped as it left.
+struct Admitted {
+    update: Update,
+    stamp: Stamp,
+}
+
+impl Admitted {
+    fn into_pv_sample(
+        self,
+        pv_name: &str,
+        dbr_type: ArchDbType,
+        counters: &Arc<PvCounters>,
+    ) -> PvSample {
+        PvSample::from_link(
+            pv_name.to_string(),
+            dbr_type,
+            self.update.sample,
+            Some(self.update.element_count),
+            Some(counters.clone()),
+            self.stamp,
+        )
+    }
+}
+
+/// Java `ScannedArchiveChannel`: a scanned PV stores the updates its
+/// monitor delivers, at most one a period, so an IOC that sends nothing
+/// stores nothing. An update that comes sooner is held and stored once a
+/// period has passed since it arrived, unless a later one replaces it.
+struct ScanGate {
+    scan_period: Duration,
+    /// The scan period, as Java narrows it by `scanJitterFactor`.
+    period: Duration,
+    last_stored: Option<SystemTime>,
+    held: Option<(Update, std::time::Instant)>,
+}
+
+impl ScanGate {
+    fn new(scan_period: Duration) -> Self {
+        Self {
+            scan_period,
+            period: scan_period.mul_f64(0.95),
+            last_stored: None,
+            held: None,
+        }
+    }
+
+    /// `ScannedArchiveChannel.handleNewValue`.
+    fn offer(&mut self, update: Update, first: bool, now: std::time::Instant) -> Option<Update> {
+        self.held = None;
+        let ts = update.sample.timestamp;
+        match self.last_stored {
+            _ if first => {}
+            Some(last) if last == ts => return None,
+            Some(last) if ts.duration_since(last).map_or(true, |d| d < self.period) => {
+                self.held = Some((update, now));
+                return None;
+            }
+            _ => {}
+        }
+        self.last_stored = Some(ts);
+        Some(update)
+    }
+
+    /// `ScannedArchiveChannel.run`, on each scan tick.
+    fn due(&mut self, now: std::time::Instant) -> Option<Update> {
+        let (_, arrived) = self.held.as_ref()?;
+        if now.duration_since(*arrived) < self.period {
+            return None;
+        }
+        let (update, _) = self.held.take()?;
+        self.last_stored = Some(update.sample.timestamp);
+        Some(update)
+    }
+}
+
+/// The connection fields of one link (Java `PVMetrics`, of one
+/// `ArchiveChannel`): Java decides them for each update as it arrives,
+/// the write pool only once the update passed its ordering gate. So the
+/// link records its losses and stamps each update it lets through with
+/// how many came before it; the write pool applies those, and only
+/// those, before it decides for the update.
+#[derive(Debug)]
+struct ConnectMark(Mutex<Ledger>);
+
+#[derive(Debug)]
+struct Ledger {
+    /// Java `firstDataAfterStartUp`.
+    startup: bool,
+    /// Java `isFirstDataAfterConnection`.
+    first_after_connect: bool,
+    /// Java `connectionLastLostEpochSeconds`.
+    lost_secs: i64,
+    /// Losses recorded and not applied yet, oldest first.
+    losses: VecDeque<i64>,
+    /// How many losses were applied.
+    applied: u64,
+    /// An update left after the last loss in `losses`. A loss with none
+    /// between joins the one before it, as Java's later loss overwrites
+    /// the earlier; each update the write pool settles applies those
+    /// before it, so `losses` holds one more than the updates stamped
+    /// since the last one settled at most.
+    followed: bool,
+}
+
+/// Where an update stands among its link's losses, and when it left the
+/// link (Java stamps `cnxregainedepsecs` as the update is added).
+#[derive(Debug, Clone)]
+struct Stamp {
+    mark: Arc<ConnectMark>,
+    after_losses: u64,
+    secs: i64,
+}
+
+impl ConnectMark {
+    fn new() -> Self {
+        Self(Mutex::new(Ledger {
+            startup: true,
+            first_after_connect: false,
+            lost_secs: 0,
+            losses: VecDeque::new(),
+            applied: 0,
+            followed: false,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The channel was lost at `lost_secs`; the next update is the first
+    /// after it reconnects (Java `setConnectionLastLostEpochSeconds`, then
+    /// `setConnectionEstablishedEpochSeconds`).
+    fn lost(&self, lost_secs: i64) {
+        let mut l = self.lock();
+        let followed = std::mem::replace(&mut l.followed, false);
+        match l.losses.back_mut() {
+            Some(last) if !followed => *last = lost_secs,
+            _ => l.losses.push_back(lost_secs),
+        }
+    }
+
+    /// An update leaves the link at `secs`.
+    fn stamp(self: &Arc<Self>, secs: i64) -> Stamp {
+        let mut l = self.lock();
+        l.followed = true;
+        Stamp {
+            mark: self.clone(),
+            after_losses: l.applied + l.losses.len() as u64,
+            secs,
+        }
+    }
+}
+
+/// Where an update stands against the last one stored (the write pool's
+/// ordering gate, Java `isfutureorpastOrSame`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Older,
+    Same,
+    Newer,
+}
+
+impl Ledger {
+    /// Apply the losses recorded before `stamp`'s update left.
+    fn catch_up(&mut self, stamp: &Stamp) {
+        while self.applied < stamp.after_losses {
+            let Some(lost_secs) = self.losses.pop_front() else {
+                break;
+            };
+            self.applied += 1;
+            self.lost_secs = lost_secs;
+            self.first_after_connect = true;
+        }
+    }
+}
+
+impl Stamp {
+    /// Settle the update, `order` to the last stored, as Java does as it
+    /// comes: an older one changes nothing; the value already stored
+    /// came again, so the PV has not processed since and a loss in
+    /// between is not reported (Java `resetConnectionLastLostEpochSeconds`);
+    /// a newer one is stored with the fields returned (Java
+    /// `addConnectionLostRegainedFields`).
+    fn settle(self, order: Order) -> Option<FirstAfterConnect> {
+        let mut l = self.mark.lock();
+        l.catch_up(&self);
+        match order {
+            Order::Older => None,
+            Order::Same => {
+                l.lost_secs = 0;
+                None
+            }
+            Order::Newer => l.stored(self.secs),
+        }
+    }
+}
+
+impl Ledger {
+    fn stored(&mut self, now_secs: i64) -> Option<FirstAfterConnect> {
+        let lost_secs = self.lost_secs;
+        if std::mem::replace(&mut self.startup, false) {
+            self.first_after_connect = false;
+            self.lost_secs = 0;
+            return Some(FirstAfterConnect::Startup { lost_secs });
+        }
+        if !std::mem::replace(&mut self.first_after_connect, false)
+            || lost_secs == 0
+            || lost_secs == now_secs
+        {
+            return None;
+        }
+        self.lost_secs = 0;
+        Some(FirstAfterConnect::Regained { lost_secs })
+    }
+}
+
+/// The first update of this generation (Java `firstDataAfterStartUp`) or
+/// the first after a loss; `lost_secs` is when the connection before it
+/// was lost, 0 if none was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstAfterConnect {
+    Startup { lost_secs: i64 },
+    Regained { lost_secs: i64 },
+}
+
+impl Link {
+    /// `scan` is the period of a scanned PV, `None` for a monitored one.
+    fn new(counters: Arc<PvCounters>, scan: Option<Duration>) -> Self {
+        Self {
+            state: Mutex::new(LinkState {
+                info: ConnectionInfo::default(),
+                first: true,
+                scan: scan.map(ScanGate::new),
+                retired: false,
+            }),
+            counters,
+            connect: Arc::new(ConnectMark::new()),
+        }
+    }
+
+    /// The ticks a scanned PV's held update waits on.
+    fn scan_ticks(&self) -> Option<tokio::time::Interval> {
+        // A missed tick's next one is set by an unchecked add of the period,
+        // so a period past tokio's far future (30 years) is cut to it.
+        let far = Duration::from_secs(86_400 * 365 * 30);
+        let period = self.lock().scan.as_ref()?.scan_period.min(far);
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Some(interval)
+    }
+
+    /// `emit` the update to store now, if any, of one that passed the
+    /// drift check; `first` as [`Self::sample`] answered for it. `emit`
+    /// runs under the lock, so two producers' updates leave in the order
+    /// the gate passed them (Java's `synchronized` scan channel), and in
+    /// that order among the losses [`Self::down`] records. A retired
+    /// link emits nothing: its stop waits only for what was emitted
+    /// before.
+    fn admit<R>(&self, update: Update, first: bool, emit: impl FnOnce(Admitted) -> R) -> Option<R> {
+        let mut state = self.lock();
+        if state.retired {
+            return None;
+        }
+        let update = match state.scan.as_mut() {
+            Some(gate) => gate.offer(update, first, std::time::Instant::now())?,
+            None => update,
+        };
+        Some(emit(self.stamped(update)))
+    }
+
+    /// `emit` a held update whose period has passed, as [`Self::admit`].
+    fn due<R>(&self, emit: impl FnOnce(Admitted) -> R) -> Option<R> {
+        let mut state = self.lock();
+        if state.retired {
+            return None;
+        }
+        let update = state.scan.as_mut()?.due(std::time::Instant::now())?;
+        Some(emit(self.stamped(update)))
+    }
+
+    fn stamped(&self, update: Update) -> Admitted {
+        Admitted {
+            update,
+            stamp: self.connect.stamp(unix_secs(SystemTime::now())),
+        }
+    }
+
+    /// Its PV's tasks are being stopped.
+    fn retire(&self) {
+        self.lock().retired = true;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn info(&self) -> ConnectionInfo {
+        self.lock().info.clone()
+    }
+
+    fn up(&self, now: SystemTime) {
+        Self::mark_up(&mut self.lock().info, now);
+    }
+
+    fn mark_up(info: &mut ConnectionInfo, now: SystemTime) {
+        info.connected_since.get_or_insert(now);
+        info.is_connected = true;
+        info.state = PvConnectionState::Connected;
+    }
+
+    /// An update of the archived type arrived at `now`; `true` for the
+    /// first one since the channel (re)connected.
+    fn sample(&self, now: SystemTime) -> bool {
+        let mut s = self.lock();
+        Self::mark_up(&mut s.info, now);
+        s.info.last_event_time = Some(now);
+        self.counters.received(now);
+        std::mem::replace(&mut s.first, false)
+    }
+
+    /// The channel is not connected at `now`: lost, or not found yet.
+    fn down(&self, now: SystemTime) {
+        let mut s = self.lock();
+        if s.retired {
+            return;
+        }
+        if let Some(gate) = s.scan.as_mut() {
+            gate.held = None;
+        }
+        if s.info.is_connected {
+            let lost_secs = unix_secs(now);
+            s.first = true;
+            self.connect.lost(lost_secs);
+            s.info.is_connected = false;
+            s.info.state = PvConnectionState::Disconnected;
+            self.counters
+                .disconnect_count
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .last_disconnect_unix_secs
+                .store(lost_secs, Ordering::Relaxed);
+        } else if s.info.state == PvConnectionState::Idle {
+            s.info.state = PvConnectionState::Connecting;
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
+    }
+
+    fn link() -> Link {
+        Link::new(Arc::new(PvCounters::default()), None)
+    }
+
+    #[test]
+    fn a_loss_is_counted_once_at_its_time() {
+        let l = link();
+        l.up(at(0));
+        l.down(at(5));
+        l.down(at(9));
+        let c = PvCountersSnapshot::from(&*l.counters);
+        assert_eq!(c.disconnect_count, 1);
+        assert_eq!(c.last_disconnect_unix_secs, Some(unix_secs(at(5))));
+        let ci = l.info();
+        assert!(!ci.is_connected);
+        assert_eq!(ci.state, PvConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn a_channel_never_connected_is_connecting_not_lost() {
+        let l = link();
+        l.down(at(5));
+        assert_eq!(l.info().state, PvConnectionState::Connecting);
+        assert_eq!(l.counters.disconnect_count.load(Ordering::Relaxed), 0);
+    }
+
+    /// The mark the first sample the write pool stores takes.
+    fn stored(l: &Link) -> Option<FirstAfterConnect> {
+        let stamp = l.connect.stamp(unix_secs(SystemTime::now()));
+        stamp.settle(Order::Newer)
+    }
+
+    /// Java counts a loss only while the channel runs: a link stopped for
+    /// a new one neither counts its teardown nor marks the new one's.
+    #[test]
+    fn a_stopped_links_teardown_is_no_loss() {
+        let counters = Arc::new(PvCounters::default());
+        let old = Link::new(counters.clone(), None);
+        old.sample(at(1));
+        old.retire();
+        let new = Link::new(counters.clone(), None);
+        old.down(at(2));
+        assert_eq!(counters.disconnect_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stored(&new),
+            Some(FirstAfterConnect::Startup { lost_secs: 0 })
+        );
+    }
+
+    #[test]
+    fn the_first_sample_is_startup_and_the_first_after_a_loss_is_regained() {
+        let l = link();
+        assert!(l.sample(at(1)));
+        assert!(!l.sample(at(2)));
+        assert_eq!(
+            stored(&l),
+            Some(FirstAfterConnect::Startup { lost_secs: 0 })
+        );
+        l.down(at(3));
+        l.up(at(4));
+        assert!(l.sample(at(5)));
+        assert!(!l.sample(at(6)));
+        assert_eq!(
+            stored(&l),
+            Some(FirstAfterConnect::Regained {
+                lost_secs: unix_secs(at(3))
+            })
+        );
+        assert_eq!(stored(&l), None);
+    }
+
+    #[test]
+    fn a_loss_before_the_first_sample_stored_is_still_startup() {
+        let l = link();
+        l.up(at(1));
+        assert!(l.sample(at(2)));
+        l.down(at(3));
+        l.down(at(4));
+        assert!(l.sample(at(5)));
+        assert_eq!(
+            stored(&l),
+            Some(FirstAfterConnect::Startup {
+                lost_secs: unix_secs(at(3))
+            })
+        );
+    }
+
+    #[test]
+    fn a_retry_while_down_keeps_the_time_of_the_loss() {
+        let l = link();
+        l.sample(at(1));
+        stored(&l);
+        l.down(at(4));
+        l.down(at(5));
+        assert!(l.sample(at(6)));
+        assert_eq!(
+            stored(&l),
+            Some(FirstAfterConnect::Regained {
+                lost_secs: unix_secs(at(4))
+            })
+        );
+    }
+
+    #[test]
+    fn a_loss_keeps_the_time_of_the_last_event_and_first_connect() {
+        let l = link();
+        l.sample(at(1));
+        l.sample(at(2));
+        l.down(at(3));
+        l.sample(at(4));
+        let ci = l.info();
+        assert_eq!(ci.connected_since, Some(at(1)));
+        assert_eq!(ci.last_event_time, Some(at(4)));
+        l.down(at(5));
+        assert_eq!(l.info().last_event_time, Some(at(4)));
+    }
+}
+
+#[cfg(test)]
+mod scan_gate_tests {
+    use super::*;
+    use std::time::Instant;
+
+    const PERIOD: Duration = Duration::from_secs(10);
+
+    fn ioc(secs: f64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.0 + secs)
+    }
+
+    fn update(secs: f64) -> Update {
+        Update {
+            sample: ArchiverSample::new(ioc(secs), ArchiverValue::ScalarDouble(secs)),
+            element_count: 1,
+        }
+    }
+
+    fn ts(u: Option<Update>) -> Option<SystemTime> {
+        u.map(|u| u.sample.timestamp)
+    }
+
+    #[test]
+    fn the_first_update_after_a_connect_is_stored_at_once() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        assert_eq!(ts(g.offer(update(0.0), true, t)), Some(ioc(0.0)));
+        assert_eq!(ts(g.offer(update(1.0), true, t)), Some(ioc(1.0)));
+    }
+
+    #[test]
+    fn an_update_a_period_after_the_last_stored_is_stored() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        assert_eq!(ts(g.offer(update(9.5), false, t)), Some(ioc(9.5)));
+    }
+
+    #[test]
+    fn a_repeat_of_the_last_stored_is_not_stored() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        assert!(g.offer(update(0.0), false, t).is_none());
+        assert!(g.due(t + PERIOD).is_none());
+    }
+
+    #[test]
+    fn an_update_inside_the_period_is_held_until_a_period_after_it_came() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        assert!(g.offer(update(1.0), false, t).is_none());
+        assert!(g.due(t + Duration::from_secs(9)).is_none());
+        assert_eq!(ts(g.due(t + Duration::from_secs(10))), Some(ioc(1.0)));
+        assert!(g.due(t + Duration::from_secs(20)).is_none());
+        // Measured from the held one now stored.
+        assert!(g.offer(update(5.0), false, t).is_none());
+    }
+
+    #[test]
+    fn a_later_update_replaces_the_held_one() {
+        let mut g = ScanGate::new(PERIOD);
+        let t = Instant::now();
+        g.offer(update(0.0), true, t);
+        g.offer(update(1.0), false, t);
+        let later = t + Duration::from_secs(5);
+        assert!(g.offer(update(2.0), false, later).is_none());
+        assert!(g.due(t + Duration::from_secs(10)).is_none());
+        assert_eq!(ts(g.due(later + PERIOD)), Some(ioc(2.0)));
+        g.offer(update(3.0), false, t);
+        assert_eq!(ts(g.offer(update(12.0), false, t)), Some(ioc(12.0)));
+        assert!(g.due(t + PERIOD * 10).is_none());
+    }
+
+    /// An update a producer reads after its PV's stop began is not
+    /// queued, nor one held for a scan before.
+    #[test]
+    fn a_retired_link_emits_nothing() {
+        let monitored = Link::new(Arc::new(PvCounters::default()), None);
+        monitored.retire();
+        assert!(monitored.admit(update(0.0), true, drop).is_none());
+
+        let scanned = Link::new(
+            Arc::new(PvCounters::default()),
+            Some(Duration::from_millis(1)),
+        );
+        assert!(scanned.admit(update(0.0), true, drop).is_some());
+        assert!(scanned.admit(update(0.0005), false, drop).is_none());
+        scanned.retire();
+        assert!(scanned.admit(update(1.0), true, drop).is_none());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(scanned.due(drop).is_none());
+    }
+
+    #[test]
+    fn a_loss_drops_the_held_update() {
+        let link = Link::new(
+            Arc::new(PvCounters::default()),
+            Some(Duration::from_millis(1)),
+        );
+        link.sample(SystemTime::now());
+        assert!(link.admit(update(0.0), true, drop).is_some());
+        assert!(link.admit(update(0.0005), false, drop).is_none());
+        link.down(SystemTime::now());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(link.due(drop).is_none());
+    }
+
+    /// A held update released on a tick leaves before an update the gate
+    /// passes after it, whichever producer reaches the queue first.
+    #[test]
+    fn a_released_update_leaves_before_a_later_one() {
+        let link = Arc::new(Link::new(
+            Arc::new(PvCounters::default()),
+            Some(Duration::from_millis(20)),
+        ));
+        link.admit(update(0.0), true, drop);
+        assert!(link.admit(update(0.001), false, drop).is_none());
+        std::thread::sleep(Duration::from_millis(25));
+
+        let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (released, wait_released) = std::sync::mpsc::channel();
+        let tick = {
+            let (link, queue) = (link.clone(), queue.clone());
+            std::thread::spawn(move || {
+                link.due(|u| {
+                    released.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    queue.lock().unwrap().push(u.update.sample.timestamp);
+                })
+            })
+        };
+        wait_released.recv().unwrap();
+        link.admit(update(1.0), false, |u| {
+            queue.lock().unwrap().push(u.update.sample.timestamp)
+        })
+        .expect("a period after the released one");
+        assert!(tick.join().unwrap().is_some());
+        assert_eq!(*queue.lock().unwrap(), vec![ioc(0.001), ioc(1.0)]);
+    }
+
+    /// A scan period a `Duration` holds runs, however long: Java takes
+    /// any.
+    #[tokio::test(start_paused = true)]
+    async fn the_longest_scan_period_ticks() {
+        let scan = archiver_core::registry::SampleMode::scan(1e19).unwrap();
+        let link = Link::new(Arc::new(PvCounters::default()), scan.scan_period());
+        let mut ticks = link.scan_ticks().unwrap();
+        // Asked late: the next tick is set from a missed one.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ticks.tick().await;
+        let next = tokio::time::timeout(Duration::from_secs(3600), ticks.tick()).await;
+        assert!(next.is_err());
+    }
+
+    #[test]
+    fn a_monitored_pv_stores_every_update() {
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        assert!(link.admit(update(0.0), true, drop).is_some());
+        assert!(link.admit(update(0.0), false, drop).is_some());
+        assert!(link.scan_ticks().is_none());
+    }
+}
+
 /// Per-PV diagnostic counters for the BPL drop / rate / connection
 /// reports. All counts are monotonic across the PV's lifetime; the
 /// rate handlers compute deltas against `first_event_unix_secs`.
@@ -179,20 +878,23 @@ pub struct ConnectionInfo {
 /// disconnects and are read lock-free from the report endpoints.
 #[derive(Debug)]
 pub struct PvCounters {
-    /// Total events produced by monitor/scan, including those that
-    /// later got dropped before write.
+    /// Total events of the archived type, including those that later
+    /// got dropped before write.
     pub events_received: AtomicU64,
     /// Total events successfully written to storage.
     pub events_stored: AtomicU64,
     /// Unix-epoch seconds of the first event we ever saw for this PV.
     /// 0 = "no event yet" (i64 because Atomic<Option<...>> doesn't exist).
     pub first_event_unix_secs: AtomicI64,
+    /// Unix-epoch seconds, on this host's clock, of the latest event
+    /// received (Java `PVMetrics.secondsOfLastEvent`); 0 = none yet.
+    pub last_event_unix_secs: AtomicI64,
     /// Number of events the bounded sample channel rejected (write
     /// loop falling behind producer). Surfaces as
     /// `getDroppedEventsBufferOverflowReport`.
     pub buffer_overflow_drops: AtomicU64,
-    /// Number of events whose timestamp went backwards relative to the
-    /// previously-stored event. Java archiver's
+    /// Samples dropped for their timestamp, as
+    /// [`Self::timestamp_dropped`] counts them. Java archiver's
     /// `DroppedEventsTimestampReport`.
     pub timestamp_drops: AtomicU64,
     /// Number of events whose runtime DBR type didn't match the
@@ -260,6 +962,9 @@ pub struct PvCounters {
     /// PV (the dispatcher's consistent hash pins each PV to one
     /// shard); not part of the reported snapshot.
     pub ordering_last_ts_nanos: AtomicU64,
+    /// The timestamp of the last sample counted in `timestamp_drops`
+    /// since one was stored.
+    last_dropped: Mutex<Option<SystemTime>>,
     /// `true` once the owning shard seeded `ordering_last_ts_nanos`
     /// from the store (`seed_ordering_gate`): once per life of the
     /// counters, so a resume does not read the store again.
@@ -281,6 +986,7 @@ impl Default for PvCounters {
             events_received: AtomicU64::new(0),
             events_stored: AtomicU64::new(0),
             first_event_unix_secs: AtomicI64::new(0),
+            last_event_unix_secs: AtomicI64::new(0),
             buffer_overflow_drops: AtomicU64::new(0),
             timestamp_drops: AtomicU64::new(0),
             type_change_drops: AtomicU64::new(0),
@@ -296,6 +1002,7 @@ impl Default for PvCounters {
             shutdown_abandoned_drops: AtomicU64::new(0),
             flush_losses: AtomicU64::new(0),
             ordering_last_ts_nanos: AtomicU64::new(0),
+            last_dropped: Mutex::new(None),
             gate_seeded: AtomicBool::new(false),
             in_flight: AtomicU64::new(0),
             settled: tokio::sync::Notify::new(),
@@ -304,6 +1011,41 @@ impl Default for PvCounters {
 }
 
 impl PvCounters {
+    /// A sample at `ts` was dropped for its timestamp. Counted as Java's
+    /// `ArchiveChannel.addValueToBuffer` counts it: not when `ts` is the
+    /// stored high-water (the same event again), nor again for the
+    /// timestamp of the last drop counted.
+    fn timestamp_dropped(&self, ts: SystemTime) {
+        let stored = self.ordering_last_ts_nanos.load(Ordering::Relaxed);
+        if stored != 0 && unix_nanos(ts) == stored {
+            return;
+        }
+        let mut last = self.last_dropped.lock().unwrap_or_else(|e| e.into_inner());
+        if last.replace(ts) != Some(ts) {
+            self.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A sample of this PV went to the store.
+    fn sample_stored(&self, ts_nanos: u64) {
+        self.ordering_last_ts_nanos
+            .fetch_max(ts_nanos, Ordering::Relaxed);
+        *self.last_dropped.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// An event of this PV arrived at `now`; only [`Link::sample`] says so.
+    fn received(&self, now: SystemTime) {
+        let secs = unix_secs(now);
+        self.events_received.fetch_add(1, Ordering::Relaxed);
+        let _ = self.first_event_unix_secs.compare_exchange(
+            0,
+            secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.last_event_unix_secs.store(secs, Ordering::Relaxed);
+    }
+
     /// Resolves once no sample of this PV is in flight. The `Notified`
     /// is registered before the count is read, and the count is
     /// `SeqCst` on both sides, so a release between the read and the
@@ -326,6 +1068,7 @@ pub struct PvCountersSnapshot {
     pub events_received: u64,
     pub events_stored: u64,
     pub first_event_unix_secs: Option<i64>,
+    pub last_event_unix_secs: Option<i64>,
     pub buffer_overflow_drops: u64,
     pub timestamp_drops: u64,
     pub type_change_drops: u64,
@@ -346,11 +1089,13 @@ pub struct PvCountersSnapshot {
 impl From<&PvCounters> for PvCountersSnapshot {
     fn from(c: &PvCounters) -> Self {
         let first = c.first_event_unix_secs.load(Ordering::Relaxed);
+        let last = c.last_event_unix_secs.load(Ordering::Relaxed);
         let last_disc = c.last_disconnect_unix_secs.load(Ordering::Relaxed);
         Self {
             events_received: c.events_received.load(Ordering::Relaxed),
             events_stored: c.events_stored.load(Ordering::Relaxed),
             first_event_unix_secs: if first == 0 { None } else { Some(first) },
+            last_event_unix_secs: if last == 0 { None } else { Some(last) },
             buffer_overflow_drops: c.buffer_overflow_drops.load(Ordering::Relaxed),
             timestamp_drops: c.timestamp_drops.load(Ordering::Relaxed),
             type_change_drops: c.type_change_drops.load(Ordering::Relaxed),
@@ -385,7 +1130,7 @@ struct PvHandle {
     cancel_token: CancellationToken,
     #[allow(dead_code)]
     dbr_type: ArchDbType,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     /// Latest values of metadata fields (.HIHI, .LOLO, .EGU, ...) attached to
     /// every sample emitted for this PV. Populated by per-field monitor tasks
     /// owned by `cancel_token` (and per-field child tokens in `field_tokens`),
@@ -409,6 +1154,14 @@ struct PvHandle {
     tasks: TaskTracker,
 }
 
+impl PvHandle {
+    /// Stop the PV's tasks; its link first, so their teardown is no loss.
+    fn stop(&self) {
+        self.link.retire();
+        self.cancel_token.cancel();
+    }
+}
+
 /// Thread-safe cache of latest extra-field values for one PV.
 /// Each map entry is `(field_name, stringified_value)`.
 type ExtraFieldsCache = DashMap<String, String>;
@@ -418,14 +1171,190 @@ type ExtraFieldsCache = DashMap<String, String>;
 /// At ~200 bytes per sample, 500K entries ≈ 100 MB worst-case.
 const SAMPLE_CHANNEL_CAPACITY: usize = 500_000;
 
+/// The row an archive request registered under the PV's op lock, where
+/// none was, and the kept request the row ended. Until its task started
+/// the row goes again on every exit, an error or the request dropped,
+/// and the request it ended comes back, so no row says Active for a PV
+/// nothing archives and no kept request is lost with it.
+struct Registered<'a> {
+    registry: &'a PvRegistry,
+    pv: &'a str,
+    ended: Option<ArchiveRequest>,
+    started: bool,
+}
+
+impl<'a> Registered<'a> {
+    fn new(registry: &'a PvRegistry, pv: &'a str, ended: Option<ArchiveRequest>) -> Self {
+        Self {
+            registry,
+            pv,
+            ended,
+            started: false,
+        }
+    }
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if !self.started
+            && let Err(e) = self.registry.unregister_pv(self.pv, self.ended.as_ref())
+        {
+            warn!(
+                pv = self.pv,
+                "row of a PV that did not start not removed: {e:#}"
+            );
+        }
+    }
+}
+
+/// An archive request from its start until it registers the PV: the
+/// window `abortArchivingPV` can end (Java `MgmtRuntimeState.abortPVWorkflow`).
+struct PendingArchive {
+    phase: AtomicU8,
+    aborted: CancellationToken,
+}
+
+const PENDING_CONNECTING: u8 = 0;
+const PENDING_COMMITTED: u8 = 1;
+const PENDING_ABORTED: u8 = 2;
+const PENDING_SHELVED: u8 = 3;
+
+impl PendingArchive {
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(PENDING_CONNECTING),
+            aborted: CancellationToken::new(),
+        }
+    }
+
+    /// Run the request's connect step, ending it early on an abort. A
+    /// step that fails is a [`NotConnected`].
+    async fn connecting<T>(
+        &self,
+        pv_name: &str,
+        step: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let step = async {
+            step.await
+                .map_err(|e| anyhow::Error::new(NotConnected(format!("{e:#}"))))
+        };
+        self.until_aborted(pv_name, step).await
+    }
+
+    /// `fut`, ended early on an abort.
+    async fn until_aborted<T>(
+        &self,
+        pv_name: &str,
+        fut: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::select! {
+            _ = self.aborted.cancelled() => anyhow::bail!("archive request for {pv_name} aborted"),
+            r = fut => r,
+        }
+    }
+
+    /// Pass the point an abort can stop; fails if one came first.
+    fn commit(&self, pv_name: &str) -> anyhow::Result<()> {
+        self.phase
+            .compare_exchange(
+                PENDING_CONNECTING,
+                PENDING_COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(drop)
+            .map_err(|_| anyhow::anyhow!("archive request for {pv_name} aborted"))
+    }
+
+    /// Back before [`Self::commit`], for an attempt that passed it and
+    /// failed: the request is tried again, and an abort can stop it.
+    fn reopen(&self) {
+        let _ = self.phase.compare_exchange(
+            PENDING_COMMITTED,
+            PENDING_CONNECTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Leave the request stored for the next start; fails if an abort
+    /// came first, so that an abort answered done is never kept.
+    fn shelve(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                PENDING_CONNECTING,
+                PENDING_SHELVED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Whether this call ended the request.
+    fn abort(&self) -> bool {
+        let ended = self
+            .phase
+            .compare_exchange(
+                PENDING_CONNECTING,
+                PENDING_ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if ended {
+            self.aborted.cancel();
+        }
+        ended
+    }
+}
+
+/// An archive request's PV did not connect: Java keeps the request and
+/// tries again.
+#[derive(Debug)]
+struct NotConnected(String);
+
+impl std::fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotConnected {}
+
+/// The PV already runs a channel here.
+#[derive(Debug)]
+struct AlreadyArchiving(String);
+
+impl AlreadyArchiving {
+    fn error(pv: &str) -> anyhow::Error {
+        Self(format!("PV {pv} is already being archived")).into()
+    }
+}
+
+impl std::fmt::Display for AlreadyArchiving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyArchiving {}
+
+/// How often a kept archive request tries its PV again (Java's
+/// `archivePVWorkflowTickSeconds`).
+const ARCHIVE_RETRY: Duration = Duration::from_secs(10);
+
+/// How long a kept archive request is tried before it is given up (Java's
+/// `abortArchiveWorkflowInMins` default).
+const ARCHIVE_GIVE_UP: Duration = Duration::from_secs(24 * 3600);
+
 /// RAII guard that removes a key from `pending_archives` on drop,
 /// ensuring cleanup even if the owning future is cancelled.
-struct PendingGuard<'a> {
-    map: &'a DashMap<String, ()>,
+struct PendingGuard {
+    map: Arc<DashMap<String, Arc<PendingArchive>>>,
     key: String,
 }
 
-impl Drop for PendingGuard<'_> {
+impl Drop for PendingGuard {
     fn drop(&mut self) {
         self.map.remove(&self.key);
     }
@@ -441,9 +1370,10 @@ pub struct ChannelManager {
     pva_client: PvaClient,
     /// Active channels: PV name → handle with cancellation.
     channels: DashMap<String, PvHandle>,
-    /// PVs currently being archived (in-progress CA connect). Prevents TOCTOU races
-    /// where two concurrent `archive_pv` calls could double-subscribe the same PV.
-    pending_archives: DashMap<String, ()>,
+    /// PVs whose archive request has not registered them: connecting, or
+    /// kept and retried. Prevents TOCTOU races where two concurrent
+    /// `archive_pv` calls could double-subscribe the same PV.
+    pending_archives: Arc<DashMap<String, Arc<PendingArchive>>>,
     /// Per-PV mutex serialising archive/pause/resume/stop/destroy on a single
     /// PV. Without this, e.g. `pause_pv` racing with `resume_pv` can leave
     /// the registry status and the channel map disagreeing.
@@ -456,8 +1386,8 @@ pub struct ChannelManager {
     policy: Option<PolicyConfig>,
     /// Per-site IOC drift bound (Java parity 6538631).
     server_ioc_drift_secs: u64,
-    /// Every sample producer (monitor/scan loops, PVA refresh and
-    /// watchdog tasks) is spawned through this tracker so
+    /// Every sample producer (monitor loops, PVA refresh tasks) and
+    /// kept archive request is spawned through this tracker so
     /// [`Self::shutdown`] can wait for all of them to exit.
     tasks: TaskTracker,
     /// `true` once [`Self::shutdown`] ran. A start holds the read side
@@ -469,6 +1399,27 @@ pub struct ChannelManager {
     /// (see [`Self::task_counters`]). `destroy_pv` removes the entry.
     /// Shared with the stop transitions, which run in their own tasks.
     counters: Arc<DashMap<String, Arc<PvCounters>>>,
+    /// Cancelled by [`Self::shutdown`]: ends the tasks that retry kept
+    /// archive requests, leaving the requests stored.
+    closing: CancellationToken,
+}
+
+/// Some PVs' operation locks, held: no archive, pause, resume, stop or
+/// destroy of those PVs runs until the hold drops, but
+/// [`ChannelManager::pause_pv_held`] and [`ChannelManager::destroy_pv_held`]
+/// under it.
+#[derive(Default)]
+pub struct PvOpsHeld {
+    guards: std::collections::HashMap<String, Arc<tokio::sync::OwnedMutexGuard<()>>>,
+}
+
+impl PvOpsHeld {
+    fn guard(&self, pv_name: &str) -> anyhow::Result<Arc<tokio::sync::OwnedMutexGuard<()>>> {
+        match self.guards.get(pv_name) {
+            Some(guard) => Ok(guard.clone()),
+            None => anyhow::bail!("{pv_name}: its operations are not held"),
+        }
+    }
 }
 
 /// A sample ready to be written to storage. Built only through
@@ -478,10 +1429,13 @@ pub struct PvSample {
     pub dbr_type: ArchDbType,
     pub sample: ArchiverSample,
     pub element_count: Option<i32>,
-    /// Counter handle used by the write loop to record timestamp /
-    /// type-change drops. None on samples produced before counter
-    /// support was wired up — write_loop tolerates the absence.
+    /// Counter handle used by the write loop to record timestamp
+    /// drops. None on samples produced before counter support was
+    /// wired up — write_loop tolerates the absence.
     pub counters: Option<Arc<PvCounters>>,
+    /// `None` for a sample no link let through: it carries no
+    /// connection fields.
+    stamp: Option<Stamp>,
     /// Released when the sample is dropped, on whichever path.
     _in_flight: InFlight,
 }
@@ -494,6 +1448,29 @@ impl PvSample {
         element_count: Option<i32>,
         counters: Option<Arc<PvCounters>>,
     ) -> Self {
+        Self::build(pv_name, dbr_type, sample, element_count, counters, None)
+    }
+
+    fn from_link(
+        pv_name: String,
+        dbr_type: ArchDbType,
+        sample: ArchiverSample,
+        element_count: Option<i32>,
+        counters: Option<Arc<PvCounters>>,
+        stamp: Stamp,
+    ) -> Self {
+        let stamp = Some(stamp);
+        Self::build(pv_name, dbr_type, sample, element_count, counters, stamp)
+    }
+
+    fn build(
+        pv_name: String,
+        dbr_type: ArchDbType,
+        sample: ArchiverSample,
+        element_count: Option<i32>,
+        counters: Option<Arc<PvCounters>>,
+        stamp: Option<Stamp>,
+    ) -> Self {
         let _in_flight = InFlight::new(counters.clone());
         Self {
             pv_name,
@@ -501,6 +1478,7 @@ impl PvSample {
             sample,
             element_count,
             counters,
+            stamp,
             _in_flight,
         }
     }
@@ -572,11 +1550,24 @@ impl ChannelManager {
     ) -> (Self, mpsc::Receiver<PvSample>) {
         let (tx, rx) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
 
+        // A row written for a name ends its kept archive request, by
+        // whatever path the row came; the request held here ends with it.
+        let pending_archives: Arc<DashMap<String, Arc<PendingArchive>>> = Arc::new(DashMap::new());
+        let pending = Arc::downgrade(&pending_archives);
+        registry.on_archive_request_ended(move |pv| {
+            let request = pending
+                .upgrade()
+                .and_then(|p| p.get(pv).map(|r| r.value().clone()));
+            if let Some(request) = request {
+                request.abort();
+            }
+        });
+
         let mgr = Self {
             ca_client,
             pva_client,
             channels: DashMap::new(),
-            pending_archives: DashMap::new(),
+            pending_archives,
             op_locks: DashMap::new(),
             registry,
             sample_tx: tx,
@@ -584,6 +1575,7 @@ impl ChannelManager {
             server_ioc_drift_secs,
             tasks: TaskTracker::new(),
             lifecycle: tokio::sync::RwLock::new(false),
+            closing: CancellationToken::new(),
             counters: Arc::new(DashMap::new()),
         };
 
@@ -619,6 +1611,20 @@ impl ChannelManager {
         }
     }
 
+    /// Hold `pvs`' operation locks, taken in name order, each waiting at
+    /// most [`QUIESCE_TIMEOUT`].
+    pub async fn hold_ops(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld> {
+        let mut names: Vec<&str> = pvs.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        let mut held = PvOpsHeld::default();
+        for pv in names {
+            let guard = self.lock_op(pv).await?;
+            held.guards.insert(pv.to_string(), Arc::new(guard));
+        }
+        Ok(held)
+    }
+
     /// Stop every sample producer and wait for them to exit. The binary
     /// calls this before the write pool is told to drain, so the queue
     /// tail the pool moves to disk is the whole tail: a producer still
@@ -626,11 +1632,12 @@ impl ChannelManager {
     /// pool's receiver went away. Starts requested after this point are
     /// refused; the PV handles (and their counters) stay visible.
     pub async fn shutdown(&self) {
+        self.closing.cancel();
         {
             let mut closed = self.lifecycle.write().await;
             *closed = true;
             for entry in self.channels.iter() {
-                entry.value().cancel_token.cancel();
+                entry.value().stop();
             }
         }
         self.tasks.close();
@@ -712,93 +1719,309 @@ impl ChannelManager {
         Ok(restored)
     }
 
-    /// Start archiving a new PV.
+    /// Start archiving a new PV. A PV that does not connect keeps its
+    /// request, tried again until it connects, is aborted, or
+    /// [`ARCHIVE_GIVE_UP`] passes (Java's archive PV workflow).
     pub async fn archive_pv(
-        &self,
+        self: &Arc<Self>,
         pv_name: &str,
-        sample_mode: &SampleMode,
-        protocol: Protocol,
-    ) -> anyhow::Result<()> {
-        // Serialise with pause/resume/stop/destroy on the same PV.
-        let _g = self.lock_op(pv_name).await?;
-
-        if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
+        requested: &RequestedSampling,
+        protocol: impl Into<RequestedProtocol>,
+    ) -> anyhow::Result<Archived> {
+        let protocol = protocol.into();
+        let Some((pending, claim)) = self.claim_archive(pv_name) else {
+            return Ok(Archived::AlreadySubmitted);
+        };
+        // Java answers a PV it holds "Already submitted" as the request
+        // comes (ArchivePVAction.java:277-300): not after the op lock,
+        // which a reassign or delete may hold until the PV is gone.
+        if self.channels.contains_key(pv_name) || self.registry.get_pv(pv_name)?.is_some() {
+            return Ok(Archived::AlreadySubmitted);
         }
-
-        // Atomically claim the PV to prevent concurrent archive_pv races.
-        // The guard ensures cleanup even if this future is cancelled.
-        if self
-            .pending_archives
-            .insert(pv_name.to_string(), ())
-            .is_some()
+        match self
+            .attempt_archive(pv_name, requested, protocol, &pending, false)
+            .await
         {
-            anyhow::bail!("PV {pv_name} archive operation already in progress");
+            Ok(()) => Ok(Archived::Started),
+            Err(e) if e.is::<AlreadyArchiving>() => Ok(Archived::AlreadySubmitted),
+            // Java's archive workflow is for a PV it holds no record of;
+            // one registered while this request connected is not kept.
+            Err(e) if e.is::<NotConnected>() && self.registry.get_pv(pv_name)?.is_none() => {
+                let requested_at = self
+                    .registry
+                    .put_archive_request(pv_name, requested, protocol)?;
+                info!(pv = pv_name, "{e:#}; keeping the archive request");
+                self.keep_archive_request(
+                    ArchiveRequest {
+                        pv_name: pv_name.to_string(),
+                        sampling: requested.clone(),
+                        protocol,
+                        requested_at,
+                    },
+                    pending,
+                    claim,
+                );
+                Ok(Archived::Kept)
+            }
+            Err(e) => Err(e),
         }
-        let _guard = PendingGuard {
-            map: &self.pending_archives,
+    }
+
+    /// Resume the archive requests a previous run kept, as Java restarts
+    /// its archive PV workflows. How many.
+    pub fn resume_archive_requests(self: &Arc<Self>) -> anyhow::Result<usize> {
+        let mut count = 0;
+        for request in self.registry.archive_requests()? {
+            let Some((pending, claim)) = self.claim_archive(&request.pv_name) else {
+                continue;
+            };
+            self.keep_archive_request(request, pending, claim);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Claim `pv_name` for an archive request, `None` if another holds
+    /// it: before the op lock, so a second request for the PV is
+    /// answered rather than queued where an abort cannot reach it (Java
+    /// ArchivePVAction answers it "Already submitted"). The guard frees
+    /// the claim even if its owner is cancelled.
+    fn claim_archive(&self, pv_name: &str) -> Option<(Arc<PendingArchive>, PendingGuard)> {
+        let pending = Arc::new(PendingArchive::new());
+        match self.pending_archives.entry(pv_name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => return None,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(pending.clone());
+            }
+        }
+        let claim = PendingGuard {
+            map: self.pending_archives.clone(),
             key: pv_name.to_string(),
         };
+        Some((pending, claim))
+    }
 
-        match protocol {
-            Protocol::Ca => self.archive_pv_inner(pv_name, sample_mode).await,
-            Protocol::Pva => self.archive_pv_inner_pva(pv_name, sample_mode).await,
+    /// One try at an archive request, `kept` or a first: connect,
+    /// register, start.
+    async fn attempt_archive(
+        &self,
+        pv_name: &str,
+        requested: &RequestedSampling,
+        protocol: RequestedProtocol,
+        pending: &PendingArchive,
+        kept: bool,
+    ) -> anyhow::Result<()> {
+        // Serialise with pause/resume/stop/destroy on the same PV.
+        let _g = pending
+            .until_aborted(pv_name, self.lock_op(pv_name))
+            .await?;
+        // Java answers a PV it holds a record of "Already submitted",
+        // paused or not (ArchivePVAction.java:277-300). A row for the
+        // name ends its stored request, so a kept request without one
+        // saw its PV registered here, if since deleted too.
+        if self.channels.contains_key(pv_name)
+            || self.registry.get_pv(pv_name)?.is_some()
+            || (kept && !self.registry.has_archive_request(pv_name)?)
+        {
+            return Err(AlreadyArchiving::error(pv_name));
         }
+        let protocol = protocol.protocol();
+
+        let attempt = match protocol {
+            Protocol::Ca => self.archive_pv_inner(pv_name, requested, pending).await,
+            Protocol::Pva => self.archive_pv_inner_pva(pv_name, requested, pending).await,
+        };
+        if attempt.is_err() {
+            pending.reopen();
+        }
+        attempt
+    }
+
+    /// Try a kept archive request each time its PV answers until it is
+    /// archived, registered otherwise, the request is aborted, or
+    /// [`ARCHIVE_GIVE_UP`] passes; then the stored request is forgotten.
+    /// At shutdown the request stays stored, for the next start.
+    fn keep_archive_request(
+        self: &Arc<Self>,
+        request: ArchiveRequest,
+        pending: Arc<PendingArchive>,
+        claim: PendingGuard,
+    ) {
+        let mgr = Arc::clone(self);
+        self.tasks.spawn(async move {
+            let _claim = claim;
+            let pv = request.pv_name.as_str();
+            let protocol = request.protocol.protocol();
+            // From this start, not the stored request's: Java's workflow
+            // restarts its clock (`metaInfoRequestedSubmitted`) on a restart.
+            let give_up = tokio::time::sleep(ARCHIVE_GIVE_UP);
+            tokio::pin!(give_up);
+            let mut tried = false;
+            loop {
+                let answered = async {
+                    if tried {
+                        tokio::time::sleep(ARCHIVE_RETRY).await;
+                    }
+                    mgr.wait_answering(pv, protocol).await;
+                };
+                // An abort answered done ends the request, a shutdown
+                // under way or not.
+                tokio::select! {
+                    biased;
+                    _ = pending.aborted.cancelled() => {
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
+                    _ = mgr.closing.cancelled() => {
+                        if pending.shelve() {
+                            return;
+                        }
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
+                    _ = &mut give_up => {
+                        warn!(
+                            pv,
+                            "Archive request given up: not connected in {ARCHIVE_GIVE_UP:?}"
+                        );
+                        break;
+                    }
+                    () = answered => {}
+                }
+                tried = true;
+                match mgr
+                    .attempt_archive(pv, &request.sampling, request.protocol, &pending, true)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(_) if pending.aborted.is_cancelled() => {
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
+                    Err(e) if mgr.closing.is_cancelled() => {
+                        if pending.shelve() {
+                            info!(pv, "Archive request kept for the next start: {e:#}");
+                            return;
+                        }
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
+                    Err(e) if e.is::<AlreadyArchiving>() => {
+                        info!(pv, "Archive request ended: the PV was registered meanwhile");
+                        break;
+                    }
+                    Err(e) if e.is::<NotConnected>() => debug!(pv, "{e:#}; retrying"),
+                    // Java's workflow logs a step that failed and tries it
+                    // again at its next tick, until it is given up.
+                    Err(e) => warn!(pv, "{e:#}; retrying"),
+                }
+            }
+            if let Err(e) = mgr.registry.remove_archive_request(pv) {
+                warn!(pv, "Failed to forget the archive request: {e:#}");
+            }
+        });
+    }
+
+    /// Wait until `pv_name` answers over `protocol`. One channel serves
+    /// the whole wait, so the client's search backs off as for any
+    /// long-lived channel (Java's `MetaGet` holds its channel too); a new
+    /// channel per try restarts the fast search steps.
+    async fn wait_answering(&self, pv_name: &str, protocol: Protocol) {
+        match protocol {
+            Protocol::Ca => {
+                let channel = self.ca_client.create_channel(pv_name);
+                while channel.wait_connected(ARCHIVE_GIVE_UP).await.is_err() {
+                    tokio::time::sleep(ARCHIVE_RETRY).await;
+                }
+            }
+            // The client keeps a PV's channel by name between tries.
+            Protocol::Pva => loop {
+                let connect =
+                    tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvconnect(pv_name));
+                if let Ok(Ok(_)) = connect.await {
+                    return;
+                }
+                tokio::time::sleep(ARCHIVE_RETRY).await;
+            },
+        }
+    }
+
+    /// Whether an archive request for `pv_name` has not registered it yet.
+    pub fn archive_requested(&self, pv_name: &str) -> bool {
+        self.pending_archives.contains_key(pv_name)
+    }
+
+    /// End `pv_name`'s archive request if it has not registered the PV
+    /// yet; whether it did.
+    pub fn abort_pending_archive(&self, pv_name: &str) -> bool {
+        self.pending_archives
+            .get(pv_name)
+            .is_some_and(|p| p.abort())
+    }
+
+    /// The mode to archive `pv_name` with, and the name of the policy
+    /// that matched it.
+    fn sampling_for(
+        &self,
+        pv_name: &str,
+        requested: &RequestedSampling,
+    ) -> anyhow::Result<(SampleMode, Option<String>)> {
+        let policy = self.policy.as_ref().and_then(|p| p.find_policy(pv_name));
+        let mode = match (requested, policy) {
+            (RequestedSampling::Explicit(mode), _) | (RequestedSampling::Fallback(mode), None) => {
+                mode.clone()
+            }
+            (RequestedSampling::Fallback(_), Some(p)) => p.to_sample_mode()?,
+        };
+        Ok((mode, policy.map(|p| p.policy_name().to_string())))
     }
 
     /// Inner implementation of archive_pv, separated for cleanup safety.
     async fn archive_pv_inner(
         &self,
         pv_name: &str,
-        sample_mode: &SampleMode,
+        requested: &RequestedSampling,
+        pending: &PendingArchive,
     ) -> anyhow::Result<()> {
         // Re-check after acquiring the pending slot (another task may have completed).
         if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
+            return Err(AlreadyArchiving::error(pv_name));
         }
 
-        // Check policy override.
-        let (effective_mode, matched_policy_name) = if let Some(ref policy) = self.policy {
-            if let Some(p) = policy.find_policy(pv_name) {
-                (p.to_sample_mode(), Some(p.policy_name().to_string()))
-            } else {
-                (sample_mode.clone(), None)
-            }
-        } else {
-            (sample_mode.clone(), None)
-        };
+        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;
 
         // Connect to discover the native type.
-        let channel = self.ca_client.create_channel(pv_name);
-        channel
-            .wait_connected(CA_CONNECT_TIMEOUT)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to {pv_name}: {e}"))?;
-
-        let info = self
-            .ca_client
-            .cainfo(pv_name)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get info for {pv_name}: {e}"))?;
+        let info = pending
+            .connecting(pv_name, async {
+                let channel = self.ca_client.create_channel(pv_name);
+                channel
+                    .wait_connected(CA_CONNECT_TIMEOUT)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to connect to {pv_name}: {e}"))?;
+                self.ca_client
+                    .cainfo(pv_name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to get info for {pv_name}: {e}"))
+            })
+            .await?;
+        pending.commit(pv_name)?;
 
         let dbr_type = dbr_field_to_arch_type(info.native_type);
         let element_count = info.element_count as i32;
 
         // Register in SQLite. (CA path — PVA acquisition uses a separate
         // entry point, so this branch is always Protocol::Ca.)
-        self.registry
+        let ended = self
+            .registry
             .register_pv(pv_name, dbr_type, &effective_mode, element_count)?;
+        let registered = Registered::new(&self.registry, pv_name, ended);
         // Java parity (b30f1a6): persist the matched policy's stable name so
         // audit / metrics paths know which policy governed this archive.
         if let Some(ref name) = matched_policy_name {
             self.registry.update_policy_name(pv_name, Some(name))?;
         }
 
-        let record = self
-            .registry
-            .get_pv(pv_name)?
-            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
-        self.start_archiving_internal(&record).await?;
+        let record = self.start_registered(registered).await?;
 
         metrics::gauge!("archiver_pvs_active").increment(1.0);
         info!(
@@ -817,54 +2040,55 @@ impl ChannelManager {
     async fn archive_pv_inner_pva(
         &self,
         pv_name: &str,
-        sample_mode: &SampleMode,
+        requested: &RequestedSampling,
+        pending: &PendingArchive,
     ) -> anyhow::Result<()> {
         if self.channels.contains_key(pv_name) {
-            anyhow::bail!("PV {pv_name} is already being archived");
+            return Err(AlreadyArchiving::error(pv_name));
         }
 
-        // Apply policy override (same surface as CA path).
-        let (effective_mode, matched_policy_name) = if let Some(ref policy) = self.policy {
-            if let Some(p) = policy.find_policy(pv_name) {
-                (p.to_sample_mode(), Some(p.policy_name().to_string()))
-            } else {
-                (sample_mode.clone(), None)
-            }
-        } else {
-            (sample_mode.clone(), None)
-        };
+        let (effective_mode, matched_policy_name) = self.sampling_for(pv_name, requested)?;
 
         // Connect + introspect: a one-shot pvget tells us the value
         // shape. We rely on it instead of a `cainfo` analogue because
         // PVA channels carry their type only via fetched data.
-        let connect = tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvconnect(pv_name))
-            .await
-            .map_err(|_| anyhow::anyhow!("PVA connect to {pv_name} timed out"))?
-            .map_err(|e| anyhow::anyhow!("Failed to connect to {pv_name} via PVA: {e}"))?;
-        debug!(pv = pv_name, server = %connect, "PVA channel connected");
+        let initial = pending
+            .connecting(pv_name, async {
+                let connect =
+                    tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvconnect(pv_name))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("PVA connect to {pv_name} timed out"))?
+                        .map_err(|e| {
+                            anyhow::anyhow!("Failed to connect to {pv_name} via PVA: {e}")
+                        })?;
+                debug!(pv = pv_name, server = %connect, "PVA channel connected");
 
-        // pvget_full (not pvget) so the introspection round-trips
-        // alongside the value: every PVA read in this crate goes
-        // through a desc-aware API, matching the no-fallback invariant
-        // enforced by `pv_field_scalar_to_archiver`. The same op_get
-        // wire op underlies both, so this is a free strengthening.
-        let initial = tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvget_full(pv_name))
-            .await
-            .map_err(|_| anyhow::anyhow!("PVA pvget for {pv_name} timed out"))?
-            .map_err(|e| anyhow::anyhow!("Failed to pvget {pv_name}: {e}"))?;
+                // pvget_full (not pvget) so the introspection round-trips
+                // alongside the value: every PVA read in this crate goes
+                // through a desc-aware API, matching the no-fallback invariant
+                // enforced by `pv_field_scalar_to_archiver`. The same op_get
+                // wire op underlies both, so this is a free strengthening.
+                tokio::time::timeout(CA_CONNECT_TIMEOUT, self.pva_client.pvget_full(pv_name))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("PVA pvget for {pv_name} timed out"))?
+                    .map_err(|e| anyhow::anyhow!("Failed to pvget {pv_name}: {e}"))
+            })
+            .await?;
+        pending.commit(pv_name)?;
         let (dbr_type, element_count) =
             pv_field_to_arch_db_type(&initial.value, &initial.introspection).ok_or_else(|| {
                 anyhow::anyhow!("PV {pv_name}: empty PVA scalar-array; cannot infer element type")
             })?;
 
         // Register with Pva flag.
-        self.registry.register_pv_with_protocol(
+        let ended = self.registry.register_pv_with_protocol(
             pv_name,
             dbr_type,
             &effective_mode,
             element_count,
             Protocol::Pva,
         )?;
+        let registered = Registered::new(&self.registry, pv_name, ended);
         if let Some(ref name) = matched_policy_name {
             self.registry.update_policy_name(pv_name, Some(name))?;
         }
@@ -879,11 +2103,7 @@ impl ChannelManager {
             debug!(pv = pv_name, "Failed to persist PVA PREC/EGU: {e}");
         }
 
-        let record = self
-            .registry
-            .get_pv(pv_name)?
-            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
-        self.start_archiving_internal(&record).await?;
+        self.start_registered(registered).await?;
 
         metrics::gauge!("archiver_pvs_active").increment(1.0);
         info!(
@@ -894,6 +2114,18 @@ impl ChannelManager {
             "Started archiving"
         );
         Ok(())
+    }
+
+    /// Start the PV an archive request just registered.
+    async fn start_registered(&self, mut registered: Registered<'_>) -> anyhow::Result<PvRecord> {
+        let pv_name = registered.pv;
+        let record = self
+            .registry
+            .get_pv(pv_name)?
+            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
+        self.start_archiving_internal(&record).await?;
+        registered.started = true;
+        Ok(record)
     }
 
     /// Internal: start a subscription for a PV record. Routes by
@@ -909,6 +2141,12 @@ impl ChannelManager {
                 record.pv_name
             );
         }
+        if let Some(target) = &record.alias_for {
+            anyhow::bail!(
+                "{} is an alias of {target}; only {target} is archived",
+                record.pv_name
+            );
+        }
         if record.protocol == Protocol::Pva {
             return self.start_archiving_internal_pva(record).await;
         }
@@ -917,11 +2155,14 @@ impl ChannelManager {
         let element_count = record.element_count;
         let channel = self.ca_client.create_channel(&pv_name);
         let cancel_token = CancellationToken::new();
-        let conn_info = Arc::new(Mutex::new(ConnectionInfo::default()));
         let extras: Arc<ExtraFieldsCache> = Arc::new(DashMap::new());
         let field_tokens: Arc<DashMap<String, CancellationToken>> = Arc::new(DashMap::new());
         let update_lock = Arc::new(tokio::sync::Mutex::new(()));
         let counters = self.task_counters(record);
+        let link = Arc::new(Link::new(
+            counters.clone(),
+            record.sample_mode.scan_period(),
+        ));
         let pv_tasks = TaskTracker::new();
 
         // Hold update_lock around the whole insert+spawn block so a
@@ -937,7 +2178,7 @@ impl ChannelManager {
                 channel: Some(channel.clone()),
                 cancel_token: cancel_token.clone(),
                 dbr_type,
-                conn_info: conn_info.clone(),
+                link: link.clone(),
                 extras: extras.clone(),
                 field_tokens: field_tokens.clone(),
                 update_lock: update_lock.clone(),
@@ -965,51 +2206,31 @@ impl ChannelManager {
 
         let tx = self.sample_tx.clone();
         let token = cancel_token.clone();
-        let ci = conn_info.clone();
+        let link_for_loop = link.clone();
         let extras_for_loop = extras.clone();
         let counters_for_loop = counters.clone();
         let registry_for_loop = self.registry.clone();
+        let slot =
+            self.spawn_overflow_drain(&pv_tasks, &pv_name, dbr_type, &link, &counters, &token);
 
         let drift = self.server_ioc_drift_secs;
-        match &record.sample_mode {
-            SampleMode::Monitor => {
-                self.spawn_pv_task(&pv_tasks, async move {
-                    monitor_loop(
-                        pv_name,
-                        dbr_type,
-                        element_count,
-                        channel,
-                        tx,
-                        token,
-                        ci,
-                        registry_for_loop,
-                        extras_for_loop,
-                        counters_for_loop,
-                        drift,
-                    )
-                    .await;
-                });
-            }
-            SampleMode::Scan { period_secs } => {
-                let period = *period_secs;
-                self.spawn_pv_task(&pv_tasks, async move {
-                    scan_loop(
-                        pv_name,
-                        dbr_type,
-                        element_count,
-                        channel,
-                        tx,
-                        token,
-                        period,
-                        ci,
-                        registry_for_loop,
-                        extras_for_loop,
-                        counters_for_loop,
-                    )
-                    .await;
-                });
-            }
-        }
+        self.spawn_pv_task(&pv_tasks, async move {
+            monitor_loop(
+                pv_name,
+                dbr_type,
+                element_count,
+                channel,
+                tx,
+                slot,
+                token,
+                link_for_loop,
+                registry_for_loop,
+                extras_for_loop,
+                counters_for_loop,
+                drift,
+            )
+            .await;
+        });
 
         Ok(())
     }
@@ -1028,11 +2249,14 @@ impl ChannelManager {
         let dbr_type = record.dbr_type;
         let element_count = record.element_count;
         let cancel_token = CancellationToken::new();
-        let conn_info = Arc::new(Mutex::new(ConnectionInfo::default()));
         let extras: Arc<ExtraFieldsCache> = Arc::new(DashMap::new());
         let field_tokens: Arc<DashMap<String, CancellationToken>> = Arc::new(DashMap::new());
         let update_lock = Arc::new(tokio::sync::Mutex::new(()));
         let counters = self.task_counters(record);
+        let link = Arc::new(Link::new(
+            counters.clone(),
+            record.sample_mode.scan_period(),
+        ));
         let pv_tasks = TaskTracker::new();
 
         self.channels.insert(
@@ -1041,7 +2265,7 @@ impl ChannelManager {
                 channel: None,
                 cancel_token: cancel_token.clone(),
                 dbr_type,
-                conn_info: conn_info.clone(),
+                link: link.clone(),
                 extras: extras.clone(),
                 field_tokens: field_tokens.clone(),
                 update_lock,
@@ -1053,66 +2277,36 @@ impl ChannelManager {
         let tx = self.sample_tx.clone();
         let pva_client = self.pva_client.clone();
         let token = cancel_token.clone();
-        let ci = conn_info.clone();
+        let link_for_loop = link.clone();
         let counters_for_loop = counters.clone();
         let drift = self.server_ioc_drift_secs;
 
-        match &record.sample_mode {
-            SampleMode::Monitor => {
-                let pv_name_loop = pv_name.clone();
-                let archive_fields_loop = record.archive_fields.clone();
-                let extras_for_loop = extras.clone();
-                let slot = OverflowSlot::new();
-                self.spawn_pv_task(
-                    &pv_tasks,
-                    drain_overflow_slot(slot.clone(), tx.clone(), token.clone()),
-                );
-                self.spawn_pv_task(&pv_tasks, async move {
-                    monitor_loop_pva(
-                        pv_name_loop,
-                        dbr_type,
-                        element_count,
-                        pva_client,
-                        tx,
-                        slot,
-                        token,
-                        ci,
-                        counters_for_loop,
-                        drift,
-                        archive_fields_loop,
-                        extras_for_loop,
-                    )
-                    .await;
-                });
-            }
-            SampleMode::Scan { period_secs } => {
-                let period = *period_secs;
-                let pv_name_loop = pv_name.clone();
-                let archive_fields_loop = record.archive_fields.clone();
-                let extras_for_loop = extras.clone();
-                self.spawn_pv_task(&pv_tasks, async move {
-                    scan_loop_pva(
-                        pv_name_loop,
-                        dbr_type,
-                        pva_client,
-                        tx,
-                        token,
-                        period,
-                        ci,
-                        counters_for_loop,
-                        drift,
-                        archive_fields_loop,
-                        extras_for_loop,
-                    )
-                    .await;
-                });
-            }
-        }
+        let slot =
+            self.spawn_overflow_drain(&pv_tasks, &pv_name, dbr_type, &link, &counters, &token);
+        let pv_name_loop = pv_name.clone();
+        let archive_fields_loop = record.archive_fields.clone();
+        let extras_for_loop = extras.clone();
+        self.spawn_pv_task(&pv_tasks, async move {
+            monitor_loop_pva(
+                pv_name_loop,
+                dbr_type,
+                element_count,
+                pva_client,
+                tx,
+                slot,
+                token,
+                link_for_loop,
+                counters_for_loop,
+                drift,
+                archive_fields_loop,
+                extras_for_loop,
+            )
+            .await;
+        });
 
-        // Auxiliary periodic refreshers: keep PREC/EGU current after
-        // IOC restarts, and approximate disconnect events from a long
-        // sample gap. Both bind to the same cancel_token so a stop /
-        // delete reaps every PVA-side task in one go.
+        // Keep PREC/EGU current after IOC restarts. Bound to the same
+        // cancel_token so a stop / delete reaps every PVA-side task in
+        // one go.
         {
             let pv_name = pv_name.clone();
             let pva_client = self.pva_client.clone();
@@ -1130,17 +2324,6 @@ impl ChannelManager {
                 .await;
             });
         }
-        {
-            let pv_name = pv_name.clone();
-            let conn_info = conn_info.clone();
-            let counters_for_watch = counters.clone();
-            let cancel = cancel_token.clone();
-            let sample_mode = record.sample_mode.clone();
-            self.spawn_pv_task(&pv_tasks, async move {
-                pva_state_watchdog(pv_name, conn_info, counters_for_watch, cancel, sample_mode)
-                    .await;
-            });
-        }
 
         Ok(())
     }
@@ -1149,8 +2332,30 @@ impl ChannelManager {
     /// monitor tasks for fields that left the set, spawns fresh ones for
     /// fields that joined, and leaves unchanged fields running. Serialised
     /// per-PV by an async mutex so concurrent callers can't double-spawn.
-    /// The main PV keeps running.
+    /// The main PV keeps running. A PVA PV reads its fields from its own
+    /// structure through the subscription's pvRequest, so it is
+    /// resubscribed with the new set instead.
     pub async fn update_archive_fields(
+        &self,
+        pv_name: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()> {
+        let _g = self.lock_op(pv_name).await?;
+        self.update_archive_fields_locked(pv_name, fields).await
+    }
+
+    /// [`Self::update_archive_fields`] for a PV whose op lock `held` holds.
+    pub async fn update_archive_fields_held(
+        &self,
+        held: &PvOpsHeld,
+        pv_name: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()> {
+        let _g = held.guard(pv_name)?;
+        self.update_archive_fields_locked(pv_name, fields).await
+    }
+
+    async fn update_archive_fields_locked(
         &self,
         pv_name: &str,
         fields: &[String],
@@ -1158,6 +2363,14 @@ impl ChannelManager {
         // Persist first so a restart sees the new set even if the engine
         // half of the update fails partway through.
         self.registry.update_archive_fields(pv_name, fields)?;
+
+        if self
+            .registry
+            .get_pv(pv_name)?
+            .is_some_and(|r| r.protocol == Protocol::Pva)
+        {
+            return self.resubscribe_pva_locked(pv_name).await;
+        }
 
         // If the PV isn't currently active there's nothing more to do —
         // start_archiving_internal will pick up the new fields on resume.
@@ -1222,6 +2435,61 @@ impl ChannelManager {
         Ok(())
     }
 
+    /// Replace a running PVA PV's generation with one built from its
+    /// registry record.
+    /// The slot `pv_name`'s producer offers its samples to, with the task
+    /// that queues what it parks and releases a scanned PV's held update.
+    fn spawn_overflow_drain(
+        &self,
+        pv_tasks: &TaskTracker,
+        pv_name: &str,
+        dbr_type: ArchDbType,
+        link: &Arc<Link>,
+        counters: &Arc<PvCounters>,
+        cancel: &CancellationToken,
+    ) -> Arc<OverflowSlot> {
+        let slot = OverflowSlot::new();
+        let tx = self.sample_tx.clone();
+        let release_due = {
+            let (link, pv_name, tx, slot, counters) = (
+                link.clone(),
+                pv_name.to_string(),
+                tx.clone(),
+                slot.clone(),
+                counters.clone(),
+            );
+            move || {
+                link.due(|update| offer_update(update, &pv_name, dbr_type, &tx, &slot, &counters));
+            }
+        };
+        self.spawn_pv_task(
+            pv_tasks,
+            drain_overflow_slot(
+                slot.clone(),
+                tx,
+                cancel.clone(),
+                link.scan_ticks(),
+                release_due,
+            ),
+        );
+        slot
+    }
+
+    async fn resubscribe_pva_locked(&self, pv_name: &str) -> anyhow::Result<()> {
+        // Read before the old generation stops: past that point only a
+        // shutdown, which stops every PV, can keep the new one out.
+        let record = self
+            .registry
+            .get_pv(pv_name)?
+            .ok_or_else(|| anyhow::anyhow!("PV {pv_name} not found in registry"))?;
+        let Some((_key, old)) = self.channels.remove(pv_name) else {
+            return Ok(());
+        };
+        old.stop();
+        old.tasks.close();
+        self.start_archiving_internal(&record).await
+    }
+
     /// Stop the PV's tasks and, once nothing of it is in flight, run
     /// `finalize`: the tasks have exited and every sample they queued
     /// has been appended or dropped, so the store holds all the
@@ -1239,14 +2507,24 @@ impl ChannelManager {
     async fn stop_and_finalize(
         &self,
         pv_name: &str,
-        finalize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+        finalize: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let guard = self.lock_op(pv_name).await?;
+        let guard = Arc::new(self.lock_op(pv_name).await?);
+        self.stop_and_finalize_under(pv_name, guard, finalize).await
+    }
+
+    /// [`Self::stop_and_finalize`] under the PV's op lock `guard`.
+    async fn stop_and_finalize_under(
+        &self,
+        pv_name: &str,
+        guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+        finalize: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> anyhow::Result<()> {
         // Nothing below awaits before the task owns the transition.
         let handle = self.channels.remove(pv_name).map(|(_key, handle)| handle);
         if let Some(handle) = &handle {
             let extra_count = handle.field_tokens.len() as f64;
-            handle.cancel_token.cancel();
+            handle.stop();
             metrics::gauge!("archiver_pvs_active").decrement(1.0);
             if extra_count > 0.0 {
                 metrics::gauge!("archiver_extra_field_tasks").decrement(extra_count);
@@ -1262,7 +2540,7 @@ impl ChannelManager {
             if let Some(counters) = counters {
                 counters.wait_in_flight().await;
             }
-            finalize()
+            finalize.await
         });
         match tokio::time::timeout(QUIESCE_TIMEOUT, transition).await {
             Ok(finished) => {
@@ -1270,7 +2548,7 @@ impl ChannelManager {
             }
             Err(_) => anyhow::bail!(
                 "{pv_name}: still quiescing after {QUIESCE_TIMEOUT:?}; \
-                 its status is set when the queue drains"
+                 the transition completes when the queue drains"
             ),
         }
     }
@@ -1280,21 +2558,67 @@ impl ChannelManager {
     /// `Paused` registry status means the store holds every sample the
     /// PV produced.
     pub async fn pause_pv(&self, pv_name: &str) -> anyhow::Result<()> {
+        self.stop_and_finalize(pv_name, self.paused(pv_name)).await
+    }
+
+    /// [`Self::pause_pv`] for a PV whose op lock `held` holds.
+    pub async fn pause_pv_held(&self, held: &PvOpsHeld, pv_name: &str) -> anyhow::Result<()> {
+        self.stop_and_finalize_under(pv_name, held.guard(pv_name)?, self.paused(pv_name))
+            .await
+    }
+
+    fn paused(&self, pv_name: &str) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
         let registry = self.registry.clone();
         let pv = pv_name.to_string();
-        self.stop_and_finalize(pv_name, move || {
+        async move {
             registry.set_status(&pv, PvStatus::Paused)?;
             info!(pv = %pv, "Paused archiving");
             Ok(())
-        })
-        .await
+        }
+    }
+
+    /// Stop `pv_name`'s tasks and start them again from its registry row
+    /// once nothing of the old ones is in flight. The transition owns the
+    /// start, so a caller that gives up after [`QUIESCE_TIMEOUT`] still
+    /// has the PV archiving when its queue drains, not left stopped.
+    pub async fn restart_pv_held(
+        self: &Arc<Self>,
+        held: &PvOpsHeld,
+        pv_name: &str,
+    ) -> anyhow::Result<()> {
+        let mgr = Arc::clone(self);
+        let pv = pv_name.to_string();
+        let restarted = async move {
+            let record = mgr
+                .registry
+                .get_pv(&pv)?
+                .ok_or_else(|| anyhow::anyhow!("PV {pv} not found in registry"))?;
+            mgr.start_archiving_internal(&record).await?;
+            metrics::gauge!("archiver_pvs_active").increment(1.0);
+            info!(pv = %pv, "Restarted archiving");
+            Ok(())
+        };
+        self.stop_and_finalize_under(pv_name, held.guard(pv_name)?, restarted)
+            .await
     }
 
     /// Resume a paused PV. Only paused or error PVs can be resumed;
     /// calling resume on an already-active PV is a no-op (returns Ok).
     pub async fn resume_pv(&self, pv_name: &str) -> anyhow::Result<()> {
-        let _g = self.lock_op(pv_name).await?;
+        let guard = Arc::new(self.lock_op(pv_name).await?);
+        self.resume_pv_under(pv_name, guard).await
+    }
 
+    /// [`Self::resume_pv`] for a PV whose op lock `held` holds.
+    pub async fn resume_pv_held(&self, held: &PvOpsHeld, pv_name: &str) -> anyhow::Result<()> {
+        self.resume_pv_under(pv_name, held.guard(pv_name)?).await
+    }
+
+    async fn resume_pv_under(
+        &self,
+        pv_name: &str,
+        guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> anyhow::Result<()> {
         let record = self
             .registry
             .get_pv(pv_name)?
@@ -1312,7 +2636,7 @@ impl ChannelManager {
         // Cancel any orphaned task to prevent duplicate subscriptions.
         if let Some((_key, handle)) = self.channels.remove(pv_name) {
             let extra_count = handle.field_tokens.len() as f64;
-            handle.cancel_token.cancel();
+            handle.stop();
             if extra_count > 0.0 {
                 metrics::gauge!("archiver_extra_field_tasks").decrement(extra_count);
             }
@@ -1320,8 +2644,20 @@ impl ChannelManager {
 
         // Start the task first; only mark Active if it succeeds.
         self.start_archiving_internal(&record).await?;
-        self.registry.set_status(pv_name, PvStatus::Active)?;
         metrics::gauge!("archiver_pvs_active").increment(1.0);
+        if let Err(e) = self.registry.set_status(pv_name, PvStatus::Active) {
+            // Else the PV archives while the registry calls it paused.
+            if let Err(stop) = self
+                .stop_and_finalize_under(pv_name, guard, async { Ok(()) })
+                .await
+            {
+                warn!(
+                    pv = pv_name,
+                    "Could not stop a resume the registry refused: {stop}"
+                );
+            }
+            return Err(e);
+        }
         info!(pv = pv_name, "Resumed archiving");
         Ok(())
     }
@@ -1331,7 +2667,7 @@ impl ChannelManager {
     pub async fn stop_pv(&self, pv_name: &str) -> anyhow::Result<()> {
         let registry = self.registry.clone();
         let pv = pv_name.to_string();
-        self.stop_and_finalize(pv_name, move || {
+        self.stop_and_finalize(pv_name, async move {
             registry.set_status(&pv, PvStatus::Inactive)?;
             info!(pv = %pv, "Stopped archiving (inactive)");
             Ok(())
@@ -1341,23 +2677,36 @@ impl ChannelManager {
 
     /// Remove a PV from archiving entirely.
     pub async fn destroy_pv(&self, pv_name: &str) -> anyhow::Result<()> {
-        let registry = self.registry.clone();
-        let counters = self.counters.clone();
-        let pv = pv_name.to_string();
         // Don't remove the op_locks entry here: a concurrent caller may have
         // already taken a clone of this Arc and be queued on it; removing
         // would let a fresh caller obtain a new mutex and the queued one
         // would race them. The map is bounded by the lifetime universe of
         // PV names, which is acceptable.
-        self.stop_and_finalize(pv_name, move || {
+        self.stop_and_finalize(pv_name, self.destroyed(pv_name))
+            .await
+    }
+
+    /// [`Self::destroy_pv`] for a PV whose op lock `held` holds.
+    pub async fn destroy_pv_held(&self, held: &PvOpsHeld, pv_name: &str) -> anyhow::Result<()> {
+        self.stop_and_finalize_under(pv_name, held.guard(pv_name)?, self.destroyed(pv_name))
+            .await
+    }
+
+    fn destroyed(
+        &self,
+        pv_name: &str,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+        let registry = self.registry.clone();
+        let counters = self.counters.clone();
+        let pv = pv_name.to_string();
+        async move {
             // The next task under this name is a new PV: its high-water
             // and statistics must not carry over.
             counters.remove(&pv);
             registry.remove_pv(&pv)?;
             info!(pv = %pv, "Destroyed archiving channel");
             Ok(())
-        })
-        .await
+        }
     }
 
     /// List all currently archived PV names (from registry).
@@ -1383,28 +2732,23 @@ impl ChannelManager {
 
     /// Get connection info for a PV.
     pub fn get_connection_info(&self, pv: &str) -> Option<ConnectionInfo> {
-        self.channels.get(pv).map(|h| {
-            h.conn_info
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        })
+        self.channels.get(pv).map(|h| h.link.info())
     }
 
-    /// Get PV names that have never received any event (connected_since == None).
+    /// The PVs that have never connected: those archived with no event
+    /// yet, and those whose archive request has not connected (Java's
+    /// never-connected report lists its archive workflow requests).
     pub fn get_never_connected_pvs(&self) -> Vec<String> {
-        self.channels
+        let mut pvs: Vec<String> = self
+            .channels
             .iter()
-            .filter(|entry| {
-                let ci = entry
-                    .value()
-                    .conn_info
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                ci.connected_since.is_none()
-            })
+            .filter(|entry| entry.value().link.info().connected_since.is_none())
             .map(|entry| entry.key().clone())
-            .collect()
+            .chain(self.pending_archives.iter().map(|e| e.key().clone()))
+            .collect();
+        pvs.sort();
+        pvs.dedup();
+        pvs
     }
 
     /// The live counters of one PV: any PV this process has started
@@ -1415,15 +2759,19 @@ impl ChannelManager {
         self.counters.get(pv_name).map(|c| c.value().clone())
     }
 
-    /// Snapshot the counters of every PV this process has started,
-    /// paused included: Java keeps a stopped channel in the engine's
-    /// channel list, so the drop and event-rate reports still cover it.
-    /// Returns `(pv_name, PvCountersSnapshot)` so callers don't have to
-    /// handle Arc.
+    /// Snapshot the counters of every PV with a running channel: Java's
+    /// engine reports walk its channel list, which a pause leaves
+    /// (`ArchiveEngine.pauseArchivingPV`). Returns
+    /// `(pv_name, PvCountersSnapshot)` so callers don't have to handle Arc.
     pub fn all_pv_counters(&self) -> Vec<(String, PvCountersSnapshot)> {
-        self.counters
+        self.channels
             .iter()
-            .map(|e| (e.key().clone(), PvCountersSnapshot::from(&**e.value())))
+            .map(|e| {
+                (
+                    e.key().clone(),
+                    PvCountersSnapshot::from(&*e.value().counters),
+                )
+            })
             .collect()
     }
 
@@ -1490,14 +2838,7 @@ impl ChannelManager {
     pub fn get_currently_disconnected_pvs(&self) -> Vec<String> {
         self.channels
             .iter()
-            .filter(|entry| {
-                let ci = entry
-                    .value()
-                    .conn_info
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                !ci.is_connected
-            })
+            .filter(|entry| !entry.value().link.info().is_connected)
             .map(|entry| entry.key().clone())
             .collect()
     }
@@ -1631,44 +2972,29 @@ fn pva_handle_event(
     dbr_type: ArchDbType,
     tx: &mpsc::Sender<PvSample>,
     slot: &OverflowSlot,
-    conn_info: &Mutex<ConnectionInfo>,
+    link: &Link,
     counters: &Arc<PvCounters>,
     extras: &ExtraFieldsCache,
     extras_paths: &[(String, &'static str)],
     drift_secs: u64,
 ) {
     let now = SystemTime::now();
-    let first_after_connect = {
-        let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-        let first = ci.last_event_time.is_none();
-        if ci.connected_since.is_none() {
-            ci.connected_since = Some(now);
-        }
-        ci.is_connected = true;
-        ci.last_event_time = Some(now);
-        ci.state = PvConnectionState::Connected;
-        first
-    };
-    if first_after_connect {
-        counters
-            .first_event_unix_secs
-            .compare_exchange(0, unix_secs(now), Ordering::Relaxed, Ordering::Relaxed)
-            .ok();
-    }
-    counters.events_received.fetch_add(1, Ordering::Relaxed);
-
     let Some(value) = pv_field_scalar_to_archiver(field, canonical_desc) else {
         counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
         debug!(pv = pv_name, "PVA event has no archiver mapping; dropping");
         return;
     };
+    if !of_archived_type(&value, dbr_type, pv_name, counters) {
+        return;
+    }
+    let first = link.sample(now);
 
-    let ts = pv_field_extract_timestamp(field);
-    if !accept_ioc_timestamp(ts, now, drift_secs, first_after_connect) {
-        counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+    let reading = Reading::from_pva(value, field);
+    if !accept_ioc_timestamp(reading.timestamp, now, drift_secs, first) {
+        counters.timestamp_dropped(reading.timestamp);
         debug!(
             pv = pv_name,
-            ?ts,
+            ts = ?reading.timestamp,
             "Dropping PVA sample with out-of-window timestamp"
         );
         return;
@@ -1683,32 +3009,63 @@ fn pva_handle_event(
             extras.insert(field_name.clone(), scalar_value_to_string(s));
         }
     }
-    let mut sample = ArchiverSample::new(ts, value);
-    attach_extras(extras, &mut sample);
-    let pv_sample = PvSample::new(
-        pv_name.to_string(),
-        dbr_type,
-        sample,
-        Some(elem_count),
-        Some(counters.clone()),
-    );
-    // This runs on the epics-rs reactor task and cannot wait for
-    // queue space. A sample the queue will not take is parked for
-    // `drain_overflow_slot`; only the parked sample it replaces is
-    // lost. A closed channel means the write pool is gone (shutdown).
-    match slot.offer(tx, pv_sample) {
-        Offered::Kept => {}
+    let update = Update {
+        sample: reading.into_sample(extras),
+        element_count: elem_count,
+    };
+    link.admit(update, first, |update| {
+        let _ = offer_update(update, pv_name, dbr_type, tx, slot, counters);
+    });
+}
+
+/// Whether `value` is of the type `pv` is archived as. Java drops a
+/// value of another type before the event counts as heard
+/// (EPICS_V3_PV.fireDroppedSampleTypeChange), and `encode_sample`
+/// refuses one; the operator must changeTypeForPV to accept it.
+fn of_archived_type(
+    value: &ArchiverValue,
+    dbr_type: ArchDbType,
+    pv: &str,
+    counters: &PvCounters,
+) -> bool {
+    let observed = value.db_type();
+    if observed == dbr_type {
+        return true;
+    }
+    counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
+    counters
+        .latest_observed_dbr
+        .store(observed as i32, Ordering::Relaxed);
+    debug!(pv, archived = ?dbr_type, ?observed, "Dropping type-changed sample");
+    false
+}
+
+/// Offer an update to the write queue through the PV's [`OverflowSlot`],
+/// without waiting; only the parked sample it replaces is lost. A closed
+/// channel means the write pool is gone (shutdown).
+fn offer_update(
+    update: Admitted,
+    pv_name: &str,
+    dbr_type: ArchDbType,
+    tx: &mpsc::Sender<PvSample>,
+    slot: &OverflowSlot,
+    counters: &Arc<PvCounters>,
+) -> Result<(), WriteQueueClosed> {
+    match slot.offer(tx, update.into_pv_sample(pv_name, dbr_type, counters)) {
+        Offered::Kept => Ok(()),
         Offered::Replaced => {
             counters
                 .buffer_overflow_drops
                 .fetch_add(1, Ordering::Relaxed);
             debug!(
                 pv = pv_name,
-                "write channel full; older parked PVA sample dropped"
+                "write channel full; older parked sample dropped"
             );
+            Ok(())
         }
         Offered::Closed => {
-            debug!(pv = pv_name, "write channel closed; PVA sample dropped");
+            debug!(pv = pv_name, "write channel closed; sample dropped");
+            Err(WriteQueueClosed)
         }
     }
 }
@@ -1732,7 +3089,7 @@ async fn monitor_loop_pva(
     tx: mpsc::Sender<PvSample>,
     slot: Arc<OverflowSlot>,
     cancel_token: CancellationToken,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     counters: Arc<PvCounters>,
     server_ioc_drift_secs: u64,
     archive_fields: Vec<String>,
@@ -1804,34 +3161,33 @@ async fn monitor_loop_pva(
             let pv_name_cb = pv_name.clone();
             let tx_cb = tx.clone();
             let slot_cb = slot.clone();
-            let conn_info_cb = conn_info.clone();
+            let link_cb = link.clone();
             let counters_cb = counters.clone();
             let extras_cb = extras.clone();
             let extras_paths_cb = extras_paths.clone();
             let canonical_cb = canonical.clone();
-            // Connection events are masked and Finished ignored: this
-            // path's disconnects come from `pva_state_watchdog`.
             let mask = MonitorEventMask {
-                mask_connected: true,
-                mask_disconnected: true,
+                mask_connected: false,
+                mask_disconnected: false,
             };
-            let cb = move |event: MonitorEvent| {
-                let MonitorEvent::Data { value, .. } = event else {
-                    return;
-                };
-                pva_handle_event(
+            let cb = move |event: MonitorEvent| match event {
+                MonitorEvent::Data { value, .. } => pva_handle_event(
                     &value,
                     &canonical_cb,
                     &pv_name_cb,
                     dbr_type,
                     &tx_cb,
                     &slot_cb,
-                    &conn_info_cb,
+                    &link_cb,
                     &counters_cb,
                     &extras_cb,
                     &extras_paths_cb,
                     drift_secs,
-                );
+                ),
+                MonitorEvent::Connected { .. } => link_cb.up(SystemTime::now()),
+                MonitorEvent::Disconnected | MonitorEvent::Finished => {
+                    link_cb.down(SystemTime::now())
+                }
             };
             tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -1839,6 +3195,7 @@ async fn monitor_loop_pva(
                     return;
                 }
                 res = pva_client.pvmonitor_events(&pv_name, Some(req), mask, cb) => {
+                    link.down(SystemTime::now());
                     match res {
                         Ok(()) => {
                             debug!(pv = pv_name, "PVA pvmonitor_events returned Ok; resubscribing");
@@ -1867,7 +3224,7 @@ async fn monitor_loop_pva(
             let pv_name_cb = pv_name.clone();
             let tx_cb = tx.clone();
             let slot_cb = slot.clone();
-            let conn_info_cb = conn_info.clone();
+            let link_cb = link.clone();
             let counters_cb = counters.clone();
             let extras_cb = extras.clone();
             let extras_paths_cb = extras_paths.clone();
@@ -1879,58 +3236,28 @@ async fn monitor_loop_pva(
                     dbr_type,
                     &tx_cb,
                     &slot_cb,
-                    &conn_info_cb,
+                    &link_cb,
                     &counters_cb,
                     &extras_cb,
                     &extras_paths_cb,
                     drift_secs,
                 );
             };
-            // Connection transitions come from the handle's
-            // `MonitorConnEvent` — the reactor's sanctioned signal,
-            // replacing the watchdog's event-gap approximation on this
-            // path. Mirrors the CA monitor-end block: resetting
-            // `last_event_time` re-arms `first_after_connect` so a
-            // reconnect backfill sample bypasses the drift filter
-            // instead of being dropped. The `was_connected` guard keeps
-            // the counter single-owner against the watchdog, which may
-            // have marked the PV disconnected already.
             // One `Notify` per subscription generation, so a permit
             // left by a generation that failed to subscribe cannot
             // fire into the next one.
             let ended = Arc::new(tokio::sync::Notify::new());
             let end_guard = SubscriptionEnd(ended.clone());
-            let conn_info_ev = conn_info.clone();
-            let counters_ev = counters.clone();
+            let link_ev = link.clone();
             let pv_name_ev = pv_name.clone();
             let on_conn = move |ev: MonitorConnEvent| {
                 // Captured so the guard lives in the reactor task and
                 // drops when the task ends.
                 let _ = &end_guard;
                 match ev {
-                    MonitorConnEvent::Connected { .. } => {
-                        let mut ci = conn_info_ev.lock().unwrap_or_else(|e| e.into_inner());
-                        if ci.connected_since.is_none() {
-                            ci.connected_since = Some(SystemTime::now());
-                        }
-                        ci.is_connected = true;
-                        ci.state = PvConnectionState::Connected;
-                    }
+                    MonitorConnEvent::Connected { .. } => link_ev.up(SystemTime::now()),
                     MonitorConnEvent::Disconnected | MonitorConnEvent::Finished => {
-                        let was_connected = {
-                            let mut ci = conn_info_ev.lock().unwrap_or_else(|e| e.into_inner());
-                            let prev = ci.is_connected;
-                            ci.is_connected = false;
-                            ci.last_event_time = None;
-                            ci.state = PvConnectionState::Disconnected;
-                            prev
-                        };
-                        if was_connected {
-                            counters_ev.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                            counters_ev
-                                .last_disconnect_unix_secs
-                                .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                        }
+                        link_ev.down(SystemTime::now());
                         debug!(pv = pv_name_ev, "PVA monitor connection lost");
                     }
                     _ => {}
@@ -1997,144 +3324,6 @@ impl Drop for SubscriptionEnd {
     }
 }
 
-/// PVA Scan loop: periodic `pvget` instead of streaming monitor.
-/// Mirrors the CA scan_loop's per-tick connection check + sample emit.
-#[allow(clippy::too_many_arguments)]
-async fn scan_loop_pva(
-    pv_name: String,
-    dbr_type: ArchDbType,
-    pva_client: PvaClient,
-    tx: mpsc::Sender<PvSample>,
-    cancel_token: CancellationToken,
-    period_secs: f64,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
-    counters: Arc<PvCounters>,
-    server_ioc_drift_secs: u64,
-    archive_fields: Vec<String>,
-    extras: Arc<ExtraFieldsCache>,
-) {
-    let extras_paths: Vec<(String, &'static str)> = archive_fields
-        .iter()
-        .filter_map(|f| ca_archive_field_to_pva_path(f).map(|p| (f.clone(), p)))
-        .collect();
-    let period = Duration::from_secs_f64(period_secs);
-    let mut interval = tokio::time::interval(period);
-    let drift_secs = server_ioc_drift_secs;
-    // Hard timeout per pvget — at most one tick of slack so a stuck
-    // PVA server can't accumulate pending requests.
-    let pvget_timeout = period.max(Duration::from_secs(5));
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-
-        // pvget_full carries the channel's canonical FieldDesc alongside
-        // the value, so V4GenericBytes encoding can preserve Union /
-        // UnionArray / Variant schemas that `PvField::descriptor()`
-        // would otherwise degrade.
-        let res = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            r = tokio::time::timeout(pvget_timeout, pva_client.pvget_full(&pv_name)) => r,
-        };
-        let (field, canonical) = match res {
-            Ok(Ok(r)) => (r.value, r.introspection),
-            Ok(Err(e)) => {
-                let was_connected = {
-                    let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                    let prev = ci.is_connected;
-                    ci.is_connected = false;
-                    ci.last_event_time = None;
-                    ci.state = match ci.state {
-                        PvConnectionState::Connected => PvConnectionState::Disconnected,
-                        PvConnectionState::Disconnected => PvConnectionState::Disconnected,
-                        _ => PvConnectionState::Connecting,
-                    };
-                    prev
-                };
-                if was_connected {
-                    counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                    counters
-                        .last_disconnect_unix_secs
-                        .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                }
-                counters
-                    .transient_error_count
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(pv = pv_name, "PVA scan pvget failed: {e}");
-                continue;
-            }
-            Err(_) => {
-                counters
-                    .transient_error_count
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(pv = pv_name, "PVA scan pvget timed out");
-                continue;
-            }
-        };
-
-        let now = SystemTime::now();
-        let first_after_connect = {
-            let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-            let first = ci.last_event_time.is_none();
-            if ci.connected_since.is_none() {
-                ci.connected_since = Some(now);
-            }
-            ci.is_connected = true;
-            ci.last_event_time = Some(now);
-            ci.state = PvConnectionState::Connected;
-            first
-        };
-        counters.events_received.fetch_add(1, Ordering::Relaxed);
-        if first_after_connect {
-            counters
-                .first_event_unix_secs
-                .compare_exchange(0, unix_secs(now), Ordering::Relaxed, Ordering::Relaxed)
-                .ok();
-        }
-
-        let Some(value) = pv_field_scalar_to_archiver(&field, &canonical) else {
-            counters.type_change_drops.fetch_add(1, Ordering::Relaxed);
-            debug!(
-                pv = pv_name,
-                "PVA scan value has no archiver mapping; dropping"
-            );
-            continue;
-        };
-        // Scan mode: timestamp the sample at receive time (no IOC
-        // timestamp available reliably for periodic pvget, mirroring
-        // CA scan_loop's `now` policy).
-        let _ = drift_secs; // referenced for symmetry; not used here
-        let elem_count = match pv_field_element_count(&field) {
-            0 => 1,
-            n => n,
-        };
-        // Refresh extras from this scan's pvget result (the pvget
-        // returns the full NTScalar so all sub-fields are available
-        // for free — no extra channel spawn needed).
-        refresh_nt_enum_extras(&field, &extras);
-        for (field_name, path) in &extras_paths {
-            if let Some(PvField::Scalar(s)) = pv_field_walk_path(&field, path) {
-                extras.insert(field_name.clone(), scalar_value_to_string(s));
-            }
-        }
-        let mut sample = ArchiverSample::new(now, value);
-        attach_extras(&extras, &mut sample);
-        let pv_sample = PvSample::new(
-            pv_name.clone(),
-            dbr_type,
-            sample,
-            Some(elem_count),
-            Some(counters.clone()),
-        );
-        if send_with_backpressure(&tx, pv_sample).await.is_err() {
-            // Channel closed (write_loop down). Cooperative shutdown.
-            return;
-        }
-    }
-}
-
 /// Periodic refresh task for PVA-acquired PVs: re-fetches DBR_CTRL-
 /// equivalent metadata (`display.units`, `display.precision`) every
 /// few minutes and persists when changed. PVA's monitor callback API
@@ -2154,7 +3343,7 @@ async fn pva_metadata_refresh_loop(
     // for its `metaFieldsRefresh` cron.
     const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
     const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-    let mut tick = tokio::time::interval(REFRESH_INTERVAL);
+    let mut tick = Ticker::new(REFRESH_INTERVAL);
     // Skip the immediate first tick — initial pvget already populated
     // PREC/EGU at archive_pv time.
     tick.tick().await;
@@ -2213,72 +3402,6 @@ async fn pva_metadata_refresh_loop(
     }
 }
 
-/// State watchdog for PVA-acquired PVs: a dedicated task that flips
-/// `conn_info.state` to `Disconnected` when no event has arrived
-/// within `STALE_THRESHOLD`. PVA's callback API doesn't surface
-/// explicit channel-state changes — we approximate by treating a
-/// long event gap as a disconnect. Trade-off: a genuinely silent PV
-/// (alarm-only, low-rate scan) appears disconnected. Operators can
-/// raise the threshold by env var if their PV cadence is slower.
-async fn pva_state_watchdog(
-    pv_name: String,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
-    counters: Arc<PvCounters>,
-    cancel_token: CancellationToken,
-    sample_mode: SampleMode,
-) {
-    const POLL_INTERVAL: Duration = Duration::from_secs(5);
-    // Threshold scales with the expected event cadence so a slow Scan
-    // PV (period=300 s) doesn't flap on every tick. For Monitor mode
-    // the floor is 60 s — most production PVs change at least that
-    // often. Operators who archive truly silent PVs (alarm-only) will
-    // see stale disconnected status; that's a known limitation.
-    let stale_threshold = match sample_mode {
-        SampleMode::Monitor => Duration::from_secs(60),
-        SampleMode::Scan { period_secs } => Duration::from_secs_f64((period_secs * 3.0).max(60.0)),
-    };
-    let mut interval = tokio::time::interval(POLL_INTERVAL);
-    interval.tick().await;
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-        let stale_now = {
-            let ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-            if !ci.is_connected {
-                continue;
-            }
-            match ci.last_event_time {
-                Some(t) => SystemTime::now()
-                    .duration_since(t)
-                    .map(|d| d > stale_threshold)
-                    .unwrap_or(false),
-                None => false,
-            }
-        };
-        if stale_now {
-            let was_connected = {
-                let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                let prev = ci.is_connected;
-                ci.is_connected = false;
-                ci.state = PvConnectionState::Disconnected;
-                prev
-            };
-            if was_connected {
-                counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .last_disconnect_unix_secs
-                    .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                debug!(
-                    pv = pv_name,
-                    "PVA watchdog: marking disconnected after stale heartbeat"
-                );
-            }
-        }
-    }
-}
-
 /// Monitor loop: subscribe to a channel and forward values.
 #[allow(clippy::too_many_arguments)]
 async fn monitor_loop(
@@ -2287,8 +3410,9 @@ async fn monitor_loop(
     element_count: i32,
     channel: CaChannel,
     tx: mpsc::Sender<PvSample>,
+    slot: Arc<OverflowSlot>,
     cancel_token: CancellationToken,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
+    link: Arc<Link>,
     registry: Arc<PvRegistry>,
     extras: Arc<ExtraFieldsCache>,
     counters: Arc<PvCounters>,
@@ -2300,32 +3424,7 @@ async fn monitor_loop(
             _ = cancel_token.cancelled() => return,
             result = channel.wait_connected(CA_RECONNECT_TIMEOUT) => {
                 if result.is_err() {
-                    let was_connected = {
-                        let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                        let prev_connected = ci.is_connected;
-                        ci.is_connected = false;
-                        ci.last_event_time = None;
-                        // Connecting if we've never seen a connect, otherwise
-                        // demote from Connected to Disconnected on a real loss.
-                        ci.state = match ci.state {
-                            PvConnectionState::Connected => PvConnectionState::Disconnected,
-                            PvConnectionState::Disconnected => PvConnectionState::Disconnected,
-                            _ => PvConnectionState::Connecting,
-                        };
-                        prev_connected
-                    };
-                    // A search-failure timeout that demotes us out of
-                    // Connected counts as a fresh disconnect — without
-                    // this, only the post-monitor `break` path bumps the
-                    // counters and a flapping PV silently under-reports
-                    // its drops while subsequent `attach_cnx_lost_headers`
-                    // calls carry a stale `cnxlostepsecs`.
-                    if was_connected {
-                        counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                        counters
-                            .last_disconnect_unix_secs
-                            .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-                    }
+                    link.down(SystemTime::now());
                     // Subscribe BEFORE re-checking the current state. If we
                     // subscribed after a state check, a Connected event
                     // firing in between would be lost forever, leaving this
@@ -2372,6 +3471,8 @@ async fn monitor_loop(
             }
         }
 
+        link.up(SystemTime::now());
+
         // Refresh DBR_CTRL metadata once per (re)connect so the registry's
         // PREC/EGU stay in sync with the IOC. Fire-and-forget so a slow
         // CA stack can't gate `subscribe()` (and therefore the first
@@ -2394,7 +3495,7 @@ async fn monitor_loop(
         }
 
         // Subscribe.
-        let mut monitor = match channel.subscribe().await {
+        let mut monitor = match channel.subscribe_with_mask(0.0, ARCHIVE_EVENTS).await {
             Ok(m) => m,
             Err(e) => {
                 counters
@@ -2418,6 +3519,10 @@ async fn monitor_loop(
                     match result {
                         Some(Ok(snapshot)) => {
                             let now = SystemTime::now();
+                            let reading = Reading::from_ca(dbr_type, &snapshot);
+                            if !of_archived_type(&reading.value, dbr_type, &pv_name, &counters) {
+                                continue;
+                            }
                             // Java parity (11e554d0): use the IOC-reported
                             // timestamp, not receive-time, so latency
                             // doesn't smear sample times. The first
@@ -2425,90 +3530,59 @@ async fn monitor_loop(
                             // drift window (reconnect backfill); the 1991
                             // floor and the future bound apply to every
                             // sample — see `accept_ioc_timestamp`.
-                            let first_after_connect = {
-                                let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                                let first = ci.last_event_time.is_none();
-                                if ci.connected_since.is_none() {
-                                    ci.connected_since = Some(now);
-                                }
-                                ci.is_connected = true;
-                                ci.last_event_time = Some(now);
-                                ci.state = PvConnectionState::Connected;
-                                first
-                            };
+                            let first = link.sample(now);
                             if !accept_ioc_timestamp(
-                                snapshot.timestamp.into(),
+                                reading.timestamp,
                                 now,
                                 server_ioc_drift_secs,
-                                first_after_connect,
+                                first,
                             ) {
-                                counters.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+                                counters.timestamp_dropped(reading.timestamp);
                                 debug!(
                                     pv = pv_name,
-                                    ?snapshot.timestamp,
+                                    ts = ?reading.timestamp,
                                     "Dropping sample with out-of-window IOC timestamp"
                                 );
                                 continue;
                             }
-                            counters.events_received.fetch_add(1, Ordering::Relaxed);
-                            // CAS the first-event timestamp once. 0 sentinel
-                            // means "no event yet"; replace with now.
-                            let now_secs = unix_secs(now);
-                            let _ = counters.first_event_unix_secs.compare_exchange(
-                                0,
-                                now_secs,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                            let archiver_val =
-                                epics_value_to_archiver(dbr_type, &snapshot.value);
-                            let mut sample =
-                                ArchiverSample::new(snapshot.timestamp.into(), archiver_val);
-                            attach_extras(&extras, &mut sample);
-                            if first_after_connect {
-                                let lost_secs = counters
-                                    .last_disconnect_unix_secs
-                                    .load(Ordering::Relaxed);
-                                attach_cnx_lost_headers(&mut sample, lost_secs, now_secs);
-                            }
-                            let pv_sample = PvSample::new(
-                                pv_name.clone(),
-                                dbr_type,
-                                sample,
-                                Some(element_count),
-                                Some(counters.clone()),
-                            );
-                            if send_with_backpressure(&tx, pv_sample).await.is_err() {
-                                return; // Write loop shut down
+                            let update = Update {
+                                sample: reading.into_sample(&extras),
+                                element_count,
+                            };
+                            let offered = link.admit(update, first, |update| {
+                                offer_update(update, &pv_name, dbr_type, &tx, &slot, &counters)
+                            });
+                            if let Some(Err(WriteQueueClosed)) = offered {
+                                return;
                             }
                         }
+                        Some(Err(CaError::Disconnected)) | None => break,
                         Some(Err(e)) => {
                             counters.transient_error_count.fetch_add(1, Ordering::Relaxed);
                             warn!(pv = pv_name, "Monitor error: {e}");
                         }
-                        None => break, // Monitor ended, reconnect
                     }
                 }
             }
         }
 
-        // Monitor ended (disconnect) — loop back to reconnect. Reset
-        // `last_event_time` so the first sample after reconnect is
-        // treated as `first_after_connect` and bypasses the drift
-        // filter; without this, an IOC that comes back with a
-        // legitimate backfill timestamp older than the 30 min window
-        // would be silently dropped.
-        {
-            let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-            ci.is_connected = false;
-            ci.last_event_time = None;
-            ci.state = PvConnectionState::Disconnected;
-        }
-        counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-        counters
-            .last_disconnect_unix_secs
-            .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
+        // The circuit is gone. epics-ca-rs would restore this
+        // subscription by itself; it is dropped instead so the next
+        // connection is waited for, refreshes the metadata and subscribes
+        // again like the first one.
+        drop(monitor);
+        link.down(SystemTime::now());
         debug!(pv = pv_name, "Monitor ended, waiting for reconnection");
+    }
+}
+
+/// The next scan tick, or never for a monitored PV.
+async fn scan_tick(ticks: &mut Option<tokio::time::Interval>) {
+    match ticks {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -2527,31 +3601,89 @@ fn unix_secs(t: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-/// Send a sample, applying backpressure when the bounded channel is
-/// full. Tries non-blocking first; on a full channel it falls back to
-/// a blocking `send().await`, so the producer stalls until the writer
-/// drains space — the sample is delivered, NOT dropped.
-///
-/// The saturation event is surfaced as
-/// `archiver_write_channel_backpressure_stalls_total` so operators can
-/// see the writer falling behind. It MUST NOT touch
-/// `buffer_overflow_drops`: that counter means *dropped* samples, and
-/// counting a delivered-after-stall sample as a drop was a dual
-/// meaning that inflated the dropped-events report with samples that
-/// were never lost.
-async fn send_with_backpressure(
-    tx: &mpsc::Sender<PvSample>,
-    pv_sample: PvSample,
-) -> Result<(), WriteQueueClosed> {
-    match tx.try_send(pv_sample) {
-        Ok(()) => Ok(()),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(pv_sample)) => {
-            metrics::counter!("archiver_write_channel_backpressure_stalls_total").increment(1);
-            // Backpressure: await until the writer drains space. The
-            // sample is delivered, not dropped — so no drop counter.
-            tx.send(pv_sample).await.map_err(|_| WriteQueueClosed)
+/// The period of a producer loop: the first tick at once, then each
+/// period start that comes after the loop asks for it. A period that
+/// began while the loop was busy (a slow read, a wait for the IOC to come
+/// back) is skipped, not caught up.
+struct Ticker {
+    interval: tokio::time::Interval,
+    started: bool,
+}
+
+impl Ticker {
+    fn new(period: Duration) -> Self {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            interval,
+            started: false,
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(WriteQueueClosed),
+    }
+
+    async fn tick(&mut self) {
+        let asked = tokio::time::Instant::now();
+        let due = self.interval.tick().await;
+        let first = !std::mem::replace(&mut self.started, true);
+        if due < asked && !first {
+            self.interval.tick().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_archive_tests {
+    use super::*;
+
+    /// Of an abort and a shelving at a shutdown, the first wins and the
+    /// other fails, so the abort is answered done only if it ends the
+    /// request.
+    #[test]
+    fn an_abort_and_a_shelving_exclude_each_other() {
+        let aborted_first = PendingArchive::new();
+        assert!(aborted_first.abort());
+        assert!(!aborted_first.shelve());
+
+        let shelved_first = PendingArchive::new();
+        assert!(shelved_first.shelve());
+        assert!(!shelved_first.abort());
+        assert!(!shelved_first.aborted.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod ticker_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    const PERIOD: Duration = Duration::from_millis(100);
+
+    /// When each of the ticks asked for after the sleeps in `busy`
+    /// resolves, in periods since the start.
+    async fn ticks_after(busy: &[u64]) -> Vec<u64> {
+        let start = Instant::now();
+        let mut ticker = Ticker::new(PERIOD);
+        let mut at = Vec::new();
+        for ms in busy {
+            tokio::time::sleep(Duration::from_millis(*ms)).await;
+            ticker.tick().await;
+            at.push((start.elapsed().as_millis() / PERIOD.as_millis()) as u64);
+        }
+        at
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_tick_is_at_once_and_the_rest_on_the_period() {
+        assert_eq!(ticks_after(&[0, 10, 10, 10]).await, [0, 1, 2, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_period_that_began_while_busy_is_skipped() {
+        assert_eq!(ticks_after(&[0, 150]).await, [0, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periods_missed_while_busy_are_not_caught_up() {
+        assert_eq!(ticks_after(&[0, 1050, 0, 0]).await, [0, 11, 12, 13]);
     }
 }
 
@@ -2559,19 +3691,30 @@ async fn send_with_backpressure(
 /// producer, which has nothing left to deliver to.
 struct WriteQueueClosed;
 
-/// The newest PVA sample the write queue would not take. The PVA
-/// monitor callback runs on the pvAccess reactor task and cannot wait
-/// for queue space the way the CA producer does, so it parks the
-/// sample here and [`drain_overflow_slot`] delivers it once the queue
-/// drains; a newer sample replaces the parked one, and the replaced
-/// sample is the one lost to overflow. This is the CA client's own
+/// The newest sample of a PV the write queue would not take. A producer
+/// never waits for queue space: the PVA callback runs on the pvAccess
+/// reactor task, and a CA producer that waited would read its channel's
+/// disconnect only once the queue drained, too late to time the loss and
+/// after the updates it then drops to subscribe again (Java's channel
+/// does not wait on its buffer either). So it parks the sample here and
+/// [`drain_overflow_slot`] delivers it once the queue drains; a newer
+/// sample replaces the parked one, and the replaced sample is the one
+/// lost to overflow. This is the CA client's own
 /// overflow rule (`CoalesceSlot`, after `dbEvent.c`'s replace-last):
 /// a PV that changes once during a write stall still has its new
 /// value archived, instead of the change being lost until the next
 /// one.
 struct OverflowSlot {
-    parked: std::sync::Mutex<Option<PvSample>>,
+    state: std::sync::Mutex<Slot>,
     ready: tokio::sync::Notify,
+}
+
+enum Slot {
+    Empty,
+    Parked(PvSample),
+    /// The drain holds a sample it took and has not queued yet: later
+    /// samples park behind it, and the newest of them is here.
+    Delivering(Option<PvSample>),
 }
 
 /// What [`OverflowSlot::offer`] did with a sample.
@@ -2587,24 +3730,37 @@ enum Offered {
 impl OverflowSlot {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            parked: std::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(Slot::Empty),
             ready: tokio::sync::Notify::new(),
         })
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Queue `sample`, or park it when the queue is full. While a
-    /// sample is parked, later samples go through the slot too, so
-    /// delivery stays in timestamp order.
+    /// sample is parked or being delivered, later samples go through
+    /// the slot too, so delivery stays in timestamp order.
     fn offer(&self, tx: &mpsc::Sender<PvSample>, sample: PvSample) -> Offered {
-        let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
-        if parked.is_some() {
-            *parked = Some(sample);
-            return Offered::Replaced;
+        let mut state = self.lock();
+        match &mut *state {
+            Slot::Parked(parked) => {
+                *parked = sample;
+                return Offered::Replaced;
+            }
+            Slot::Delivering(parked) => {
+                return match parked.replace(sample) {
+                    Some(_) => Offered::Replaced,
+                    None => Offered::Kept,
+                };
+            }
+            Slot::Empty => {}
         }
         match tx.try_send(sample) {
             Ok(()) => Offered::Kept,
             Err(tokio::sync::mpsc::error::TrySendError::Full(sample)) => {
-                *parked = Some(sample);
+                *state = Slot::Parked(sample);
                 self.ready.notify_one();
                 Offered::Kept
             }
@@ -2612,34 +3768,153 @@ impl OverflowSlot {
         }
     }
 
+    /// The next parked sample for the drain to queue, the slot
+    /// delivering until the drain asks again; `None`, the slot empty
+    /// again, when nothing is parked.
     fn take(&self) -> Option<PvSample> {
-        self.parked.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let mut state = self.lock();
+        match std::mem::replace(&mut *state, Slot::Empty) {
+            Slot::Parked(sample) | Slot::Delivering(Some(sample)) => {
+                *state = Slot::Delivering(None);
+                Some(sample)
+            }
+            Slot::Empty | Slot::Delivering(None) => None,
+        }
     }
 }
 
-/// Deliver parked samples with backpressure, as the CA producer does
-/// for its own. Ends when the write pool is gone or, after a final
+/// Queue every parked sample, waiting for space, until the slot is
+/// empty; when the write pool is gone, empty the slot so later offers
+/// see it closed.
+async fn deliver_parked(
+    slot: &OverflowSlot,
+    tx: &mpsc::Sender<PvSample>,
+) -> Result<(), WriteQueueClosed> {
+    while let Some(sample) = slot.take() {
+        if tx.send(sample).await.is_err() {
+            while slot.take().is_some() {}
+            return Err(WriteQueueClosed);
+        }
+    }
+    Ok(())
+}
+
+/// Deliver parked samples, waiting for queue space, and on each of `scan_ticks` call `release_due` to offer a
+/// scanned PV's held update; both in this task, so no offer comes after
+/// the final pass. Ends when the write pool is gone or, after a final
 /// pass over the slot, on cancel.
 async fn drain_overflow_slot(
     slot: Arc<OverflowSlot>,
     tx: mpsc::Sender<PvSample>,
     cancel: CancellationToken,
+    mut scan_ticks: Option<tokio::time::Interval>,
+    release_due: impl Fn(),
 ) {
     loop {
-        while let Some(sample) = slot.take() {
-            if tx.send(sample).await.is_err() {
-                return;
-            }
+        if deliver_parked(&slot, &tx).await.is_err() {
+            return;
         }
         tokio::select! {
             _ = cancel.cancelled() => {
-                if let Some(sample) = slot.take() {
-                    let _ = tx.send(sample).await;
-                }
+                let _ = deliver_parked(&slot, &tx).await;
                 return;
             }
             _ = slot.ready.notified() => {}
+            _ = scan_tick(&mut scan_ticks) => release_due(),
         }
+    }
+}
+
+#[cfg(test)]
+mod ca_producer_tests {
+    use super::*;
+    use epics_rs::base::server::pv::ProcessVariable;
+    use epics_rs::ca::server::CaServer;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    fn loopback_env() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for (name, value) in [
+                ("EPICS_CA_ADDR_LIST", "127.0.0.1"),
+                ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+                ("EPICS_CA_NAME_SERVERS", ""),
+                ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+                ("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1"),
+                ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+            ] {
+                // SAFETY: set once, before anything here reads the
+                // environment.
+                unsafe { std::env::set_var(name, value) };
+            }
+        });
+    }
+
+    /// A CA producer whose write queue is full still sees its channel's
+    /// loss when it happens: it parks its updates instead of waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_write_queue_does_not_hold_back_a_loss() {
+        const PV: &str = "CA:PRODUCER:FULL";
+        loopback_env();
+        let server = CaServer::builder().port(0).build().await.unwrap();
+        let port = server.udp_port();
+        let db = server.database().clone();
+        let server_task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        db.add_simple_pv(ProcessVariable::new(PV, EpicsValue::Double(1.0)))
+            .unwrap();
+        let client = CaClient::new().await.unwrap();
+        client.set_address_list(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+
+        let (tx, _queue) = mpsc::channel(1);
+        let filler = ArchiverSample::new(SystemTime::now(), ArchiverValue::ScalarDouble(0.0));
+        let filler = PvSample::new(
+            "FILLER".into(),
+            ArchDbType::ScalarDouble,
+            filler,
+            None,
+            None,
+        );
+        tx.try_send(filler).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(PvRegistry::open(&dir.path().join("registry.db")).unwrap());
+        let counters = Arc::new(PvCounters::default());
+        let link = Arc::new(Link::new(counters.clone(), None));
+        let cancel = CancellationToken::new();
+        let producer = tokio::spawn(monitor_loop(
+            PV.to_string(),
+            ArchDbType::ScalarDouble,
+            1,
+            client.create_channel(PV),
+            tx,
+            OverflowSlot::new(),
+            cancel.clone(),
+            link,
+            registry,
+            Arc::new(DashMap::new()),
+            counters.clone(),
+            30 * 60,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while counters.events_received.load(Ordering::Relaxed) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "no update came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        db.remove_simple_pv(PV).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while counters.disconnect_count.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the loss waited for the queue"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        cancel.cancel();
+        producer.await.unwrap();
+        server_task.abort();
     }
 }
 
@@ -2665,18 +3940,19 @@ mod overflow_slot_tests {
         tx: mpsc::Sender<PvSample>,
         slot: Arc<OverflowSlot>,
         counters: Arc<PvCounters>,
-        conn: Mutex<ConnectionInfo>,
+        link: Link,
         extras: ExtraFieldsCache,
         now: i64,
     }
 
     impl Producer {
         fn new(tx: mpsc::Sender<PvSample>) -> Self {
+            let counters = Arc::new(PvCounters::default());
             Self {
                 tx,
                 slot: OverflowSlot::new(),
-                counters: Arc::new(PvCounters::default()),
-                conn: Mutex::new(ConnectionInfo::default()),
+                link: Link::new(counters.clone(), None),
+                counters,
                 extras: ExtraFieldsCache::new(),
                 now: unix_secs(SystemTime::now()),
             }
@@ -2684,7 +3960,10 @@ mod overflow_slot_tests {
 
         /// One monitor event carrying `v`, `age` seconds old.
         fn event(&self, v: f64, age: i64) {
-            let field = nt_double(v, self.now - age);
+            self.send(nt_double(v, self.now - age));
+        }
+
+        fn send(&self, field: PvField) {
             pva_handle_event(
                 &field,
                 &field.descriptor(),
@@ -2692,7 +3971,7 @@ mod overflow_slot_tests {
                 ArchDbType::ScalarDouble,
                 &self.tx,
                 &self.slot,
-                &self.conn,
+                &self.link,
                 &self.counters,
                 &self.extras,
                 &[],
@@ -2720,7 +3999,13 @@ mod overflow_slot_tests {
         assert_eq!(p.counters.events_received.load(Ordering::Relaxed), 3);
 
         let cancel = CancellationToken::new();
-        let drainer = tokio::spawn(drain_overflow_slot(p.slot.clone(), tx, cancel.clone()));
+        let drainer = tokio::spawn(drain_overflow_slot(
+            p.slot.clone(),
+            tx,
+            cancel.clone(),
+            None,
+            || {},
+        ));
         assert_eq!(
             value(rx.recv().await.unwrap()),
             ArchiverValue::ScalarDouble(1.0)
@@ -2732,6 +4017,41 @@ mod overflow_slot_tests {
         cancel.cancel();
         drainer.await.unwrap();
         assert_eq!(p.overflow_drops(), 1);
+    }
+
+    /// An event of another type than the archived one is dropped before
+    /// it counts as heard, and the next event is still the first since
+    /// the connect (Java drops it in EPICS_V3_PV, ahead of
+    /// ArchiveChannel.addValueToBuffer).
+    #[tokio::test]
+    async fn an_event_of_another_type_is_dropped_before_it_is_heard() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let p = Producer::new(tx);
+        let mut ts = PvStructure::new("time_t");
+        ts.fields.push((
+            "secondsPastEpoch".into(),
+            PvField::Scalar(ScalarValue::Long(p.now)),
+        ));
+        let mut nt = PvStructure::new("epics:nt/NTScalar:1.0");
+        nt.fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Int(7))));
+        nt.fields.push(("timeStamp".into(), PvField::Structure(ts)));
+        p.send(PvField::Structure(nt));
+
+        assert!(rx.try_recv().is_err());
+        let c = PvCountersSnapshot::from(&*p.counters);
+        assert_eq!(
+            (c.type_change_drops, c.latest_observed_dbr),
+            (1, Some(ArchDbType::ScalarInt as i32))
+        );
+        assert_eq!((c.events_received, c.last_event_unix_secs), (0, None));
+        assert_eq!(p.link.info().last_event_time, None);
+
+        // Older than the drift window: kept only as the first event.
+        p.event(1.0, 3600);
+        assert!(rx.recv().await.is_some());
+        assert_eq!(p.counters.timestamp_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(p.counters.events_received.load(Ordering::Relaxed), 1);
     }
 
     /// A sample that arrives while an older one is parked must not
@@ -2751,13 +4071,47 @@ mod overflow_slot_tests {
         assert_eq!(p.overflow_drops(), 1);
 
         let cancel = CancellationToken::new();
-        let drainer = tokio::spawn(drain_overflow_slot(p.slot.clone(), tx, cancel.clone()));
+        let drainer = tokio::spawn(drain_overflow_slot(
+            p.slot.clone(),
+            tx,
+            cancel.clone(),
+            None,
+            || {},
+        ));
         assert_eq!(
             value(rx.recv().await.unwrap()),
             ArchiverValue::ScalarDouble(3.0)
         );
         cancel.cancel();
         drainer.await.unwrap();
+    }
+
+    /// A sample the drain took and has not queued yet keeps later samples
+    /// behind it, even when the queue has room for them.
+    #[tokio::test]
+    async fn a_sample_being_delivered_keeps_later_samples_behind_it() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let p = Producer::new(tx.clone());
+        p.event(1.0, 3);
+        p.event(2.0, 2);
+        let taken = p.slot.take().expect("2.0 parked");
+        assert_eq!(
+            value(rx.recv().await.unwrap()),
+            ArchiverValue::ScalarDouble(1.0)
+        );
+        p.event(3.0, 1);
+        assert!(rx.try_recv().is_err(), "3.0 went past 2.0");
+        tx.send(taken).await.unwrap();
+        assert_eq!(
+            value(rx.recv().await.unwrap()),
+            ArchiverValue::ScalarDouble(2.0)
+        );
+        assert_eq!(
+            p.slot.take().map(value),
+            Some(ArchiverValue::ScalarDouble(3.0))
+        );
+        assert!(p.slot.take().is_none());
+        assert_eq!(p.overflow_drops(), 0);
     }
 
     /// Cancel with a sample parked after the drainer's last pass: the
@@ -2767,7 +4121,13 @@ mod overflow_slot_tests {
         let (tx, mut rx) = mpsc::channel(1);
         let p = Producer::new(tx.clone());
         let cancel = CancellationToken::new();
-        let drainer = tokio::spawn(drain_overflow_slot(p.slot.clone(), tx, cancel.clone()));
+        let drainer = tokio::spawn(drain_overflow_slot(
+            p.slot.clone(),
+            tx,
+            cancel.clone(),
+            None,
+            || {},
+        ));
         tokio::task::yield_now().await;
         p.event(1.0, 2);
         p.event(2.0, 1);
@@ -2796,150 +4156,23 @@ mod overflow_slot_tests {
     }
 }
 
-/// Scan loop: periodically read a channel value.
-#[allow(clippy::too_many_arguments)]
-async fn scan_loop(
-    pv_name: String,
-    dbr_type: ArchDbType,
-    element_count: i32,
-    channel: CaChannel,
-    tx: mpsc::Sender<PvSample>,
-    cancel_token: CancellationToken,
-    period_secs: f64,
-    conn_info: Arc<Mutex<ConnectionInfo>>,
-    registry: Arc<PvRegistry>,
-    extras: Arc<ExtraFieldsCache>,
-    counters: Arc<PvCounters>,
-) {
-    let period = Duration::from_secs_f64(period_secs);
-    let mut interval = tokio::time::interval(period);
-    // Reset on every detected disconnect so we re-fetch metadata after
-    // each reconnect (mirrors monitor_loop's once-per-(re)connect cadence).
-    let mut metadata_done = false;
-
-    loop {
-        tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-
-        let connected = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            r = channel.wait_connected(CA_RETRY_DELAY) => r,
-        };
-        if connected.is_err() {
-            let was_connected = {
-                let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                let prev = ci.is_connected;
-                ci.is_connected = false;
-                ci.last_event_time = None;
-                ci.state = match ci.state {
-                    PvConnectionState::Connected => PvConnectionState::Disconnected,
-                    PvConnectionState::Disconnected => PvConnectionState::Disconnected,
-                    _ => PvConnectionState::Connecting,
-                };
-                prev
-            };
-            if was_connected {
-                counters.disconnect_count.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .last_disconnect_unix_secs
-                    .store(unix_secs(SystemTime::now()), Ordering::Relaxed);
-            }
-            metadata_done = false;
-            continue;
-        }
-
-        if !metadata_done {
-            // Fire-and-forget; matches monitor_loop's once-per-(re)connect
-            // semantics. The local `metadata_done` flag exists because
-            // scan_loop's outer iteration is per-tick (vs monitor_loop's
-            // per-reconnect), so we'd otherwise spawn a fetch every tick.
-            // Bound to `cancel_token` so a stopped/deleted PV doesn't get
-            // a stale metadata write from an in-flight task.
-            let channel = channel.clone();
-            let registry = registry.clone();
-            let counters = counters.clone();
-            let pv_name = pv_name.clone();
-            let cancel = cancel_token.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = refresh_ctrl_metadata(&channel, &registry, &pv_name, &counters) => {}
-                }
-            });
-            metadata_done = true;
-        }
-
-        let got = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            r = channel.get_with_timeout(CA_GET_TIMEOUT) => r,
-        };
-        match got {
-            Ok((_dbr_type, epics_val)) => {
-                let now = SystemTime::now();
-                let first_after_connect = {
-                    let mut ci = conn_info.lock().unwrap_or_else(|e| e.into_inner());
-                    let first = ci.last_event_time.is_none();
-                    if ci.connected_since.is_none() {
-                        ci.connected_since = Some(now);
-                    }
-                    ci.is_connected = true;
-                    ci.last_event_time = Some(now);
-                    ci.state = PvConnectionState::Connected;
-                    first
-                };
-                counters.events_received.fetch_add(1, Ordering::Relaxed);
-                let now_secs = unix_secs(now);
-                let _ = counters.first_event_unix_secs.compare_exchange(
-                    0,
-                    now_secs,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                let archiver_val = epics_value_to_archiver(dbr_type, &epics_val);
-                let mut sample = ArchiverSample::new(now, archiver_val);
-                attach_extras(&extras, &mut sample);
-                if first_after_connect {
-                    let lost_secs = counters.last_disconnect_unix_secs.load(Ordering::Relaxed);
-                    attach_cnx_lost_headers(&mut sample, lost_secs, now_secs);
-                }
-                let pv_sample = PvSample::new(
-                    pv_name.clone(),
-                    dbr_type,
-                    sample,
-                    Some(element_count),
-                    Some(counters.clone()),
-                );
-                if send_with_backpressure(&tx, pv_sample).await.is_err() {
-                    return;
-                }
-            }
-            Err(e) => {
-                counters
-                    .transient_error_count
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(pv = pv_name, "Scan read error: {e}");
-            }
-        }
-    }
-}
-
-/// Java parity (ed07feb): tag the first sample after (re)connect with
-/// `cnxlostepsecs` / `cnxregainedepsecs` / `startup` so consumers can
-/// detect archiver restarts and PV resumes. Unconditional emission —
-/// on a clean startup `lost_secs` is 0, which is itself a valid value
-/// for downstream gap detection.
-fn attach_cnx_lost_headers(sample: &mut ArchiverSample, lost_secs: i64, now_secs: i64) {
+/// Java `PVMetrics.addConnectionLostRegainedFields`: only the first
+/// sample of a generation carries `startup`, and a loss regained within
+/// its second is not reported.
+fn attach_cnx_lost_headers(sample: &mut ArchiverSample, first: FirstAfterConnect, now_secs: i64) {
+    let (FirstAfterConnect::Startup { lost_secs } | FirstAfterConnect::Regained { lost_secs }) =
+        first;
     sample
         .field_values
         .push(("cnxlostepsecs".to_string(), lost_secs.to_string()));
     sample
         .field_values
         .push(("cnxregainedepsecs".to_string(), now_secs.to_string()));
-    sample
-        .field_values
-        .push(("startup".to_string(), "true".to_string()));
+    if let FirstAfterConnect::Startup { .. } = first {
+        sample
+            .field_values
+            .push(("startup".to_string(), "true".to_string()));
+    }
 }
 
 /// Snapshot the extras cache into `sample.field_values`. We sort for stable
@@ -3076,7 +4309,7 @@ async fn extra_field_monitor_body(
         // Cancel-aware subscribe attempt.
         tokio::select! {
             _ = parent_token.cancelled() => return,
-            sub = channel.subscribe() => {
+            sub = channel.subscribe_with_mask(0.0, ARCHIVE_EVENTS) => {
                 let mut monitor = match sub {
                     Ok(m) => m,
                     Err(e) => {
@@ -3121,6 +4354,7 @@ async fn extra_field_monitor_body(
                                     epics_value_to_field_string(&snapshot.value),
                                 );
                             }
+                            Some(Err(CaError::Disconnected)) => {}
                             Some(Err(e)) => {
                                 counters.transient_error_count.fetch_add(1, Ordering::Relaxed);
                                 debug!(
@@ -3609,6 +4843,66 @@ fn pv_field_extract_timestamp(field: &PvField) -> SystemTime {
         .unwrap_or_else(SystemTime::now)
 }
 
+/// `alarm.severity` and `alarm.status` of an NT structure; 0 and 0 when
+/// it has no alarm, as `DBRAlarm.convertPVAlarm` gives.
+fn pv_field_extract_alarm(field: &PvField) -> (i32, i32) {
+    let PvField::Structure(s) = field else {
+        return (0, 0);
+    };
+    let Some(PvField::Structure(alarm)) = s.get_field("alarm") else {
+        return (0, 0);
+    };
+    let int = |name| match alarm.get_field(name) {
+        Some(PvField::Scalar(ScalarValue::Int(v))) => *v,
+        _ => 0,
+    };
+    (int("severity"), int("status"))
+}
+
+/// What the IOC reported in one update: the value with its own time and
+/// alarm. Every producer builds its sample from one, so no stored sample
+/// loses the IOC's alarm.
+struct Reading {
+    value: ArchiverValue,
+    timestamp: SystemTime,
+    severity: i32,
+    status: i32,
+}
+
+impl Reading {
+    fn from_ca(dbr_type: ArchDbType, snapshot: &Snapshot) -> Self {
+        Self {
+            value: epics_value_to_archiver(dbr_type, &snapshot.value),
+            timestamp: snapshot.timestamp.into(),
+            severity: i32::from(snapshot.alarm.severity),
+            status: i32::from(snapshot.alarm.status),
+        }
+    }
+
+    fn from_pva(value: ArchiverValue, field: &PvField) -> Self {
+        let (severity, status) = pv_field_extract_alarm(field);
+        Self {
+            value,
+            timestamp: pv_field_extract_timestamp(field),
+            severity,
+            status,
+        }
+    }
+
+    /// The sample to store, received at `now`: with the PV's archived
+    /// fields, and the connection markers when it is the first since a
+    /// connect.
+    fn into_sample(self, extras: &ExtraFieldsCache) -> ArchiverSample {
+        let mut sample = ArchiverSample {
+            severity: self.severity,
+            status: self.status,
+            ..ArchiverSample::new(self.timestamp, self.value)
+        };
+        attach_extras(extras, &mut sample);
+        sample
+    }
+}
+
 /// Convert epics-base-rs DbFieldType to archiver ArchDbType.
 /// Scalar form only. Arrays (`element_count > 1`) are promoted to the
 /// waveform form by the registry (`ArchDbType::with_element_count`)
@@ -3642,8 +4936,9 @@ fn dbr_field_to_arch_type(field_type: DbFieldType) -> ArchDbType {
 /// CA delivers a waveform whose current element count (NORD) is 1 as
 /// the scalar variant — autosize subscriptions and gets carry count 1,
 /// which decodes as a scalar — so a scalar arriving for a waveform PV
-/// is promoted to its one-element vector here. The shard type gate
-/// then compares the registered type against itself. An array arriving
+/// is promoted to its one-element vector here. The type gate
+/// ([`of_archived_type`]) then compares the registered type against
+/// itself. An array arriving
 /// for a scalar PV is left alone: that is a real type change.
 fn epics_value_to_archiver(dbr_type: ArchDbType, val: &EpicsValue) -> ArchiverValue {
     let value = match val {
@@ -4747,7 +6042,7 @@ async fn shard_handle_sample(
     shard_idx: usize,
     storage: &Arc<dyn StoragePlugin>,
     pending: &Arc<PendingReports>,
-    pv_sample: PvSample,
+    mut pv_sample: PvSample,
     append_timeout: Duration,
 ) {
     let ts = pv_sample.sample.timestamp;
@@ -4762,8 +6057,20 @@ async fn shard_handle_sample(
     if let Some(ref c) = pv_sample.counters {
         seed_ordering_gate(shard_idx, storage, &pv_sample.pv_name, c, append_timeout).await;
         let prev = c.ordering_last_ts_nanos.load(Ordering::Relaxed);
-        if prev != 0 && ts_nanos <= prev {
-            c.timestamp_drops.fetch_add(1, Ordering::Relaxed);
+        let order = match ts_nanos.cmp(&prev) {
+            _ if prev == 0 => Order::Newer,
+            std::cmp::Ordering::Less => Order::Older,
+            std::cmp::Ordering::Equal => Order::Same,
+            std::cmp::Ordering::Greater => Order::Newer,
+        };
+        if let Some(stamp) = pv_sample.stamp.take() {
+            let regained_secs = stamp.secs;
+            if let Some(first) = stamp.settle(order) {
+                attach_cnx_lost_headers(&mut pv_sample.sample, first, regained_secs);
+            }
+        }
+        if order != Order::Newer {
+            c.timestamp_dropped(ts);
             debug!(
                 shard = shard_idx,
                 pv = pv_sample.pv_name,
@@ -4773,36 +6080,6 @@ async fn shard_handle_sample(
             );
             return;
         }
-    }
-
-    // Type-change drop, stateless. `pv_sample.dbr_type` is the
-    // registry type captured once per archiving task, so it cannot
-    // change within a task; a remembered first-seen type therefore
-    // only ever differed for a NEW task started with a different
-    // registry type (changeTypeForPV + resume, deletePV + re-archive)
-    // and then dropped every sample for the rest of the process.
-    // The real signal is the value the IOC now sends disagreeing
-    // with the archived type — the exact pair `writer::encode_sample`
-    // refuses — so compare the value's own type. The operator must
-    // changeTypeForPV to accept the new type.
-    let observed = pv_sample.sample.value.db_type();
-    if observed != pv_sample.dbr_type {
-        if let Some(ref c) = pv_sample.counters {
-            c.type_change_drops.fetch_add(1, Ordering::Relaxed);
-            // Java parity (9f2234f): record the latest observed
-            // DBR so the dropped-events report can show what the
-            // IOC is now sending vs the archived type.
-            c.latest_observed_dbr
-                .store(observed as i32, Ordering::Relaxed);
-        }
-        debug!(
-            shard = shard_idx,
-            pv = pv_sample.pv_name,
-            archived = ?pv_sample.dbr_type,
-            ?observed,
-            "Dropping type-changed sample"
-        );
-        return;
     }
 
     let meta = AppendMeta {
@@ -4875,8 +6152,7 @@ async fn shard_handle_sample(
     // so this bump only ever sets the high-water to a ts the
     // shard explicitly accepted into the storage layer.
     if let Some(ref c) = counters_for_post {
-        c.ordering_last_ts_nanos
-            .fetch_max(ts_nanos, Ordering::Relaxed);
+        c.sample_stored(ts_nanos);
     }
     match res {
         Ok(Ok(Ok(()))) => {
@@ -5628,6 +6904,316 @@ mod pva_mapping_tests {
 }
 
 #[cfg(test)]
+mod connect_mark_tests {
+    use super::*;
+    use archiver_core::storage::partition::PartitionGranularity;
+    use archiver_core::storage::plainpb::PlainPbStoragePlugin;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
+    }
+
+    fn plain_pb(dir: &tempfile::TempDir) -> Arc<dyn StoragePlugin> {
+        Arc::new(PlainPbStoragePlugin::new(
+            "STS",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Hour,
+        ))
+    }
+
+    async fn write(storage: &Arc<dyn StoragePlugin>, sample: PvSample) {
+        let pending = Arc::new(PendingReports::new());
+        shard_handle_sample(0, storage, &pending, sample, Duration::from_secs(5)).await;
+    }
+
+    /// The update stamped `ts` that `link` lets through now.
+    fn through(link: &Link, ts: SystemTime) -> PvSample {
+        let first = link.sample(SystemTime::now());
+        let update = Update {
+            sample: ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0)),
+            element_count: 1,
+        };
+        link.admit(update, first, |a| {
+            a.into_pv_sample("PV:Mark", ArchDbType::ScalarDouble, &link.counters)
+        })
+        .expect("a monitored link lets every update through")
+    }
+
+    async fn fields_at(storage: &Arc<dyn StoragePlugin>, ts: SystemTime) -> Vec<(String, String)> {
+        storage.flush_writes().await.unwrap();
+        let last = storage.get_last_stored_event("PV:Mark").await.unwrap();
+        let last = last.expect("stored");
+        assert_eq!(last.timestamp, ts);
+        last.field_values
+    }
+
+    /// The connection fields of the sample stored at 3, a restart after
+    /// the store's tail at 2, once `arm` acted on the link and an update
+    /// stamped `came` went through it first.
+    async fn fields_after(arm: impl FnOnce(&Link), came: SystemTime) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = plain_pb(&dir);
+        let tail = PvSample::new(
+            "PV:Mark".to_string(),
+            ArchDbType::ScalarDouble,
+            ArchiverSample::new(at(2), ArchiverValue::ScalarDouble(1.0)),
+            Some(1),
+            Some(Arc::new(PvCounters::default())),
+        );
+        write(&storage, tail).await;
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        arm(&link);
+        write(&storage, through(&link, came)).await;
+        write(&storage, through(&link, at(3))).await;
+        fields_at(&storage, at(3))
+            .await
+            .into_iter()
+            .filter(|(k, _)| k != "cnxregainedepsecs")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect()
+    }
+
+    /// A value already stored that comes again leaves the connect to the
+    /// next sample stored, forgetting the loss as Java does; an older one
+    /// leaves it whole.
+    #[tokio::test]
+    async fn the_first_sample_stored_carries_the_connect() {
+        let lost = unix_secs(at(1));
+        let startup = |l: &Link| {
+            l.sample(at(0));
+            l.down(at(1));
+        };
+        let regained = |l: &Link| {
+            l.sample(at(0));
+            l.connect.stamp(0).settle(Order::Newer);
+            l.down(at(1));
+        };
+        assert_eq!(
+            fields_after(startup, at(2)).await,
+            ["cnxlostepsecs=0", "startup=true"]
+        );
+        assert_eq!(fields_after(regained, at(2)).await, Vec::<String>::new());
+        assert_eq!(
+            fields_after(regained, at(1)).await,
+            [format!("cnxlostepsecs={lost}")]
+        );
+        assert_eq!(
+            fields_after(startup, at(1)).await,
+            [format!("cnxlostepsecs={lost}"), "startup=true".to_string()]
+        );
+    }
+
+    /// The first update after a start carries the startup though a loss
+    /// comes while it is queued; the first after the reconnect carries
+    /// the loss, stamped with when it went through.
+    #[tokio::test]
+    async fn a_loss_while_the_first_update_is_queued_goes_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = plain_pb(&dir);
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        let queued = through(&link, at(1));
+        link.down(at(2));
+        let after = through(&link, at(3));
+        let regained = after.stamp.as_ref().unwrap().secs;
+
+        write(&storage, queued).await;
+        let startup = fields_at(&storage, at(1)).await;
+        assert!(startup.contains(&("startup".into(), "true".into())));
+        assert!(startup.contains(&("cnxlostepsecs".into(), "0".into())));
+        write(&storage, after).await;
+        let lost = unix_secs(at(2)).to_string();
+        assert_eq!(
+            fields_at(&storage, at(3)).await,
+            [
+                ("cnxlostepsecs".to_string(), lost),
+                ("cnxregainedepsecs".to_string(), regained.to_string()),
+            ]
+        );
+    }
+
+    /// An update older than the last stored still applies the losses
+    /// before it: a PV whose every update is older, connecting again and
+    /// again, keeps no backlog of them.
+    #[tokio::test]
+    async fn an_older_update_applies_the_losses_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = plain_pb(&dir);
+        let tail = PvSample::new(
+            "PV:Mark".to_string(),
+            ArchDbType::ScalarDouble,
+            ArchiverSample::new(at(100), ArchiverValue::ScalarDouble(1.0)),
+            Some(1),
+            Some(Arc::new(PvCounters::default())),
+        );
+        write(&storage, tail).await;
+        let link = Link::new(Arc::new(PvCounters::default()), None);
+        for t in 0..50 {
+            write(&storage, through(&link, at(1))).await;
+            link.down(at(2 + t));
+        }
+        write(&storage, through(&link, at(1))).await;
+        assert!(link.connect.lock().losses.is_empty());
+    }
+
+    /// Losses with no update between them are one, the last (Java
+    /// overwrites `connectionLastLostEpochSeconds`).
+    #[test]
+    fn losses_with_no_update_between_are_one() {
+        let mark = Arc::new(ConnectMark::new());
+        mark.stamp(0).settle(Order::Newer);
+        for t in 1..=1000 {
+            mark.lost(t);
+        }
+        assert_eq!(mark.lock().losses.len(), 1);
+        let next = mark.stamp(2000);
+        assert_eq!(
+            next.settle(Order::Newer),
+            Some(FirstAfterConnect::Regained { lost_secs: 1000 })
+        );
+    }
+
+    /// A loss regained within its second is not reported, as in Java; a
+    /// startup always is.
+    #[test]
+    fn a_loss_regained_within_its_second_is_not_reported() {
+        let regained_at = |secs| {
+            let mark = Arc::new(ConnectMark::new());
+            mark.stamp(0).settle(Order::Newer);
+            mark.lost(5);
+            mark.stamp(secs).settle(Order::Newer)
+        };
+        assert_eq!(regained_at(5), None);
+        assert_eq!(
+            regained_at(6),
+            Some(FirstAfterConnect::Regained { lost_secs: 5 })
+        );
+        let mark = Arc::new(ConnectMark::new());
+        mark.lost(5);
+        assert_eq!(
+            mark.stamp(5).settle(Order::Newer),
+            Some(FirstAfterConnect::Startup { lost_secs: 5 })
+        );
+    }
+
+    /// Java `PVMetrics`, deciding as each update comes.
+    struct Java {
+        startup: bool,
+        first_after_connect: bool,
+        lost_secs: i64,
+    }
+
+    impl Java {
+        fn lost(&mut self, secs: i64) {
+            self.lost_secs = secs;
+            self.first_after_connect = true;
+        }
+
+        fn stored(&mut self, now: i64) -> Option<FirstAfterConnect> {
+            if self.startup {
+                let first = FirstAfterConnect::Startup {
+                    lost_secs: self.lost_secs,
+                };
+                self.lost_secs = 0;
+                self.startup = false;
+                self.first_after_connect = false;
+                return Some(first);
+            }
+            if !self.first_after_connect {
+                return None;
+            }
+            self.first_after_connect = false;
+            if self.lost_secs == 0 || self.lost_secs == now {
+                return None;
+            }
+            let first = FirstAfterConnect::Regained {
+                lost_secs: self.lost_secs,
+            };
+            self.lost_secs = 0;
+            Some(first)
+        }
+    }
+
+    /// What the write pool does with an update; `Dropped` never reaches
+    /// it (a parked sample a newer one replaced).
+    #[derive(Clone, Copy)]
+    enum Fate {
+        Stored,
+        Resent,
+        Older,
+        Dropped,
+    }
+
+    /// Whatever the write pool's lag, each stored update carries what
+    /// Java would have given it as it came, and the losses waiting are no
+    /// more than one past the updates stamped since the last settled.
+    #[test]
+    fn the_fields_match_java_deciding_as_each_update_comes() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        for _ in 0..2000 {
+            let mut java = Java {
+                startup: true,
+                first_after_connect: false,
+                lost_secs: 0,
+            };
+            let mark = Arc::new(ConnectMark::new());
+            let mut queue: VecDeque<(Stamp, Fate, i64)> = VecDeque::new();
+            let (mut expected, mut got) = (Vec::new(), Vec::new());
+            let (mut clock, mut issued, mut settled) = (0_i64, 0_i64, -1_i64);
+            let apply =
+                |queue: &mut VecDeque<(Stamp, Fate, i64)>, got: &mut Vec<_>, settled: &mut i64| {
+                    if let Some((stamp, fate, idx)) = queue.pop_front() {
+                        *settled = idx;
+                        match fate {
+                            Fate::Stored => got.push(stamp.settle(Order::Newer)),
+                            Fate::Resent => {
+                                stamp.settle(Order::Same);
+                            }
+                            Fate::Older => {
+                                stamp.settle(Order::Older);
+                            }
+                            Fate::Dropped => unreachable!("never queued"),
+                        }
+                    }
+                };
+            for _ in 0..next(40) {
+                clock += next(3) as i64;
+                if next(3) == 0 {
+                    java.lost(clock);
+                    mark.lost(clock);
+                } else {
+                    let fate =
+                        [Fate::Stored, Fate::Resent, Fate::Older, Fate::Dropped][next(4) as usize];
+                    match fate {
+                        Fate::Stored => expected.push(java.stored(clock)),
+                        Fate::Resent => java.lost_secs = 0,
+                        Fate::Older | Fate::Dropped => {}
+                    }
+                    let stamp = mark.stamp(clock);
+                    if !matches!(fate, Fate::Dropped) {
+                        queue.push_back((stamp, fate, issued));
+                    }
+                    issued += 1;
+                }
+                while next(2) == 0 {
+                    apply(&mut queue, &mut got, &mut settled);
+                }
+                assert!(mark.lock().losses.len() as i64 <= issued - settled);
+            }
+            while !queue.is_empty() {
+                apply(&mut queue, &mut got, &mut settled);
+            }
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[cfg(test)]
 mod shard_lifecycle_tests {
     use super::*;
     use archiver_core::storage::partition::PartitionGranularity;
@@ -5664,14 +7250,21 @@ mod shard_lifecycle_tests {
         ) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
             Ok(Vec::new())
         }
+        async fn read_all_pv_data(&self, _pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+            Ok(Vec::new())
+        }
         async fn get_last_known_event(&self, _pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
             Ok(None)
         }
         fn stores_for_pv(&self, _pv: &str) -> anyhow::Result<Vec<StoreSummary>> {
             Ok(Vec::new())
         }
-        fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
+        async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
             Ok(Vec::new())
+        }
+
+        fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+            Vec::new()
         }
     }
 
@@ -5923,6 +7516,34 @@ mod quiesce_bound_tests {
         assert!(err.to_string().contains("still in progress after"), "{err}");
         assert!(started.elapsed() >= QUIESCE_TIMEOUT);
         assert_eq!(status(&mgr), before);
+    }
+
+    /// A restart still quiescing after the bound starts the PV when its
+    /// queue drains: the caller's error does not leave it stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_still_quiescing_after_the_bound_starts_later() {
+        let mgr = manager().await;
+        let counters = Arc::new(PvCounters::default());
+        mgr.counters.insert(PV.to_string(), counters.clone());
+        let in_flight = InFlight::new(Some(counters));
+        let held = mgr.hold_ops(&[PV]).await.unwrap();
+
+        let err = mgr
+            .restart_pv_held(&held, PV)
+            .await
+            .expect_err("bounded quiesce");
+        assert!(err.to_string().contains("still quiescing after"), "{err}");
+        drop(held);
+        assert!(!mgr.channels.contains_key(PV));
+
+        drop(in_flight);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !mgr.channels.contains_key(PV) {
+            assert!(tokio::time::Instant::now() < deadline, "never restarted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status(&mgr), PvStatus::Active);
+        mgr.shutdown().await;
     }
 
     /// A stop transition still quiescing after the bound reports it,

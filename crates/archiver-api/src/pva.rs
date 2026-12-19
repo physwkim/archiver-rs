@@ -18,35 +18,47 @@
 //! up a `PvaServer` must use `#[tokio::test(flavor = "multi_thread", ...)]`.
 //!
 //! The two RPC names exposed:
-//! - `archappl/getData` — required: `pv`, `from`, `to`. Optional:
-//!   `processing` (post-processor spec, e.g. `mean_60`).
+//! - `archappl/getData` — required: `pv`, `from`, `to`. Optional: `pp`
+//!   (post-processor spec, e.g. `mean_60`, or named as `mean_60(PV)`),
+//!   `usereduced` and `timeranges`.
 //! - `archappl/getDataAtTime` — single-sample lookup at `at`, returns the
 //!   most recent sample at-or-before that time. Convenience wrapper used
 //!   by Phoebus DataBrowser to populate gauges.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use chrono::DateTime;
 use epics_rs::pva::nt::NTTable;
 use epics_rs::pva::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_rs::pva::server_native::{
     PvaServer, PvaServerConfig, SharedPV, SharedSource, run_pva_server,
 };
 
-use archiver_core::retrieval::query::{parse_post_processor, query_data};
-use archiver_core::storage::traits::StoragePlugin;
-use archiver_core::types::{ArchiverSample, ArchiverValue};
+use archiver_core::retrieval::query::{Leading, sample_at};
+use archiver_core::retrieval::time::instant_or;
+use archiver_core::storage::plainpb::reader::PbBytesReader;
+use archiver_core::storage::traits::{EventStream, PostProcessor, StoragePlugin};
+use archiver_core::types::{ArchiverSample, epoch_parts};
 
-use crate::services::traits::PvQueryRepository;
+use crate::FailoverState;
+use crate::cluster::{Elsewhere, OwnerAnswer, ask_owner};
+use crate::pv_data::{
+    GetDataParams, RetrievalParams, parse_retrieval_params, peer_silent, read_request,
+    resolve_requested, stored_here, unknown_pv,
+};
+use crate::services::traits::{ClusterRouter, PvQueryRepository, ResolvedPeerDto};
 
 /// Maximum samples a single PVA RPC call may return.
 const PVA_RPC_LIMIT: usize = 1_000_000;
 
-/// Build the `SharedSource` exposing both archiver RPC PVs.
+/// Build the `SharedSource` exposing both archiver RPC PVs. `getData`
+/// reads a PV another appliance of the `cluster` archives from it, and
+/// merges each `failover` peer's samples, as the HTTP one does.
 pub fn build_archiver_pva_source(
     storage: Arc<dyn StoragePlugin>,
     pv_query: Arc<dyn PvQueryRepository>,
+    cluster: Option<Arc<dyn ClusterRouter>>,
+    failover: Option<Arc<FailoverState>>,
 ) -> Arc<SharedSource> {
     let source = Arc::new(SharedSource::new());
 
@@ -67,7 +79,13 @@ pub fn build_archiver_pva_source(
         let storage = storage.clone();
         let pv_query = pv_query.clone();
         pv.on_rpc(move |_pv, _req_desc, req_value| {
-            run_get_data_rpc(&storage, pv_query.as_ref(), req_value)
+            run_get_data_rpc(
+                &storage,
+                pv_query.as_ref(),
+                cluster.as_deref(),
+                failover.as_deref(),
+                req_value,
+            )
         });
         source.add("archappl/getData", pv);
     }
@@ -139,17 +157,19 @@ fn response_table() -> NTTable {
 /// Pull a string field out of the NTURI `query` substructure, defaulting
 /// to empty when absent.
 fn query_string_field(req: &PvField, name: &str) -> String {
-    let Some(query) = nturi_query(req) else {
-        return String::new();
-    };
-    for (fname, fval) in &query.fields {
-        if fname == name
-            && let PvField::Scalar(ScalarValue::String(s)) = fval
-        {
-            return s.to_string();
-        }
-    }
-    String::new()
+    query_field(req, name).unwrap_or_default()
+}
+
+/// The string `name` of the request's query; none when it has no such
+/// field.
+fn query_field(req: &PvField, name: &str) -> Option<String> {
+    nturi_query(req)?
+        .fields
+        .iter()
+        .find_map(|(fname, fval)| match fval {
+            PvField::Scalar(ScalarValue::String(s)) if fname == name => Some(s.to_string()),
+            _ => None,
+        })
 }
 
 fn nturi_query(req: &PvField) -> Option<&PvStructure> {
@@ -166,60 +186,133 @@ fn nturi_query(req: &PvField) -> Option<&PvStructure> {
     None
 }
 
-/// `archappl/getData` handler. Pulls pv/from/to/processing out of the NTURI
-/// query, runs `query_data` synchronously inside a `block_in_place` so we
+/// `archappl/getData` handler. Pulls pv/from/to/pp/usereduced out of the NTURI
+/// query, reads the PV synchronously inside a `block_in_place` so we
 /// don't deadlock the runtime, and returns the columnar response.
 fn run_get_data_rpc(
     storage: &Arc<dyn StoragePlugin>,
     pv_query: &dyn PvQueryRepository,
+    cluster: Option<&dyn ClusterRouter>,
+    failover: Option<&FailoverState>,
     req: PvField,
 ) -> Result<(FieldDesc, PvField), String> {
-    let pv_in = query_string_field(&req, "pv");
-    let from = query_string_field(&req, "from");
-    let to = query_string_field(&req, "to");
-    let processing = {
-        let s = query_string_field(&req, "processing");
-        if s.is_empty() { None } else { Some(s) }
+    let field = |name| query_field(&req, name);
+    let params = GetDataParams {
+        pv: query_string_field(&req, "pv"),
+        from: field("from"),
+        to: field("to"),
+        limit: None,
+        usereduced: field("usereduced"),
+        pp: field("pp"),
+        timeranges: field("timeranges"),
     };
-
-    if pv_in.is_empty() {
+    if params.pv.is_empty() {
         return Err("pv field is required".to_string());
     }
-    let canonical = pv_query.canonical_name(&pv_in).unwrap_or(pv_in.clone());
-
-    // Empty `from`/`to` fall back to defaults; non-empty unparseable strings
-    // are an error so client bugs surface instead of silently being mapped
-    // to "last hour". Cap echoed user input so a malicious 1MB payload
-    // doesn't translate into a 1MB error response.
-    let start = if from.is_empty() {
-        SystemTime::now() - Duration::from_secs(3600)
-    } else {
-        parse_iso8601(&from)
-            .ok_or_else(|| format!("invalid 'from' timestamp: {}", truncate_for_error(&from)))?
-    };
-    let end = if to.is_empty() {
-        SystemTime::now()
-    } else {
-        parse_iso8601(&to)
-            .ok_or_else(|| format!("invalid 'to' timestamp: {}", truncate_for_error(&to)))?
-    };
-
-    let post = processing.as_deref().and_then(parse_post_processor);
-
-    let samples =
-        collect_samples(storage, &canonical, start, end, post).map_err(|e| format!("{e}"))?;
+    // Read as the HTTP getData reads it, as Java's PvaGetPVData does.
+    let (mut rp, post) = parse_retrieval_params(&params)?;
+    let samples = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(answer(
+            storage, pv_query, cluster, failover, &params, &mut rp, post,
+        ))
+    })
+    .map_err(|e| format!("{e}"))?;
     Ok((response_table().build(), build_table_value(&samples)))
+}
+
+/// The samples `getData` answers, found as Java's PvaGetPVData finds
+/// them: a PV here, or still stored here, is read here, and one another
+/// appliance archives is read from it.
+async fn answer(
+    storage: &Arc<dyn StoragePlugin>,
+    pv_query: &dyn PvQueryRepository,
+    cluster: Option<&dyn ClusterRouter>,
+    failover: Option<&FailoverState>,
+    params: &GetDataParams,
+    rp: &mut RetrievalParams,
+    post: Option<Box<dyn PostProcessor>>,
+) -> anyhow::Result<Vec<ArchiverSample>> {
+    if !resolve_requested(pv_query, rp)? {
+        let mut silent = false;
+        if let Some(cluster) = cluster {
+            let asked = &*rp;
+            let read = |owner| async move { read_from_owner(cluster, &owner, params, asked).await };
+            match ask_owner(cluster, &asked.pv_name, read).await {
+                Elsewhere::Answered(samples) => return samples,
+                Elsewhere::NotArchived => {}
+                Elsewhere::Silent => silent = true,
+            }
+        }
+        if !stored_here(storage.as_ref(), &rp.pv_name)? {
+            anyhow::bail!(match silent {
+                true => peer_silent(&rp.pv_name),
+                false => unknown_pv(&rp.pv_name),
+            });
+        }
+    }
+    let stream = read_request(storage.as_ref(), failover, rp, post).await?;
+    Ok(drained(stream, rp))
+}
+
+/// `params` answered by `owner`, the appliance that archives `rp`'s PV,
+/// whose `getData.raw` this one reads as Java's PvaGetPVData reads it.
+async fn read_from_owner(
+    cluster: &dyn ClusterRouter,
+    owner: &ResolvedPeerDto,
+    params: &GetDataParams,
+    rp: &RetrievalParams,
+) -> OwnerAnswer<anyhow::Result<Vec<ArchiverSample>>> {
+    let resp = match owner_answer(cluster, owner, params).await {
+        Ok(resp) => resp,
+        Err(e) => return OwnerAnswer::Holds(Err(e)),
+    };
+    let status = resp.status();
+    let read = async {
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "the appliance archiving {} answered {status}: {}",
+                rp.pv_name,
+                String::from_utf8_lossy(&body)
+            );
+        }
+        if body.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = PbBytesReader::from_bytes(body.into())?;
+        Ok(drained(Box::new(reader), rp))
+    };
+    OwnerAnswer::by(status, read.await)
+}
+
+/// `owner`'s `getData.raw` answer to `params`.
+async fn owner_answer(
+    cluster: &dyn ClusterRouter,
+    owner: &ResolvedPeerDto,
+    params: &GetDataParams,
+) -> anyhow::Result<axum::response::Response> {
+    // The owner sends no more than this answer keeps of it.
+    let limit = PVA_RPC_LIMIT.to_string();
+    let query = [
+        ("pv", Some(&params.pv)),
+        ("from", params.from.as_ref()),
+        ("to", params.to.as_ref()),
+        ("pp", params.pp.as_ref()),
+        ("usereduced", params.usereduced.as_ref()),
+        ("timeranges", params.timeranges.as_ref()),
+        ("limit", Some(&limit)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some(format!("{name}={}", urlencoding::encode(value?))))
+    .collect::<Vec<_>>()
+    .join("&");
+    cluster
+        .proxy_retrieval(&owner.retrieval_url, "data/getData.raw", &query)
+        .await
 }
 
 /// `archappl/getDataAtTime` handler. Returns one row containing the last
 /// sample whose timestamp is <= `at`, or an empty table if none exists.
-///
-/// Two-stage strategy keeps the call O(1) on the common path:
-/// 1. Query `storage.get_last_known_event(pv)`. If it predates `at`, that
-///    is the answer.
-/// 2. Otherwise scan backwards in widening windows starting from `at`,
-///    capped at the current LTS partition granularity × a few partitions.
-///    This avoids the 720-iteration worst case the previous impl had.
 fn run_get_data_at_time_rpc(
     storage: &Arc<dyn StoragePlugin>,
     pv_query: &dyn PvQueryRepository,
@@ -230,32 +323,11 @@ fn run_get_data_at_time_rpc(
     if pv_in.is_empty() {
         return Err("pv field is required".to_string());
     }
-    let canonical = pv_query.canonical_name(&pv_in).unwrap_or(pv_in.clone());
-    let target = if at.is_empty() {
-        SystemTime::now()
-    } else {
-        parse_iso8601(&at)
-            .ok_or_else(|| format!("invalid 'at' timestamp: {}", truncate_for_error(&at)))?
-    };
+    let canonical = canonical_name(pv_query, &pv_in);
+    let target = instant_or(Some(&at), SystemTime::now())?;
 
-    let storage = storage.clone();
     let sample_opt = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async move {
-            // Stage 1: cheap path — last known event for the PV across all
-            // tiers. If its timestamp is at-or-before target, return it.
-            if let Some(latest) = storage.get_last_known_event(&canonical).await?
-                && latest.timestamp <= target
-            {
-                return anyhow::Ok(Some(latest));
-            }
-
-            // Stage 2: target is in the past and the last sample is newer.
-            // The original doubling-window loop capped at 30 days, which
-            // returned None for any PV whose previous sample-before-target
-            // was older than that. Use the tier-aware backward walk
-            // instead — STS→MTS→LTS, newest-first, no arbitrary window.
-            anyhow::Ok(storage.get_last_event_before(&canonical, target).await?)
-        })
+        tokio::runtime::Handle::current().block_on(sample_at(storage.as_ref(), &canonical, target))
     })
     .map_err(|e| format!("{e}"))?;
 
@@ -263,33 +335,42 @@ fn run_get_data_at_time_rpc(
     Ok((response_table().build(), build_table_value(&samples)))
 }
 
-/// Drive an EventStream synchronously inside `block_in_place` so we can call
-/// it from the sync RPC handler without blocking a runtime worker.
-fn collect_samples(
-    storage: &Arc<dyn StoragePlugin>,
-    pv: &str,
-    start: SystemTime,
-    end: SystemTime,
-    post: Option<Box<dyn archiver_core::storage::traits::PostProcessor>>,
-) -> anyhow::Result<Vec<ArchiverSample>> {
-    let storage = storage.clone();
-    let pv = pv.to_string();
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async move {
-            let mut stream = query_data(storage.as_ref(), &pv, start, end, post).await?;
-            let mut out = Vec::new();
-            while let Some(sample) = stream.next_event()? {
-                if sample.timestamp < start || sample.timestamp > end {
-                    continue;
-                }
-                out.push(sample);
-                if out.len() >= PVA_RPC_LIMIT {
-                    break;
-                }
+/// The archived PV `pv` names: `.VAL` and an alias resolved, as the HTTP
+/// retrieval resolves them.
+fn canonical_name(pv_query: &dyn PvQueryRepository, pv: &str) -> String {
+    let pv = archiver_core::registry::normalize_pv_name(pv);
+    pv_query
+        .canonical_name(pv)
+        .unwrap_or_else(|_| pv.to_string())
+}
+
+/// What a PVA answer sends of `stream`: at most [`PVA_RPC_LIMIT`]
+/// samples, the ones at or before the start as Java's
+/// `PvaMergeDedupConsumer` sends them.
+fn drained(mut stream: Box<dyn EventStream>, rp: &RetrievalParams) -> Vec<ArchiverSample> {
+    let pv = rp.pv_name.as_str();
+    let mut out = Vec::new();
+    let mut leading = Leading::before(rp.start);
+    // A stream that fails ends the answer with what it gave, as Java's
+    // PvaGetPVData and the HTTP drain end it.
+    'stream: loop {
+        let sample = match stream.next_event() {
+            Ok(Some(sample)) => sample,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(pv, "Retrieval stopped: {e:#}");
+                break;
             }
-            anyhow::Ok(out)
-        })
-    })
+        };
+        for sample in leading.admit(sample).into_iter().flatten() {
+            out.push(sample);
+            if out.len() >= PVA_RPC_LIMIT {
+                break 'stream;
+            }
+        }
+    }
+    out.extend(leading.finish());
+    out
 }
 
 /// Build the NTTable response value from a list of samples.
@@ -301,13 +382,11 @@ fn build_table_value(samples: &[ArchiverSample]) -> PvField {
     let mut statuses: Vec<ScalarValue> = Vec::with_capacity(samples.len());
 
     for s in samples {
-        let dur = s
-            .timestamp
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        secs.push(ScalarValue::Long(dur.as_secs() as i64));
-        nanos.push(ScalarValue::Int(dur.subsec_nanos() as i32));
-        let v = sample_to_double(&s.value);
+        let (s_secs, s_nanos) = epoch_parts(s.timestamp).unwrap_or_default();
+        secs.push(ScalarValue::Long(s_secs));
+        nanos.push(ScalarValue::Int(s_nanos as i32));
+        // A value column of doubles holds Java's number of a sample.
+        let v = s.value.java_number().unwrap_or(f64::NAN);
         values.push(ScalarValue::Double(v));
         severities.push(ScalarValue::Int(s.severity));
         statuses.push(ScalarValue::Int(s.status));
@@ -354,51 +433,6 @@ fn build_table_value(samples: &[ArchiverSample]) -> PvField {
 /// retrieval surface). Non-scalar / non-numeric types are emitted as NaN
 /// so the column stays uniform; clients that need string or array data
 /// should use the REST `getData.raw` endpoint instead.
-fn sample_to_double(v: &ArchiverValue) -> f64 {
-    match v {
-        ArchiverValue::ScalarDouble(d) => *d,
-        ArchiverValue::ScalarFloat(f) => *f as f64,
-        ArchiverValue::ScalarInt(i) => *i as f64,
-        ArchiverValue::ScalarShort(i) => *i as f64,
-        ArchiverValue::ScalarEnum(i) => *i as f64,
-        _ => f64::NAN,
-    }
-}
-
-/// Truncate a user-provided string for inclusion in an error response. ISO
-/// 8601 is at most ~30 chars; 64 leaves headroom while bounding response
-/// size when the client sends garbage.
-fn truncate_for_error(s: &str) -> String {
-    const MAX: usize = 64;
-    if s.len() <= MAX {
-        return s.to_string();
-    }
-    let mut end = MAX;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
-fn parse_iso8601(s: &str) -> Option<SystemTime> {
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt.and_utc().into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt.and_utc().into());
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ") {
-        return Some(dt.and_utc().into());
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,10 +440,40 @@ mod tests {
     use archiver_core::storage::partition::PartitionGranularity;
     use archiver_core::storage::plainpb::PlainPbStoragePlugin;
     use archiver_core::storage::traits::AppendMeta;
-    use archiver_core::types::ArchDbType;
+    use archiver_core::types::{ArchDbType, ArchiverValue};
     use std::sync::Arc;
 
     use crate::services::impls::RegistryRepository;
+
+    /// A time before 1970 is written as its epoch seconds, rounded down,
+    /// and the nanoseconds after them.
+    #[test]
+    fn a_time_before_1970_is_written_as_its_epoch_seconds() {
+        let before = SystemTime::UNIX_EPOCH - std::time::Duration::new(1, 250_000_000);
+        let PvField::Structure(table) = build_table_value(&[ArchiverSample::new(
+            before,
+            ArchiverValue::ScalarDouble(1.0),
+        )]) else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(columns))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let column = |name: &str| match columns.fields.iter().find(|(n, _)| n == name) {
+            Some((_, PvField::ScalarArray(v))) => v.clone(),
+            _ => panic!("no {name}"),
+        };
+        assert!(matches!(
+            column("secondsPastEpoch")[..],
+            [ScalarValue::Long(-2)]
+        ));
+        assert!(matches!(
+            column("nanoseconds")[..],
+            [ScalarValue::Int(750_000_000)]
+        ));
+    }
 
     /// Verify the NTTable layout matches what callers expect.
     #[test]
@@ -421,6 +485,385 @@ mod tests {
         assert_eq!(struct_id, "epics:nt/NTTable:1.0");
         // labels + value + descriptor + alarm + timeStamp = 5
         assert_eq!(fields.len(), 5);
+    }
+
+    /// The value column `getData` answers for `query`.
+    fn values_answered(
+        storage: &Arc<dyn StoragePlugin>,
+        pv_query: &dyn PvQueryRepository,
+        cluster: Option<&dyn ClusterRouter>,
+        query: &[(&str, String)],
+    ) -> Result<Vec<f64>, String> {
+        let mut q = PvStructure::new("");
+        for (name, value) in query {
+            q.fields.push((
+                (*name).into(),
+                PvField::Scalar(ScalarValue::String(value.clone().into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        let (_, value) =
+            run_get_data_rpc(storage, pv_query, cluster, None, PvField::Structure(root))?;
+        let PvField::Structure(resp) = value else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(table))) =
+            resp.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let Some((_, PvField::ScalarArray(column))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value column");
+        };
+        Ok(column
+            .iter()
+            .map(|v| match v {
+                ScalarValue::Double(v) => *v,
+                other => panic!("{other:?}"),
+            })
+            .collect())
+    }
+
+    /// `getData` of `PV.FIELD` answers the field the PV archives, as the
+    /// HTTP getData and Java's PvaGetPVData answer it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_field_answers_its_archived_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for (offset, hihi) in [(10i64, Some("5")), (20, None), (30, Some("7.5"))] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let mut sample =
+                ArchiverSample::new(ts.into(), ArchiverValue::ScalarDouble(offset as f64));
+            if let Some(hihi) = hihi {
+                sample.field_values = vec![("HIHI".to_string(), hihi.to_string())];
+            }
+            storage
+                .append_event_with_meta(
+                    "F:PV",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("F:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        registry
+            .update_archive_fields("F:PV", &["HIHI".to_string()])
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            None,
+            &[
+                ("pv", "F:PV.HIHI".to_string()),
+                ("from", year_start.to_rfc3339()),
+                (
+                    "to",
+                    (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(values, [5.0, 7.5]);
+    }
+
+    /// `getData` answers the `timeranges` spans as the HTTP getData does,
+    /// but for the sample at the first span's start, which goes out after
+    /// the one before it, as every PVA answer sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_answers_the_timeranges_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let at = |s: i64| year_start + chrono::Duration::seconds(s);
+        for s in (1..=10).filter(|&s| s != 7) {
+            let sample = ArchiverSample::new(at(s).into(), ArchiverValue::ScalarDouble(s as f64));
+            storage
+                .append_event_with_meta(
+                    "T:PV",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("T:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+        let spans = [2, 4, 7, 8, 10, 10].map(|s| at(s).to_rfc3339()).join(",");
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            None,
+            &[("pv", "T:PV".to_string()), ("timeranges", spans)],
+        )
+        .unwrap();
+        assert_eq!(values, [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0]);
+    }
+
+    /// `getData` of a PV another appliance archives answers what that
+    /// appliance's `getData.raw` answers the same request with, as Java's
+    /// PvaGetPVData reads it; a field is routed by its PV.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_pv_another_appliance_archives_reads_it_there() {
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let owner_dir = tempfile::tempdir().unwrap();
+        let owner = PlainPbStoragePlugin::new(
+            "sts",
+            owner_dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        );
+        for (offset, val) in [(10i64, 1.0), (20, 2.0)] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let sample = ArchiverSample::new(ts.into(), ArchiverValue::ScalarDouble(val));
+            owner
+                .append_event_with_meta(
+                    "R:PV",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        owner.flush_writes().await.unwrap();
+        let file = archiver_core::storage::plainpb::list_pv_pb_files_pub(owner_dir.path(), "R:PV")
+            .unwrap()
+            .remove(0);
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let owner = crate::services::traits::ResolvedPeerDto {
+            mgmt_url: "http://owner/mgmt/bpl".to_string(),
+            retrieval_url: "http://owner/retrieval".to_string(),
+        };
+        // The owner archives R:PV with its HIHI field.
+        let router = crate::services::fakes::FakeClusterRouter::new(identity, Vec::new())
+            .with_pv_routing("R:PV", owner.clone())
+            .with_pv_routing("R:PV.HIHI", owner)
+            .with_retrieval_answer(std::fs::read(file).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let pv_query = RegistryRepository::new(Arc::new(PvRegistry::in_memory().unwrap()));
+        let from = year_start.to_rfc3339();
+
+        for pv in ["R:PV", "R:PV.HIHI"] {
+            let values = values_answered(
+                &storage,
+                &pv_query,
+                Some(&router),
+                &[("pv", pv.to_string()), ("from", from.clone())],
+            )
+            .unwrap();
+            assert_eq!(values, [1.0, 2.0], "{pv}");
+        }
+        let asked = |pv: &str| {
+            format!(
+                "http://owner/retrieval/data/getData.raw?pv={}&from={}&limit={PVA_RPC_LIMIT}",
+                urlencoding::encode(pv),
+                urlencoding::encode(&from)
+            )
+        };
+        assert_eq!(router.retrievals(), [asked("R:PV"), asked("R:PV.HIHI")]);
+    }
+
+    /// `getData` of a dotted name that another appliance archives as a PV
+    /// of its own is read there, though a PV of the part before the dot
+    /// is archived here, without that field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_dotted_pv_another_appliance_archives_reads_it_there() {
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let router = crate::services::fakes::FakeClusterRouter::new(identity, Vec::new())
+            .with_pv_routing(
+                "MTR:X.RBV",
+                crate::services::traits::ResolvedPeerDto {
+                    mgmt_url: "http://owner/mgmt/bpl".to_string(),
+                    retrieval_url: "http://owner/retrieval".to_string(),
+                },
+            )
+            .with_retrieval_answer(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("MTR:X", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            Some(&router),
+            &[("pv", "MTR:X.RBV".to_string())],
+        )
+        .unwrap();
+        assert!(values.is_empty());
+        assert_eq!(
+            router.retrievals(),
+            [format!(
+                "http://owner/retrieval/data/getData.raw?pv=MTR%3AX.RBV&limit={PVA_RPC_LIMIT}"
+            )]
+        );
+    }
+
+    /// `getData` of a PV whose cached owner has since given it up reads it
+    /// from the appliance holding it now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_pv_its_cached_owner_gave_up_reads_it_where_it_went() {
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let peer = |name: &str| crate::services::traits::ResolvedPeerDto {
+            mgmt_url: format!("http://{name}/mgmt/bpl"),
+            retrieval_url: format!("http://{name}/retrieval"),
+        };
+        let router = crate::services::fakes::FakeClusterRouter::new(identity, Vec::new())
+            .with_moved_pv("MOVED:PV", peer("before"), peer("after"))
+            .with_retrieval_answer(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let pv_query = RegistryRepository::new(Arc::new(PvRegistry::in_memory().unwrap()));
+
+        let values = values_answered(
+            &storage,
+            &pv_query,
+            Some(&router),
+            &[("pv", "MOVED:PV".to_string())],
+        )
+        .unwrap();
+        assert!(values.is_empty());
+        let asked = |at: &str| {
+            format!("http://{at}/retrieval/data/getData.raw?pv=MOVED%3APV&limit={PVA_RPC_LIMIT}")
+        };
+        assert_eq!(router.retrievals(), [asked("before"), asked("after")]);
+    }
+
+    /// `getData` of a PV neither registered nor stored is refused, as the
+    /// HTTP getData and Java's PvaGetPVData refuse it; one whose data is
+    /// still stored is read, as the HTTP getData reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_refuses_a_pv_nothing_archives_or_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let sample = ArchiverSample::new(
+            (year_start + chrono::Duration::seconds(10)).into(),
+            ArchiverValue::ScalarDouble(1.0),
+        );
+        storage
+            .append_event_with_meta(
+                "RETIRED:PV",
+                ArchDbType::ScalarDouble,
+                &sample,
+                &AppendMeta::default(),
+            )
+            .await
+            .unwrap();
+        storage.flush_writes().await.unwrap();
+        let pv_query = RegistryRepository::new(Arc::new(PvRegistry::in_memory().unwrap()));
+        let query = |pv: &str| {
+            [
+                ("pv", pv.to_string()),
+                ("from", year_start.to_rfc3339()),
+                (
+                    "to",
+                    (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+                ),
+            ]
+        };
+
+        let refused =
+            values_answered(&storage, &pv_query, None, &query("NONEXIST:PV")).unwrap_err();
+        assert!(refused.contains("Unable to find typeinfo"), "{refused}");
+        let values = values_answered(&storage, &pv_query, None, &query("RETIRED:PV")).unwrap();
+        assert_eq!(values, [1.0]);
+
+        // Not while a peer that might archive it did not answer.
+        let identity = crate::services::traits::ApplianceIdentityDto {
+            name: "here".to_string(),
+            mgmt_url: "http://here/mgmt/bpl".to_string(),
+            retrieval_url: "http://here/retrieval".to_string(),
+            engine_url: "http://here".to_string(),
+            etl_url: "http://here".to_string(),
+        };
+        let silent =
+            crate::services::fakes::FakeClusterRouter::new(identity, Vec::new()).with_silent_peer();
+        let refused =
+            values_answered(&storage, &pv_query, Some(&silent), &query("NONEXIST:PV")).unwrap_err();
+        assert!(refused.contains("did not answer"), "{refused}");
+        let values =
+            values_answered(&storage, &pv_query, Some(&silent), &query("RETIRED:PV")).unwrap();
+        assert_eq!(values, [1.0]);
     }
 
     /// `getData` populates the columns from real samples.
@@ -489,7 +932,8 @@ mod tests {
         root.fields.push(("query".into(), PvField::Structure(q)));
         let req = PvField::Structure(root);
 
-        let (_desc, value) = run_get_data_rpc(&storage, pv_query.as_ref(), req).expect("rpc ok");
+        let (_desc, value) =
+            run_get_data_rpc(&storage, pv_query.as_ref(), None, None, req.clone()).expect("rpc ok");
 
         let PvField::Structure(resp) = value else {
             panic!("expected struct");
@@ -538,5 +982,330 @@ mod tests {
         } else {
             panic!("expected double values");
         }
+
+        // The same window backwards is refused.
+        let PvField::Structure(mut backwards) = req else {
+            unreachable!()
+        };
+        let Some((_, PvField::Structure(query))) = backwards.fields.first_mut() else {
+            unreachable!()
+        };
+        let (from, to) = (query.fields[1].1.clone(), query.fields[2].1.clone());
+        query.fields[1].1 = to;
+        query.fields[2].1 = from;
+        let refused = run_get_data_rpc(
+            &storage,
+            pv_query.as_ref(),
+            None,
+            None,
+            PvField::Structure(backwards),
+        );
+        assert!(refused.is_err());
+    }
+
+    /// `getData` merges a failover peer's samples, as the HTTP one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_merges_a_failover_peers_samples() {
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let at = |s: i64| SystemTime::from(year_start + chrono::Duration::seconds(s));
+        let store = |dir: &std::path::Path, samples: &[(i64, f64)]| {
+            let storage =
+                PlainPbStoragePlugin::new("sts", dir.to_path_buf(), PartitionGranularity::Year);
+            let samples: Vec<ArchiverSample> = samples
+                .iter()
+                .map(|&(s, v)| ArchiverSample::new(at(s), ArchiverValue::ScalarDouble(v)))
+                .collect();
+            async move {
+                for sample in &samples {
+                    storage
+                        .append_event_with_meta(
+                            "PV:Fo",
+                            ArchDbType::ScalarDouble,
+                            sample,
+                            &AppendMeta::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                storage.flush_writes().await.unwrap();
+                storage
+            }
+        };
+        let local_dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> =
+            Arc::new(store(local_dir.path(), &[(10, 1.0), (30, 3.0)]).await);
+        let peer_dir = tempfile::tempdir().unwrap();
+        store(peer_dir.path(), &[(20, 2.0)]).await;
+        let file = archiver_core::storage::plainpb::list_pv_pb_files_pub(peer_dir.path(), "PV:Fo")
+            .unwrap()
+            .remove(0);
+        let body = std::fs::read(file).unwrap();
+        let peer = axum::Router::new().route(
+            "/retrieval/data/getData.raw",
+            axum::routing::get(move || std::future::ready(body.clone())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let failover = FailoverState {
+            peers: vec![format!("http://{addr}/retrieval")],
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("PV:Fo", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let pv_query = RegistryRepository::new(registry);
+        let mut q = PvStructure::new("");
+        for (name, value) in [
+            ("pv", "PV:Fo".to_string()),
+            ("from", year_start.to_rfc3339()),
+            (
+                "to",
+                (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+            ),
+        ] {
+            q.fields.push((
+                name.into(),
+                PvField::Scalar(ScalarValue::String(value.into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        let (_, value) = run_get_data_rpc(
+            &storage,
+            &pv_query,
+            None,
+            Some(&failover),
+            PvField::Structure(root),
+        )
+        .expect("rpc ok");
+        let PvField::Structure(resp) = value else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(table))) =
+            resp.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let Some((_, PvField::ScalarArray(column))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value column");
+        };
+        let values: Vec<f64> = column
+            .iter()
+            .map(|v| match v {
+                ScalarValue::Double(v) => *v,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(values, [1.0, 2.0, 3.0]);
+    }
+
+    /// A summary of a text PV answers no bins, as the HTTP one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_of_a_summary_of_text_answers_no_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("T:Text", ArchDbType::ScalarString, &SampleMode::Monitor, 1)
+            .unwrap();
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for offset in [10i64, 20] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let sample =
+                ArchiverSample::new(ts.into(), ArchiverValue::ScalarString(format!("s{offset}")));
+            storage
+                .append_event_with_meta(
+                    "T:Text",
+                    ArchDbType::ScalarString,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let pv_query: Arc<dyn PvQueryRepository> =
+            Arc::new(RegistryRepository::new(registry.clone()));
+
+        let mut q = PvStructure::new("");
+        for (name, value) in [
+            ("pv", "mean_60(T:Text)".to_string()),
+            ("from", year_start.to_rfc3339()),
+            (
+                "to",
+                (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+            ),
+        ] {
+            q.fields.push((
+                name.into(),
+                PvField::Scalar(ScalarValue::String(value.into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        let (_, value) = run_get_data_rpc(
+            &storage,
+            pv_query.as_ref(),
+            None,
+            None,
+            PvField::Structure(root),
+        )
+        .expect("rpc ok");
+        let PvField::Structure(resp) = value else {
+            panic!("expected struct");
+        };
+        let Some((_, PvField::Structure(table))) =
+            resp.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value");
+        };
+        let Some((_, PvField::ScalarArray(column))) =
+            table.fields.iter().find(|(name, _)| name == "value")
+        else {
+            panic!("no value column");
+        };
+        assert!(column.is_empty(), "{column:?}");
+    }
+
+    /// `getData` reads its PV and post-processor as Java's PvaGetPVData
+    /// does: `.VAL` stripped, `fn(PV)` or `pp` naming the post-processor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_data_reads_the_pv_and_post_processor_as_java_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StoragePlugin> = Arc::new(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Year,
+        ));
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        registry
+            .register_pv("PV:Test", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let year_start = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for (offset, val) in [(10i64, 1.5), (20, 2.5)] {
+            let ts = year_start + chrono::Duration::seconds(offset);
+            let sample = ArchiverSample::new(ts.into(), ArchiverValue::ScalarDouble(val));
+            storage
+                .append_event_with_meta(
+                    "PV:Test",
+                    ArchDbType::ScalarDouble,
+                    &sample,
+                    &AppendMeta::default(),
+                )
+                .await
+                .unwrap();
+        }
+        storage.flush_writes().await.unwrap();
+        let pv_query: Arc<dyn PvQueryRepository> =
+            Arc::new(RegistryRepository::new(registry.clone()));
+
+        let values = |fields: &[(&str, &str)]| {
+            let mut q = PvStructure::new("");
+            let window = [
+                ("from", year_start.to_rfc3339()),
+                (
+                    "to",
+                    (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+                ),
+            ];
+            for (name, value) in fields
+                .iter()
+                .map(|(n, v)| (*n, v.to_string()))
+                .chain(window)
+            {
+                q.fields.push((
+                    name.into(),
+                    PvField::Scalar(ScalarValue::String(value.into())),
+                ));
+            }
+            let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+            root.fields.push(("query".into(), PvField::Structure(q)));
+            let (_, value) = run_get_data_rpc(
+                &storage,
+                pv_query.as_ref(),
+                None,
+                None,
+                PvField::Structure(root),
+            )
+            .expect("rpc ok");
+            let PvField::Structure(resp) = value else {
+                panic!("expected struct");
+            };
+            let Some((_, PvField::Structure(table))) =
+                resp.fields.iter().find(|(name, _)| name == "value")
+            else {
+                panic!("no value");
+            };
+            let Some((_, PvField::ScalarArray(column))) =
+                table.fields.iter().find(|(name, _)| name == "value")
+            else {
+                panic!("no value column");
+            };
+            column
+                .iter()
+                .map(|v| match v {
+                    ScalarValue::Double(v) => *v,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&[("pv", "PV:Test.VAL")]), [1.5, 2.5]);
+        assert_eq!(values(&[("pv", "mean_60(PV:Test.VAL)")]), [2.0]);
+        // A bin of optimized is Java's statistics waveform, whose number
+        // is its first element, the mean.
+        assert_eq!(values(&[("pv", "optimized_1(PV:Test)")]), [2.0]);
+        // Older than two weeks, usereduced keeps a 15 minute bin's first.
+        assert_eq!(values(&[("pv", "PV:Test"), ("usereduced", "true")]), [1.5]);
+
+        let mut q = PvStructure::new("");
+        for (name, value) in [
+            ("pv", "optimized_1000001(PV:Test)".to_string()),
+            ("from", year_start.to_rfc3339()),
+            (
+                "to",
+                (year_start + chrono::Duration::seconds(59)).to_rfc3339(),
+            ),
+        ] {
+            q.fields.push((
+                name.into(),
+                PvField::Scalar(ScalarValue::String(value.into())),
+            ));
+        }
+        let mut root = PvStructure::new("epics:nt/NTURI:1.0");
+        root.fields.push(("query".into(), PvField::Structure(q)));
+        assert!(
+            run_get_data_rpc(
+                &storage,
+                pv_query.as_ref(),
+                None,
+                None,
+                PvField::Structure(root)
+            )
+            .is_err(),
+            "optimized past an answer's most samples"
+        );
+        assert_eq!(values(&[("pv", "mean(PV:Test,60)")]), [2.0]);
+        assert_eq!(values(&[("pv", "PV:Test"), ("pp", "mean_60")]), [2.0]);
     }
 }

@@ -3,14 +3,17 @@ use std::time::SystemTime;
 use crate::storage::traits::EventStream;
 use crate::types::{ArchiverSample, EventStreamDesc};
 
-/// Merges multiple EventStreams in timestamp order.
-/// Assumes each input stream is already sorted by time.
+/// Merges time-ordered EventStreams into one whose timestamps strictly
+/// increase: a sample at or before the last one out is dropped. ETL copies
+/// before it deletes, so two tiers can hold the same samples; of equal
+/// timestamps the earliest stream's goes out.
 pub struct MergedEventStream {
     desc: EventStreamDesc,
     streams: Vec<Box<dyn EventStream>>,
     /// Buffer of (stream_index, sample) — one lookahead per stream.
     heads: Vec<Option<(usize, ArchiverSample)>>,
     initialized: bool,
+    last: Option<SystemTime>,
 }
 
 impl MergedEventStream {
@@ -21,6 +24,7 @@ impl MergedEventStream {
             streams,
             heads: vec![None; count],
             initialized: false,
+            last: None,
         }
     }
 
@@ -33,19 +37,8 @@ impl MergedEventStream {
         self.initialized = true;
         Ok(())
     }
-}
 
-impl EventStream for MergedEventStream {
-    fn description(&self) -> &EventStreamDesc {
-        &self.desc
-    }
-
-    fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
-        if !self.initialized {
-            self.initialize()?;
-        }
-
-        // Find the stream with the earliest timestamp.
+    fn next_merged(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
         let mut earliest_idx = None;
         let mut earliest_ts = None;
 
@@ -64,7 +57,6 @@ impl EventStream for MergedEventStream {
             None => return Ok(None),
         };
 
-        // Take the sample and advance that stream.
         let (stream_idx, sample) = self.heads[idx]
             .take()
             .expect("earliest_idx points to a Some entry");
@@ -76,41 +68,23 @@ impl EventStream for MergedEventStream {
     }
 }
 
-/// Wraps another `EventStream` and drops samples whose timestamp equals the
-/// previously emitted one. Used by failover retrieval to deduplicate when the
-/// local archiver and a peer both have identical events for the same PV.
-pub struct DedupTimestampStream {
-    inner: Box<dyn EventStream>,
-    last_ts: Option<SystemTime>,
-}
-
-impl DedupTimestampStream {
-    pub fn new(inner: Box<dyn EventStream>) -> Self {
-        Self {
-            inner,
-            last_ts: None,
-        }
-    }
-}
-
-impl EventStream for DedupTimestampStream {
+impl EventStream for MergedEventStream {
     fn description(&self) -> &EventStreamDesc {
-        self.inner.description()
+        &self.desc
     }
 
     fn next_event(&mut self) -> anyhow::Result<Option<ArchiverSample>> {
-        loop {
-            match self.inner.next_event()? {
-                Some(sample) => {
-                    if Some(sample.timestamp) == self.last_ts {
-                        continue;
-                    }
-                    self.last_ts = Some(sample.timestamp);
-                    return Ok(Some(sample));
-                }
-                None => return Ok(None),
-            }
+        if !self.initialized {
+            self.initialize()?;
         }
+        while let Some(sample) = self.next_merged()? {
+            if self.last.is_some_and(|last| sample.timestamp <= last) {
+                continue;
+            }
+            self.last = Some(sample.timestamp);
+            return Ok(Some(sample));
+        }
+        Ok(None)
     }
 }
 
@@ -178,17 +152,21 @@ mod tests {
     }
 
     #[test]
-    fn dedup_drops_duplicate_timestamps() {
-        // A and B both have a sample at t=2; merge produces 1,2,2,3 → dedup yields 1,2,3.
+    fn merge_sends_a_timestamp_once_from_the_earliest_stream() {
         let a = VecStream::new(vec![s(1, 1.0), s(2, 2.0), s(3, 3.0)]);
-        let b = VecStream::new(vec![s(2, 99.0)]); // duplicate at t=2
-        let merged = Box::new(MergedEventStream::new(
+        let b = VecStream::new(vec![s(2, 99.0), s(3, 99.0), s(4, 4.0)]);
+        let merged: Box<dyn EventStream> = Box::new(MergedEventStream::new(
             a.desc.clone(),
             vec![Box::new(a), Box::new(b)],
         ));
-        let dedup: Box<dyn EventStream> = Box::new(DedupTimestampStream::new(merged));
-        let out = drain(dedup);
-        // First t=2 sample wins (value 2.0); duplicate dropped.
-        assert_eq!(out, vec![1.0, 2.0, 3.0]);
+        assert_eq!(drain(merged), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn merge_drops_a_sample_older_than_the_last_one_out() {
+        let a = VecStream::new(vec![s(1, 1.0), s(5, 5.0), s(3, 3.0), s(6, 6.0)]);
+        let merged: Box<dyn EventStream> =
+            Box::new(MergedEventStream::new(a.desc.clone(), vec![Box::new(a)]));
+        assert_eq!(drain(merged), vec![1.0, 5.0, 6.0]);
     }
 }

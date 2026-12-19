@@ -1,9 +1,12 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::{PvRecord, PvStatus, SampleMode};
+use archiver_core::registry::{
+    Archived, ImportOver, Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode,
+};
 use archiver_core::types::ArchDbType;
+use archiver_engine::channel_manager::PvOpsHeld;
 
 // --- PvQueryRepository (sync — read-only operations) ---
 
@@ -16,7 +19,6 @@ pub trait PvQueryRepository: Send + Sync {
     fn pvs_by_status(&self, status: PvStatus) -> anyhow::Result<Vec<PvRecord>>;
     fn recently_added_pvs(&self, since: SystemTime) -> anyhow::Result<Vec<PvRecord>>;
     fn recently_modified_pvs(&self, since: SystemTime) -> anyhow::Result<Vec<PvRecord>>;
-    fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>>;
     /// Return canonical PV name: if `name` is an alias, return its target;
     /// otherwise return the input unchanged. Used by lookup paths.
     fn canonical_name(&self, name: &str) -> anyhow::Result<String>;
@@ -59,18 +61,21 @@ pub trait PvCommandRepository: Send + Sync {
     fn import_pv(
         &self,
         pv: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
-        status: PvStatus,
+        status: Option<PvStatus>,
         created_at: Option<&str>,
         prec: Option<&str>,
         egu: Option<&str>,
         alias_for: Option<&str>,
         archive_fields: &[String],
         policy_name: Option<&str>,
-    ) -> anyhow::Result<()>;
+        protocol: Protocol,
+    ) -> anyhow::Result<bool>;
 
+    fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool>;
     fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<bool>;
     fn update_policy_name(&self, pv: &str, policy_name: Option<&str>) -> anyhow::Result<bool>;
     fn add_alias(&self, alias: &str, target: &str) -> anyhow::Result<()>;
@@ -83,9 +88,12 @@ pub trait PvCommandRepository: Send + Sync {
 pub trait ArchiverQuery: Send + Sync {
     fn get_connection_info(&self, pv: &str) -> Option<ConnectionInfoDto>;
     fn get_never_connected_pvs(&self) -> Vec<String>;
+    /// Whether an archive request for `pv` has not registered it yet
+    /// (Java `PVNames.determineIfPVInWorkflow`).
+    fn archive_requested(&self, pv: &str) -> bool;
     fn get_currently_disconnected_pvs(&self) -> Vec<String>;
     /// Per-PV counter snapshots for the BPL drop / rate / connection
-    /// reports. Returns one entry per actively-archived PV.
+    /// reports: one entry per PV being archived, none for a paused one.
     fn all_pv_counters(&self) -> Vec<(String, PvCountersDto)>;
     /// One-shot live CA fetch for `pv`. Returns `None` if the PV is
     /// not actively archived; otherwise `Some(Ok(json_value))` on a
@@ -102,11 +110,12 @@ pub trait ArchiverQuery: Send + Sync {
 /// Trait-local counter snapshot. Mirrors `archiver_engine::channel_manager::
 /// PvCountersSnapshot`; we re-declare it here so handlers don't depend
 /// on the engine crate directly.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PvCountersDto {
     pub events_received: u64,
     pub events_stored: u64,
     pub first_event_unix_secs: Option<i64>,
+    pub last_event_unix_secs: Option<i64>,
     pub buffer_overflow_drops: u64,
     pub timestamp_drops: u64,
     pub type_change_drops: u64,
@@ -146,18 +155,35 @@ pub trait ArchiverCommand: Send + Sync {
     async fn archive_pv(
         &self,
         pv: &str,
-        mode: &SampleMode,
-        protocol: archiver_core::registry::Protocol,
-    ) -> anyhow::Result<()>;
+        requested: &RequestedSampling,
+        protocol: archiver_core::registry::RequestedProtocol,
+    ) -> anyhow::Result<Archived>;
+    /// End `pv`'s archive request if it has not registered the PV yet;
+    /// whether it did.
+    fn abort_archive_request(&self, pv: &str) -> bool;
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn resume_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn stop_pv(&self, pv: &str) -> anyhow::Result<()>;
     async fn destroy_pv(&self, pv: &str) -> anyhow::Result<()>;
+    /// Hold `pvs`' archive, pause, resume, stop and delete off until the
+    /// hold drops, but those done through it.
+    async fn hold_pvs(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld>;
+    async fn pause_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
+    async fn resume_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
+    /// Stop `pv` and start it again from its row once its queue drained,
+    /// even if that is after the call gave up waiting.
+    async fn restart_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
+    async fn destroy_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()>;
     /// Replace the set of EPICS metadata fields (.HIHI, .LOLO, .EGU, ...)
     /// that the engine samples alongside the main value for `pv`. Persists
     /// to the registry and (re)spawns per-field monitor tasks if the PV
     /// is currently active.
-    async fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<()>;
+    async fn update_held_archive_fields(
+        &self,
+        held: &PvOpsHeld,
+        pv: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()>;
 }
 
 // --- DTOs ---
@@ -180,6 +206,13 @@ pub struct ResolvedPeerDto {
     pub retrieval_url: String,
 }
 
+/// Service-layer mirror of `cluster::PeerLookup`.
+pub enum PeerLookupDto {
+    Owner(ResolvedPeerDto),
+    NotArchived,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerDto {
     pub name: String,
@@ -198,7 +231,17 @@ pub struct ApplianceIdentityDto {
 
 #[async_trait]
 pub trait ClusterRouter: Send + Sync {
-    async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto>;
+    /// The peer archiving each of `pvs`, in their order, asking each peer
+    /// once; none also where a peer that might did not answer.
+    async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>>;
+    /// Which peer archives `pv`, with "none does" kept apart from "one
+    /// that might did not answer".
+    async fn locate_peer(&self, pv: &str) -> PeerLookupDto;
+    /// Forget the owner `locate_peer` may have cached for `pv`.
+    fn forget_owner(&self, pv: &str);
+    /// `locate_peer` for each of `pvs`, in their order, asking each peer
+    /// once.
+    async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto>;
     fn identity_name(&self) -> &str;
     fn identity(&self) -> ApplianceIdentityDto;
     fn peers(&self) -> Vec<PeerDto>;
@@ -214,6 +257,13 @@ pub trait ClusterRouter: Send + Sync {
         mgmt_url: &str,
         endpoint: &str,
         body: axum::body::Bytes,
+    ) -> anyhow::Result<axum::response::Response>;
+    async fn proxy_mgmt_post_within(
+        &self,
+        mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: std::time::Duration,
     ) -> anyhow::Result<axum::response::Response>;
     async fn aggregate_all_pvs(&self) -> Vec<String>;
     /// Java parity (5ebf1e1 + 9b78b21): forward `&limit=N` to peers so a
@@ -235,6 +285,9 @@ pub trait ClusterRouter: Send + Sync {
     /// negatively" from "at least one peer was unreachable" so callers
     /// can surface `Appliance Down` for the latter (Java parity c2d9f9e).
     async fn remote_pv_status_detailed(&self, pv: &str) -> RemoteStatusOutcomeDto;
+    /// `remote_pv_status_detailed` for each of `pvs`, in their order,
+    /// asking each peer once.
+    async fn remote_pv_statuses_detailed(&self, pvs: &[String]) -> Vec<RemoteStatusOutcomeDto>;
     async fn proxy_retrieval(
         &self,
         peer_retrieval_url: &str,

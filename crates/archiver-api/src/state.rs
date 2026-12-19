@@ -7,8 +7,11 @@ use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 
 use archiver_core::etl::executor::EtlExecutor;
+use archiver_core::etl::pv_locks::{PvFileLocks, PvFilesHeld};
 use archiver_core::storage::traits::StoragePlugin;
+use archiver_engine::channel_manager::PvOpsHeld;
 
+use crate::errors::ApiError;
 use crate::security::RateLimiter;
 use crate::services::traits::{
     ArchiverCommand, ArchiverQuery, ClusterRouter, PvCommandRepository, PvQueryRepository,
@@ -47,6 +50,57 @@ pub struct AppState {
     /// Java parity (59f0758): operator-opt-in flag for the destructive
     /// `reassignAppliance` live-migration endpoint.
     pub reassign_appliance_enabled: bool,
+}
+
+/// What a change to PVs' stored files holds: no ETL move or other change
+/// works on their files, as a move reads, copies, then deletes a
+/// partition and the ETL still finishes a paused PV's begun moves; and no
+/// archive, pause, resume, stop or delete of them runs but through `ops`,
+/// so a PV the change found paused stays paused until it ends.
+pub struct PvsHeld {
+    pub ops: PvOpsHeld,
+    _files: Vec<PvFilesHeld>,
+}
+
+impl AppState {
+    /// Runs `op` holding `pvs`' files in every lock set of the ETL chain
+    /// (main shares one), then their engine operations: always in that
+    /// order, deletePV's. `op` runs as its own task: a dropped request
+    /// would otherwise free the locks while `op`'s file work went on on
+    /// the blocking pool, beside the next move.
+    pub async fn with_pvs_held<T, F, Fut>(&self, pvs: &[&str], op: F) -> Result<T, ApiError>
+    where
+        F: FnOnce(Arc<PvsHeld>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mut sets: Vec<PvFileLocks> = Vec::new();
+        for exec in &self.etl_chain {
+            let locks = exec.pv_locks();
+            if !sets.iter().any(|s| s.same(&locks)) {
+                sets.push(locks);
+            }
+        }
+        let pvs: Vec<String> = pvs.iter().map(|pv| pv.to_string()).collect();
+        let archiver_cmd = self.archiver_cmd.clone();
+        tokio::spawn(async move {
+            let pvs: Vec<&str> = pvs.iter().map(String::as_str).collect();
+            let mut files = Vec::new();
+            for locks in &sets {
+                files.extend(locks.lock_all(&pvs).await);
+            }
+            let ops = archiver_cmd
+                .hold_pvs(&pvs)
+                .await
+                .map_err(ApiError::internal)?;
+            let held = Arc::new(PvsHeld { ops, _files: files });
+            let out = op(held.clone()).await;
+            drop(held);
+            out
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("operation on PV files failed: {e}")))?
+    }
 }
 
 /// Middleware that records HTTP request metrics.
@@ -122,6 +176,12 @@ pub(crate) async fn api_key_auth(
         "/mgmt/bpl/getDroppedEventsBufferOverflowReport",
         "/mgmt/bpl/getDroppedEventsTimestampReport",
         "/mgmt/bpl/getDroppedEventsTypeChangeReport",
+        "/mgmt/bpl/getPVsByDroppedEventsBuffer",
+        "/mgmt/bpl/getPVsByDroppedEventsTimestamp",
+        "/mgmt/bpl/getPVsByDroppedEventsTypeChange",
+        "/mgmt/bpl/getPVsByWriteErrors",
+        "/mgmt/bpl/getStorageMetricsForAppliance",
+        "/mgmt/bpl/getETLFailures",
         "/mgmt/bpl/getLostConnectionsReport",
         "/mgmt/bpl/getCreationTimeReportForAppliance",
         "/mgmt/bpl/cleanUpAnyImmortalChannels",
@@ -129,8 +189,14 @@ pub(crate) async fn api_key_auth(
         "/mgmt/bpl/getLatestMetaDataAction",
         "/mgmt/bpl/pvStatusAction",
     ];
-    let is_read_only_mgmt =
-        request.method() == axum::http::Method::GET && READ_ONLY_MGMT_PATHS.contains(&path);
+    // A peer asks getPVStatus for a batch by POST; a getMatchingPVs POST,
+    // whose patterns each fan out to every peer, or one for the engine's
+    // values, each a live read, still needs a key.
+    let is_read_only_mgmt = match *request.method() {
+        axum::http::Method::GET => READ_ONLY_MGMT_PATHS.contains(&path),
+        axum::http::Method::POST => path == "/mgmt/bpl/getPVStatus",
+        _ => false,
+    };
 
     if is_exempt || is_read_only_mgmt {
         return next.run(request).await;

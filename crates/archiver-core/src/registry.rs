@@ -4,8 +4,8 @@
 //! This is metadata only — time-series data lives in PlainPB files.
 
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -17,7 +17,8 @@ use crate::types::ArchDbType;
 ///
 /// Selected from a `pva://` / `ca://` prefix on the user-supplied name.
 /// Unprefixed names default to [`Protocol::Ca`] for Java EAA parity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// Channel Access (the original EPICS protocol).
     #[default]
@@ -59,16 +60,41 @@ pub fn normalize_pv_name(name: &str) -> &str {
     name.strip_suffix(".VAL").unwrap_or(name)
 }
 
-/// Like [`normalize_pv_name`] but also reports the protocol the prefix
-/// asked for. Returns `(Protocol::Ca, name)` when no prefix is present.
-pub fn parse_pv_with_protocol(name: &str) -> (Protocol, &str) {
-    if let Some(rest) = name.strip_prefix("pva://") {
-        (Protocol::Pva, rest.strip_suffix(".VAL").unwrap_or(rest))
-    } else if let Some(rest) = name.strip_prefix("ca://") {
-        (Protocol::Ca, rest.strip_suffix(".VAL").unwrap_or(rest))
-    } else {
-        (Protocol::Ca, name.strip_suffix(".VAL").unwrap_or(name))
+/// The protocol an archive request asked for. A bare name names none,
+/// and is archived over CA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedProtocol {
+    Named(Protocol),
+    Unnamed,
+}
+
+impl RequestedProtocol {
+    /// The protocol to archive with.
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Named(p) => p,
+            Self::Unnamed => Protocol::default(),
+        }
     }
+}
+
+impl From<Protocol> for RequestedProtocol {
+    fn from(p: Protocol) -> Self {
+        Self::Named(p)
+    }
+}
+
+/// Like [`normalize_pv_name`] but also reports the protocol the prefix
+/// asked for.
+pub fn parse_pv_with_protocol(name: &str) -> (RequestedProtocol, &str) {
+    let (protocol, rest) = if let Some(rest) = name.strip_prefix("pva://") {
+        (Protocol::Pva.into(), rest)
+    } else if let Some(rest) = name.strip_prefix("ca://") {
+        (Protocol::Ca.into(), rest)
+    } else {
+        (RequestedProtocol::Unnamed, name)
+    };
+    (protocol, rest.strip_suffix(".VAL").unwrap_or(rest))
 }
 
 /// Strip a trailing `.<FIELD>` suffix (e.g. `.HIHI`, `.LOLO`, `.DESC`) from
@@ -109,12 +135,8 @@ pub fn is_valid_pv_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 256 {
         return false;
     }
-    // `/` is the on-disk form of `:` (`pv_name_to_key` maps `:` → `/`),
-    // so a `/` in a PV name would alias another PV's partition files
-    // (`A/B` and `A:B` → one file, two writer slots) and could not be
-    // inverted by `pv_name_from_path`. Rejecting it keeps the key
-    // encoding injective, which every path-derived lookup (ETL, evict,
-    // truncate) relies on.
+    // `/` is the on-disk form of `:` and `-`, so `A/B` would share
+    // `A:B`'s partition files.
     if name.contains('/') {
         return false;
     }
@@ -134,6 +156,9 @@ pub fn is_valid_pv_name(name: &str) -> bool {
             return false;
         }
     }
+    if name.split([':', '-']).any(|c| c == ".." || c == ".") {
+        return false;
+    }
     !name.chars().any(|c| {
         c == '\0'
             || c == '\\'
@@ -143,6 +168,57 @@ pub fn is_valid_pv_name(name: &str) -> bool {
             // could surprise downstream tools that re-parse the name.
             || matches!(c, '|' | '&' | ';' | '`' | '$' | '"' | '\'' | '*' | '?')
     })
+}
+
+/// Keep `pv`'s archive request, made at `requested_at`, unless one is
+/// kept already.
+fn insert_archive_request(
+    conn: &Connection,
+    pv: &str,
+    sampling: &RequestedSampling,
+    protocol: RequestedProtocol,
+    requested_at: &str,
+) -> anyhow::Result<()> {
+    let (mode, explicit) = match sampling {
+        RequestedSampling::Explicit(mode) => (mode, true),
+        RequestedSampling::Fallback(mode) => (mode, false),
+    };
+    let (mode_str, period) = mode.to_db()?;
+    let protocol = match protocol {
+        RequestedProtocol::Named(p) => Some(p.as_str()),
+        RequestedProtocol::Unnamed => None,
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO archive_requests
+         (pv_name, sample_mode, sample_period, explicit, protocol, requested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![pv, mode_str, period, explicit, protocol, requested_at],
+    )?;
+    Ok(())
+}
+
+/// Two PVs with one storage key would write the same partition files.
+/// Equal keys imply equal names once the separators are removed, which
+/// is what `idx_pv_key_chars` indexes.
+fn refuse_shared_storage_key(conn: &Connection, pv_name: &str) -> anyhow::Result<()> {
+    let key = crate::storage::plainpb::pv_name_to_key(pv_name);
+    let chars = pv_name.replace([':', '-'], "");
+    let mut stmt = conn.prepare_cached(
+        "SELECT pv_name FROM pv_info
+         WHERE replace(replace(pv_name, ':', ''), '-', '') = ?1
+           AND alias_for IS NULL AND pv_name != ?2",
+    )?;
+    let others = stmt.query_map(params![chars, pv_name], |r| r.get::<_, String>(0))?;
+    for other in others {
+        let other = other?;
+        if crate::storage::plainpb::pv_name_to_key(&other) == key {
+            anyhow::bail!(
+                "'{pv_name}' would share storage with the archived PV '{other}' \
+                 (':' and '-' both map to '/')"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// PV archiving status.
@@ -172,7 +248,7 @@ impl PvStatus {
 }
 
 impl std::str::FromStr for PvStatus {
-    type Err = std::convert::Infallible;
+    type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
@@ -181,7 +257,7 @@ impl std::str::FromStr for PvStatus {
             "error" => Self::Error,
             "inactive" => Self::Inactive,
             "alias" => Self::Alias,
-            _ => Self::Active,
+            _ => anyhow::bail!("unknown status {s:?}"),
         })
     }
 }
@@ -193,19 +269,83 @@ pub enum SampleMode {
     Scan { period_secs: f64 },
 }
 
+/// The sampling an archive request carries. A matching policy replaces
+/// a `Fallback` but not an `Explicit` one; Java treats a request that
+/// names a samplingperiod as explicit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestedSampling {
+    Explicit(SampleMode),
+    Fallback(SampleMode),
+}
+
+/// What an archive request did: started archiving its PV, or, the PV
+/// not connected, was kept to be tried again, or found the PV already
+/// archived or requested (Java's "Already submitted").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Archived {
+    Started,
+    Kept,
+    AlreadySubmitted,
+}
+
+/// An archive request whose PV has not connected yet: Java's archive PV
+/// workflow, which outlives a restart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchiveRequest {
+    pub pv_name: String,
+    pub sampling: RequestedSampling,
+    pub protocol: RequestedProtocol,
+    pub requested_at: SystemTime,
+}
+
+/// Java's ArchivePVAction.minimumSamplingPeriod default.
+pub const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
+
 impl SampleMode {
-    fn to_db(&self) -> (&str, f64) {
+    /// The period of a scan, `None` for a monitor.
+    pub fn scan_period(&self) -> Option<std::time::Duration> {
         match self {
-            Self::Monitor => ("monitor", 0.0),
-            Self::Scan { period_secs } => ("scan", *period_secs),
+            Self::Monitor => None,
+            Self::Scan { period_secs } => Some(std::time::Duration::from_secs_f64(*period_secs)),
         }
     }
 
-    fn from_db(mode: &str, period: f64) -> Self {
+    /// A scan every `period_secs`, raised to [`MIN_SCAN_PERIOD_SECS`] as
+    /// Java does. A period no timer can run, not finite or past what a
+    /// `Duration` holds, is refused.
+    pub fn scan(period_secs: f64) -> anyhow::Result<Self> {
+        let period = period_secs.max(MIN_SCAN_PERIOD_SECS);
+        if !period_secs.is_finite() || std::time::Duration::try_from_secs_f64(period).is_err() {
+            anyhow::bail!(
+                "sampling period {period_secs} is not a number of seconds a timer can run"
+            );
+        }
+        Ok(Self::Scan {
+            period_secs: period,
+        })
+    }
+
+    fn to_db(&self) -> anyhow::Result<(&str, f64)> {
+        match self {
+            Self::Monitor => Ok(("monitor", 0.0)),
+            Self::Scan { period_secs } if Self::scan(*period_secs)? == *self => {
+                Ok(("scan", *period_secs))
+            }
+            Self::Scan { period_secs } => {
+                anyhow::bail!("sampling period {period_secs} is below {MIN_SCAN_PERIOD_SECS}s")
+            }
+        }
+    }
+
+    /// A row an older build wrote may hold a period [`Self::scan`] refuses;
+    /// it is read by the same rule, and one with no finite period as a
+    /// monitor.
+    fn from_db(pv_name: &str, mode: &str, period: f64) -> Self {
         match mode {
-            "scan" => Self::Scan {
-                period_secs: period,
-            },
+            "scan" => Self::scan(period).unwrap_or_else(|e| {
+                tracing::warn!(pv = pv_name, "{e}; archiving it as a monitor");
+                Self::Monitor
+            }),
             _ => Self::Monitor,
         }
     }
@@ -241,6 +381,19 @@ pub struct PvRecord {
 /// SQLite-backed PV metadata registry.
 pub struct PvRegistry {
     conn: Mutex<Connection>,
+    /// Told the name of each kept archive request a row for the name
+    /// ends, whoever wrote the row: the engine keeps the request too.
+    request_ended: RwLock<Option<RequestEnded>>,
+}
+
+type RequestEnded = Box<dyn Fn(&str) + Send + Sync>;
+
+/// The row [`PvRegistry::import_pv`] writes over: none, for a name no
+/// row has, or the one already under the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOver {
+    Nothing,
+    Row,
 }
 
 impl PvRegistry {
@@ -255,6 +408,7 @@ impl PvRegistry {
         let conn = Connection::open(path)?;
         let registry = Self {
             conn: Mutex::new(conn),
+            request_ended: RwLock::new(None),
         };
         registry.init_schema()?;
         Ok(registry)
@@ -265,6 +419,7 @@ impl PvRegistry {
         let conn = Connection::open_in_memory()?;
         let registry = Self {
             conn: Mutex::new(conn),
+            request_ended: RwLock::new(None),
         };
         registry.init_schema()?;
         Ok(registry)
@@ -296,6 +451,15 @@ impl PvRegistry {
 
             CREATE INDEX IF NOT EXISTS idx_pv_status ON pv_info(status);
             CREATE INDEX IF NOT EXISTS idx_pv_prefix ON pv_info(pv_name COLLATE NOCASE);
+
+            CREATE TABLE IF NOT EXISTS archive_requests (
+                pv_name         TEXT PRIMARY KEY NOT NULL,
+                sample_mode     TEXT NOT NULL,
+                sample_period   REAL NOT NULL,
+                explicit        INTEGER NOT NULL,
+                protocol        TEXT,
+                requested_at    TEXT NOT NULL
+            );
             ",
         )?;
         // Step 2: migrations for tables created with older schemas. Each statement
@@ -320,7 +484,9 @@ impl PvRegistry {
         // so an upgraded database has the columns to index.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_pv_alias \
-             ON pv_info(alias_for) WHERE alias_for IS NOT NULL;",
+             ON pv_info(alias_for) WHERE alias_for IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_pv_key_chars \
+             ON pv_info(replace(replace(pv_name, ':', ''), '-', ''));",
         )?;
         // Step 4: rows registered before the element-count rule lived
         // here hold a scalar dbr_type with element_count > 1 (CA
@@ -367,12 +533,13 @@ impl PvRegistry {
         dbr_type: ArchDbType,
         sample_mode: &SampleMode,
         element_count: i32,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ArchiveRequest>> {
         self.register_pv_with_protocol(pv_name, dbr_type, sample_mode, element_count, Protocol::Ca)
     }
 
     /// Register a new PV for archiving, recording which wire protocol the
-    /// engine should use (CA vs PVA).
+    /// engine should use (CA vs PVA); the archive request it ended, which
+    /// [`Self::unregister_pv`] gives back.
     pub fn register_pv_with_protocol(
         &self,
         pv_name: &str,
@@ -380,7 +547,7 @@ impl PvRegistry {
         sample_mode: &SampleMode,
         element_count: i32,
         protocol: Protocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ArchiveRequest>> {
         if !is_valid_pv_name(pv_name) {
             anyhow::bail!("invalid PV name: {pv_name:?}");
         }
@@ -404,7 +571,8 @@ impl PvRegistry {
         if let Some((_, Some(target))) = &existing {
             anyhow::bail!("'{pv_name}' is an alias for '{target}'; archive the target PV instead");
         }
-        // Only changeTypeForPV (import_pv, after converting the stored
+        refuse_shared_storage_key(&conn, pv_name)?;
+        // Only changeTypeForPV (retype_pv, after converting the stored
         // partitions) may change a PV's type. A re-archive that finds
         // another native type at the IOC would flip the registry while
         // the current partition keeps its header type, and every append
@@ -419,7 +587,7 @@ impl PvRegistry {
             );
         }
         let now = Utc::now().to_rfc3339();
-        let (mode_str, period) = sample_mode.to_db();
+        let (mode_str, period) = sample_mode.to_db()?;
 
         // UPSERT, not INSERT OR REPLACE: REPLACE deletes the row and
         // re-inserts only the columns named here, which nulled
@@ -441,7 +609,7 @@ impl PvRegistry {
                  protocol = excluded.protocol",
             params![pv_name, dbr_type as i32, mode_str, period, element_count, now, protocol.as_str()],
         )?;
-        Ok(())
+        self.end_archive_request(&conn, pv_name)
     }
 
     /// Update PV status (active, paused, error).
@@ -648,10 +816,21 @@ impl PvRegistry {
     pub fn update_sample_mode(&self, pv_name: &str, mode: &SampleMode) -> anyhow::Result<bool> {
         let conn = self.lock_conn()?;
         let now = Utc::now().to_rfc3339();
-        let (mode_str, period) = mode.to_db();
+        let (mode_str, period) = mode.to_db()?;
         let rows = conn.execute(
             "UPDATE pv_info SET sample_mode = ?1, sample_period = ?2, updated_at = ?3 WHERE pv_name = ?4",
             params![mode_str, period, now, pv_name],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Set a PV's DBR type: changeTypeForPV's, once it has converted the
+    /// PV's stored partitions to `dbr_type`.
+    pub fn retype_pv(&self, pv_name: &str, dbr_type: ArchDbType) -> anyhow::Result<bool> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute(
+            "UPDATE pv_info SET dbr_type = ?1, updated_at = ?2 WHERE pv_name = ?3",
+            params![dbr_type as i32, Utc::now().to_rfc3339(), pv_name],
         )?;
         Ok(rows > 0)
     }
@@ -672,49 +851,20 @@ impl PvRegistry {
         Ok(rows > 0)
     }
 
-    /// Import a PV with default CA protocol — backwards-compatible
-    /// wrapper around [`import_pv_with_protocol`].
+    /// Import a PV with all fields in a single SQL operation.
+    /// Used during config import to atomically set status, created_at, and metadata.
+    /// With no `status`, a row already there keeps its own and a new one
+    /// starts paused. Writes only over what `over` names, and is false,
+    /// writing nothing, when the name's row is otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn import_pv(
         &self,
         pv_name: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         sample_mode: &SampleMode,
         element_count: i32,
-        status: PvStatus,
-        created_at: Option<&str>,
-        prec: Option<&str>,
-        egu: Option<&str>,
-        alias_for: Option<&str>,
-        archive_fields: &[String],
-        policy_name: Option<&str>,
-    ) -> anyhow::Result<()> {
-        self.import_pv_with_protocol(
-            pv_name,
-            dbr_type,
-            sample_mode,
-            element_count,
-            status,
-            created_at,
-            prec,
-            egu,
-            alias_for,
-            archive_fields,
-            policy_name,
-            Protocol::Ca,
-        )
-    }
-
-    /// Import a PV with all fields in a single SQL operation.
-    /// Used during config import to atomically set status, created_at, and metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub fn import_pv_with_protocol(
-        &self,
-        pv_name: &str,
-        dbr_type: ArchDbType,
-        sample_mode: &SampleMode,
-        element_count: i32,
-        status: PvStatus,
+        status: Option<PvStatus>,
         created_at: Option<&str>,
         prec: Option<&str>,
         egu: Option<&str>,
@@ -722,7 +872,7 @@ impl PvRegistry {
         archive_fields: &[String],
         policy_name: Option<&str>,
         protocol: Protocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         if !is_valid_pv_name(pv_name) {
             anyhow::bail!("invalid PV name: {pv_name:?}");
         }
@@ -731,10 +881,69 @@ impl PvRegistry {
         {
             anyhow::bail!("invalid alias target: {target:?}");
         }
+        // Every other-status query leaves alias rows out by this status.
+        let keep_status = status.is_none();
+        let status = match (alias_for, status) {
+            (Some(_), _) => PvStatus::Alias,
+            (None, Some(PvStatus::Alias)) => anyhow::bail!("'{pv_name}' is an alias of no PV"),
+            (None, status) => status.unwrap_or(PvStatus::Paused),
+        };
         let dbr_type = dbr_type.with_element_count(element_count);
         let conn = self.lock_conn()?;
+        match alias_for {
+            None => refuse_shared_storage_key(&conn, pv_name)?,
+            // An alias lives with its PV, where a change to it is sent.
+            Some(target) => {
+                let target_alias: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT alias_for FROM pv_info WHERE pv_name = ?1",
+                        params![target],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match target_alias {
+                    None => anyhow::bail!("alias target '{target}' is not a PV here"),
+                    Some(Some(_)) => anyhow::bail!(
+                        "alias target '{target}' is itself an alias; aliases of aliases are not allowed"
+                    ),
+                    Some(None) => {}
+                }
+            }
+        }
+        let stored: Option<(i32, bool)> = conn
+            .query_row(
+                "SELECT dbr_type, alias_for IS NOT NULL FROM pv_info WHERE pv_name = ?1",
+                params![pv_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        // Decided under the lock the write takes: a row made or removed
+        // since the caller looked is neither written over nor made again.
+        if stored.is_some() != (over == ImportOver::Row) {
+            return Ok(false);
+        }
+        // A PV's channel keeps running under its name, which an alias row
+        // would route elsewhere; only addAlias, removeAlias and deletePV
+        // change what a name is.
+        if let Some((_, stored_alias)) = stored
+            && stored_alias != alias_for.is_some()
+        {
+            match stored_alias {
+                true => anyhow::bail!("'{pv_name}' is an alias; an import cannot make it a PV"),
+                false => anyhow::bail!("'{pv_name}' is a PV; an import cannot make it an alias"),
+            }
+        }
+        if let Some((stored, _)) = stored
+            && stored != dbr_type as i32
+        {
+            anyhow::bail!(
+                "'{pv_name}' is registered as {:?}; an import cannot change it to \
+                 {dbr_type:?} — use changeTypeForPV",
+                ArchDbType::from_i32(stored)
+            );
+        }
         let now = Utc::now().to_rfc3339();
-        let (mode_str, period) = sample_mode.to_db();
+        let (mode_str, period) = sample_mode.to_db()?;
         let created = created_at.unwrap_or(&now);
         let archive_fields_json = if archive_fields.is_empty() {
             None
@@ -756,7 +965,7 @@ impl PvRegistry {
                  dbr_type = excluded.dbr_type,
                  sample_mode = excluded.sample_mode,
                  sample_period = excluded.sample_period,
-                 status = excluded.status,
+                 status = CASE WHEN ?15 THEN pv_info.status ELSE excluded.status END,
                  element_count = excluded.element_count,
                  created_at = excluded.created_at,
                  updated_at = excluded.updated_at,
@@ -781,9 +990,10 @@ impl PvRegistry {
                 archive_fields_json,
                 policy_name,
                 protocol.as_str(),
+                keep_status,
             ],
         )?;
-        Ok(())
+        self.end_archive_request(&conn, pv_name).map(|_| true)
     }
 
     /// Set or clear the archive_fields list for a PV.
@@ -870,7 +1080,115 @@ impl PvRegistry {
              VALUES (?1, ?2, ?3, ?4, 'alias', ?5, ?6, ?6, ?7)",
             params![alias, dbr_type, mode, period, ec, now, target],
         )?;
+        self.end_archive_request(&conn, alias).map(drop)
+    }
+
+    /// Tell `ended` the name of each kept archive request a row for the
+    /// name ends from now on, in place of whatever was told before.
+    pub fn on_archive_request_ended(&self, ended: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .request_ended
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(ended));
+    }
+
+    /// A name with a row is no longer waiting to be archived; the request
+    /// it ended, if one was kept.
+    fn end_archive_request(
+        &self,
+        conn: &Connection,
+        pv: &str,
+    ) -> anyhow::Result<Option<ArchiveRequest>> {
+        let request = conn
+            .query_row(
+                "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+                 FROM archive_requests WHERE pv_name = ?1",
+                params![pv],
+                row_to_archive_request,
+            )
+            .optional()?;
+        conn.execute(
+            "DELETE FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+        )?;
+        if request.is_some()
+            && let Some(ended) = &*self
+                .request_ended
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+        {
+            ended(pv);
+        }
+        Ok(request)
+    }
+
+    /// Keep `pv`'s archive request until its PV connects; a request
+    /// already kept keeps its first time. When it was first made.
+    pub fn put_archive_request(
+        &self,
+        pv: &str,
+        sampling: &RequestedSampling,
+        protocol: RequestedProtocol,
+    ) -> anyhow::Result<SystemTime> {
+        let conn = self.lock_conn()?;
+        insert_archive_request(&conn, pv, sampling, protocol, &Utc::now().to_rfc3339())?;
+        let request = conn.query_row(
+            "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+             FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+            row_to_archive_request,
+        )?;
+        Ok(request.requested_at)
+    }
+
+    /// Whether an archive request for `pv` is kept.
+    pub fn has_archive_request(&self, pv: &str) -> anyhow::Result<bool> {
+        let kept = self
+            .lock_conn()?
+            .query_row(
+                "SELECT 1 FROM archive_requests WHERE pv_name = ?1",
+                params![pv],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(kept.is_some())
+    }
+
+    /// Undo the registration of `pv` that ended `request`: the row goes
+    /// and the request is kept again as it was.
+    pub fn unregister_pv(&self, pv: &str, request: Option<&ArchiveRequest>) -> anyhow::Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM pv_info WHERE pv_name = ?1", params![pv])?;
+        if let Some(r) = request {
+            let requested_at = DateTime::<Utc>::from(r.requested_at).to_rfc3339();
+            insert_archive_request(&tx, pv, &r.sampling, r.protocol, &requested_at)?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Forget `pv`'s archive request: its PV was archived, or the request
+    /// was aborted or given up.
+    pub fn remove_archive_request(&self, pv: &str) -> anyhow::Result<()> {
+        self.lock_conn()?.execute(
+            "DELETE FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+        )?;
+        Ok(())
+    }
+
+    /// The archive requests kept, oldest first.
+    pub fn archive_requests(&self) -> anyhow::Result<Vec<ArchiveRequest>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+             FROM archive_requests ORDER BY requested_at, pv_name",
+        )?;
+        let requests = stmt
+            .query_map([], row_to_archive_request)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(requests)
     }
 
     /// Remove an alias row. Returns true if removed, false if the row was not
@@ -956,29 +1274,6 @@ impl PvRegistry {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(records)
     }
-
-    /// Get real PVs that have not received events for longer than the
-    /// threshold duration. Only returns PVs that have a last_timestamp.
-    /// Aliases are excluded — they don't carry event timestamps.
-    pub fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>> {
-        let conn = self.lock_conn()?;
-        let cutoff = SystemTime::now()
-            .checked_sub(threshold)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let cutoff_str = DateTime::<Utc>::from(cutoff).to_rfc3339();
-        let mut stmt = conn.prepare(
-            "SELECT pv_name, dbr_type, sample_mode, sample_period, status, element_count,
-                    last_timestamp, created_at, updated_at, prec, egu,
-                    alias_for, archive_fields, policy_name, protocol
-             FROM pv_info WHERE last_timestamp IS NOT NULL AND last_timestamp < ?1
-                            AND alias_for IS NULL
-             ORDER BY last_timestamp ASC",
-        )?;
-        let records = stmt
-            .query_map(params![cutoff_str], row_to_record)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(records)
-    }
 }
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<PvRecord> {
@@ -1015,10 +1310,11 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<PvRecord> {
         .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
         .unwrap_or_default();
 
+    let sample_mode = SampleMode::from_db(&pv_name, &sample_mode_str, sample_period);
     Ok(PvRecord {
         pv_name,
         dbr_type: ArchDbType::from_i32(dbr_type_i).unwrap_or(ArchDbType::ScalarDouble),
-        sample_mode: SampleMode::from_db(&sample_mode_str, sample_period),
+        sample_mode,
         status: status_str.parse().unwrap_or(PvStatus::Active),
         element_count,
         last_timestamp,
@@ -1037,6 +1333,30 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<PvRecord> {
     })
 }
 
+fn row_to_archive_request(row: &rusqlite::Row) -> rusqlite::Result<ArchiveRequest> {
+    let pv_name: String = row.get(0)?;
+    let mode: String = row.get(1)?;
+    let period: f64 = row.get(2)?;
+    let explicit: bool = row.get(3)?;
+    let protocol: Option<String> = row.get(4)?;
+    let requested_at: String = row.get(5)?;
+    let mode = SampleMode::from_db(&pv_name, &mode, period);
+    Ok(ArchiveRequest {
+        sampling: match explicit {
+            true => RequestedSampling::Explicit(mode),
+            false => RequestedSampling::Fallback(mode),
+        },
+        protocol: protocol
+            .as_deref()
+            .and_then(Protocol::parse)
+            .map_or(RequestedProtocol::Unnamed, RequestedProtocol::Named),
+        requested_at: DateTime::parse_from_rfc3339(&requested_at)
+            .map(|dt| dt.with_timezone(&Utc).into())
+            .unwrap_or_else(|_| SystemTime::now()),
+        pv_name,
+    })
+}
+
 /// SQLite returns generic `Error` for ALTER TABLE failures. Match on the
 /// message because rusqlite doesn't expose a structured "duplicate column"
 /// extended-code; the SQLite error string is `duplicate column name: <name>`.
@@ -1051,6 +1371,45 @@ fn is_duplicate_column_error(e: &rusqlite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// Registering a name ends its kept request and returns it; undoing
+    /// the registration keeps it again as it was.
+    #[test]
+    fn an_undone_registration_keeps_the_request_it_ended() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let sampling = RequestedSampling::Fallback(SampleMode::Scan { period_secs: 2.0 });
+        reg.put_archive_request("PV:Kept", &sampling, Protocol::Pva.into())
+            .unwrap();
+        let before = reg.archive_requests().unwrap();
+        let ended = reg
+            .register_pv("PV:Kept", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        assert_eq!(ended.as_ref(), before.first());
+        assert!(reg.archive_requests().unwrap().is_empty());
+
+        reg.unregister_pv("PV:Kept", ended.as_ref()).unwrap();
+        assert!(reg.get_pv("PV:Kept").unwrap().is_none());
+        assert_eq!(reg.archive_requests().unwrap(), before);
+
+        let none = reg
+            .register_pv("PV:New", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn a_bare_name_is_archived_over_ca() {
+        let (p, name) = parse_pv_with_protocol("PV:A.VAL");
+        assert_eq!((p, name), (RequestedProtocol::Unnamed, "PV:A"));
+        assert_eq!(p.protocol(), Protocol::Ca);
+        let (p, name) = parse_pv_with_protocol("ca://PV:A");
+        assert_eq!(name, "PV:A");
+        assert_eq!(p.protocol(), Protocol::Ca);
+        let (p, name) = parse_pv_with_protocol("pva://PV:A.VAL");
+        assert_eq!(name, "PV:A");
+        assert_eq!(p.protocol(), Protocol::Pva);
+    }
 
     /// Re-registering an existing PV updates only the columns
     /// register_pv owns; metadata and the committed last_timestamp
@@ -1101,12 +1460,275 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_period_without_a_timer_is_never_stored() {
+        let reg = PvRegistry::in_memory().unwrap();
+        for period_secs in [f64::INFINITY, f64::NAN, 0.0, -1.0, 0.05, 2e19] {
+            let mode = SampleMode::Scan { period_secs };
+            assert!(
+                reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &mode, 1)
+                    .is_err(),
+                "{period_secs}"
+            );
+        }
+        assert!(reg.get_pv("PV:Scan").unwrap().is_none());
+        assert!(SampleMode::scan(f64::INFINITY).is_err());
+        assert!(SampleMode::scan(f64::NAN).is_err());
+        assert!(SampleMode::scan(2e19).is_err());
+        assert_eq!(
+            SampleMode::scan(-1.0).unwrap(),
+            SampleMode::Scan {
+                period_secs: MIN_SCAN_PERIOD_SECS
+            }
+        );
+        reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        assert!(
+            reg.update_sample_mode("PV:Scan", &SampleMode::Scan { period_secs: 0.0 })
+                .is_err()
+        );
+        assert_eq!(
+            reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode,
+            SampleMode::Monitor
+        );
+    }
+
+    /// An import keeps what a name is: it does not make a PV an alias,
+    /// or an alias a PV.
+    #[test]
+    fn an_import_keeps_a_names_kind() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("REAL:PV", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        reg.register_pv(
+            "OTHER:PV",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+        reg.add_alias("OLD:Name", "OTHER:PV").unwrap();
+        let import = |pv: &str, alias_for: Option<&str>| {
+            reg.import_pv(
+                pv,
+                ImportOver::Row,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                Some(PvStatus::Active),
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import("REAL:PV", Some("OTHER:PV")).is_err());
+        assert!(reg.get_pv("REAL:PV").unwrap().unwrap().alias_for.is_none());
+        assert!(import("OLD:Name", None).is_err());
+        assert_eq!(
+            reg.get_pv("OLD:Name").unwrap().unwrap().status,
+            PvStatus::Alias
+        );
+        assert!(import("REAL:PV", None).unwrap());
+    }
+
+    /// A kept archive request reads back as made, keeps the time it was
+    /// first made, and is gone once removed.
+    #[test]
+    fn an_archive_request_is_kept_until_removed() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let scan = RequestedSampling::Explicit(SampleMode::scan(2.0).unwrap());
+        let first = reg
+            .put_archive_request("PV:Late", &scan, Protocol::Pva.into())
+            .unwrap();
+        let again = reg
+            .put_archive_request(
+                "PV:Late",
+                &RequestedSampling::Fallback(SampleMode::Monitor),
+                RequestedProtocol::Unnamed,
+            )
+            .unwrap();
+        assert_eq!(again, first);
+        reg.put_archive_request(
+            "PV:Other",
+            &RequestedSampling::Fallback(SampleMode::Monitor),
+            RequestedProtocol::Unnamed,
+        )
+        .unwrap();
+        let requests = reg.archive_requests().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].pv_name, "PV:Late");
+        assert_eq!(requests[0].sampling, scan);
+        assert_eq!(requests[0].protocol, Protocol::Pva.into());
+        assert_eq!(requests[1].protocol, RequestedProtocol::Unnamed);
+        reg.remove_archive_request("PV:Late").unwrap();
+        assert_eq!(reg.archive_requests().unwrap().len(), 1);
+    }
+
+    /// Every way a name gets a row ends the request kept for it, and says
+    /// so, so the request cannot outlive a PV registered and removed
+    /// meanwhile.
+    #[test]
+    fn a_row_for_the_name_ends_its_archive_request() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let told = std::sync::Arc::new(Mutex::new(Vec::new()));
+        reg.on_archive_request_ended({
+            let told = told.clone();
+            move |pv| told.lock().unwrap().push(pv.to_string())
+        });
+        let request = |pv: &str| {
+            reg.put_archive_request(
+                pv,
+                &RequestedSampling::Fallback(SampleMode::Monitor),
+                RequestedProtocol::Unnamed,
+            )
+            .unwrap();
+        };
+        let monitor = SampleMode::Monitor;
+        request("REQ:Registered");
+        reg.register_pv("REQ:Registered", ArchDbType::ScalarDouble, &monitor, 1)
+            .unwrap();
+        assert!(!reg.has_archive_request("REQ:Registered").unwrap());
+
+        request("REQ:Imported");
+        let imported = reg
+            .import_pv(
+                "REQ:Imported",
+                ImportOver::Nothing,
+                ArchDbType::ScalarDouble,
+                &monitor,
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+            .unwrap();
+        assert!(imported);
+        assert!(!reg.has_archive_request("REQ:Imported").unwrap());
+
+        request("REQ:Alias");
+        reg.add_alias("REQ:Alias", "REQ:Registered").unwrap();
+        assert!(!reg.has_archive_request("REQ:Alias").unwrap());
+
+        request("REQ:Other");
+        assert!(reg.has_archive_request("REQ:Other").unwrap());
+        reg.register_pv("REQ:Unrequested", ArchDbType::ScalarDouble, &monitor, 1)
+            .unwrap();
+        assert_eq!(
+            *told.lock().unwrap(),
+            ["REQ:Registered", "REQ:Imported", "REQ:Alias"]
+        );
+    }
+
+    /// An alias row always has the status every other-status query
+    /// leaves out, and only an alias row has it.
+    #[test]
+    fn an_imported_alias_has_the_alias_status() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let import = |pv: &str, status, alias_for| {
+            reg.import_pv(
+                pv,
+                ImportOver::Nothing,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                Some(status),
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import("PV:Real", PvStatus::Active, None).unwrap());
+        assert!(import("PV:Alias", PvStatus::Active, Some("PV:Real")).unwrap());
+        assert_eq!(
+            reg.get_pv("PV:Alias").unwrap().unwrap().status,
+            PvStatus::Alias
+        );
+        assert!(import("PV:Lone", PvStatus::Alias, None).is_err());
+        assert!(reg.get_pv("PV:Lone").unwrap().is_none());
+    }
+
+    /// An older build stored any period; a row read back holds one a scan
+    /// timer can run, or none.
+    #[test]
+    fn a_stored_scan_period_is_read_by_the_rule_it_is_written_by() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let mode = SampleMode::Scan { period_secs: 1.0 };
+        reg.register_pv("PV:Scan", ArchDbType::ScalarDouble, &mode, 1)
+            .unwrap();
+        for (stored, read) in [
+            (0.0, SampleMode::scan(MIN_SCAN_PERIOD_SECS).unwrap()),
+            (-1.0, SampleMode::scan(MIN_SCAN_PERIOD_SECS).unwrap()),
+            (f64::INFINITY, SampleMode::Monitor),
+            (2e19, SampleMode::Monitor),
+        ] {
+            reg.lock_conn()
+                .unwrap()
+                .execute(
+                    "UPDATE pv_info SET sample_period = ?1 WHERE pv_name = 'PV:Scan'",
+                    [stored],
+                )
+                .unwrap();
+            let got = reg.get_pv("PV:Scan").unwrap().unwrap().sample_mode;
+            assert_eq!(got, read, "{stored}");
+            let _ = got.scan_period();
+        }
+    }
+
+    #[test]
+    fn a_pv_sharing_another_pvs_storage_key_is_refused() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let register =
+            |pv: &str| reg.register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1);
+        let import = |pv: &str, over, alias_for: Option<&str>| {
+            reg.import_pv(
+                pv,
+                over,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                Some(PvStatus::Paused),
+                None,
+                None,
+                None,
+                alias_for,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        register("A:B-C").unwrap();
+        for clash in ["A-B:C", "A:B:C", "A-B-C", "A--B-C"] {
+            assert!(register(clash).is_err(), "{clash}");
+            assert!(import(clash, ImportOver::Nothing, None).is_err(), "{clash}");
+            assert!(reg.get_pv(clash).unwrap().is_none(), "{clash}");
+        }
+        register("A:B-C").unwrap();
+        assert!(import("A:B-C", ImportOver::Row, None).unwrap());
+        register("AB:C").unwrap();
+        assert!(import("A-B-C", ImportOver::Nothing, Some("A:B-C")).unwrap());
+    }
+
+    #[test]
     fn invalid_pv_names_rejected() {
         // path traversal
         assert!(!is_valid_pv_name("../etc/passwd"));
         assert!(!is_valid_pv_name("foo/../bar"));
         assert!(!is_valid_pv_name("foo:..:bar"));
         assert!(!is_valid_pv_name("foo/./bar"));
+        assert!(!is_valid_pv_name("foo-..-bar"));
+        assert!(!is_valid_pv_name("foo:.-bar"));
         // absolute paths via leading separator (round-10: leading ':'
         // becomes '/' after pv_name_to_key and escapes the storage root)
         assert!(!is_valid_pv_name("/etc/passwd"));
@@ -1415,22 +2037,66 @@ mod tests {
         assert!(r.policy_name.is_none());
     }
 
+    /// An import with no status leaves an existing row's own and starts
+    /// a new row paused; one with a status sets it.
+    #[test]
+    fn an_import_without_a_status_keeps_the_rows() {
+        let reg = PvRegistry::in_memory().unwrap();
+        let import = |pv: &str, over, status: Option<PvStatus>| {
+            let written = reg
+                .import_pv(
+                    pv,
+                    over,
+                    ArchDbType::ScalarDouble,
+                    &SampleMode::Monitor,
+                    1,
+                    status,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    Protocol::Ca,
+                )
+                .unwrap();
+            assert!(written);
+            reg.get_pv(pv).unwrap().unwrap().status
+        };
+        reg.register_pv("PV:Kept", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        let registered = reg.get_pv("PV:Kept").unwrap().unwrap().status;
+        assert_eq!(import("PV:Kept", ImportOver::Row, None), registered);
+        assert_eq!(
+            import("PV:New", ImportOver::Nothing, None),
+            PvStatus::Paused
+        );
+        assert_eq!(
+            import("PV:Kept", ImportOver::Row, Some(PvStatus::Inactive)),
+            PvStatus::Inactive
+        );
+    }
+
     #[test]
     fn test_import_pv_with_alias_and_fields() {
         let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("PV:Real", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
         let fields = vec!["HIHI".to_string(), "LOLO".to_string()];
         reg.import_pv(
             "PV:Aliased",
+            ImportOver::Nothing,
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
-            PvStatus::Active,
+            Some(PvStatus::Active),
             None,
             Some("3"),
             Some("mA"),
             Some("PV:Real"),
             &fields,
             Some("ring"),
+            Protocol::Ca,
         )
         .unwrap();
 
@@ -1442,9 +2108,79 @@ mod tests {
         assert_eq!(r.egu.as_deref(), Some("mA"));
     }
 
+    /// An import writes only over the row it was told of: a new row not
+    /// over one made meanwhile, nor a row back where it was removed.
+    #[test]
+    fn import_pv_writes_only_over_the_row_it_expects() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("PV:Real", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        reg.add_alias("PV:Taken", "PV:Real").unwrap();
+        let import = |pv: &str, over| {
+            reg.import_pv(
+                pv,
+                over,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                None,
+                None,
+                Some("7"),
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+            .unwrap()
+        };
+        assert!(!import("PV:Taken", ImportOver::Nothing));
+        let taken = reg.get_pv("PV:Taken").unwrap().unwrap();
+        assert_eq!(taken.alias_for.as_deref(), Some("PV:Real"));
+        assert!(!import("PV:Gone", ImportOver::Row));
+        assert!(reg.get_pv("PV:Gone").unwrap().is_none());
+        assert!(!import("PV:Real", ImportOver::Nothing));
+        assert!(reg.get_pv("PV:Real").unwrap().unwrap().prec.is_none());
+        assert!(import("PV:Real", ImportOver::Row));
+        assert_eq!(
+            reg.get_pv("PV:Real").unwrap().unwrap().prec.as_deref(),
+            Some("7")
+        );
+    }
+
+    /// An imported alias names a PV here, not one elsewhere or an alias.
+    #[test]
+    fn import_pv_refuses_an_alias_of_no_pv_here() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("PV:Real", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        reg.add_alias("PV:Alias", "PV:Real").unwrap();
+        let import = |target| {
+            reg.import_pv(
+                "PV:New",
+                ImportOver::Nothing,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                None,
+                None,
+                None,
+                None,
+                Some(target),
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import("PV:Elsewhere").is_err());
+        assert!(import("PV:Alias").is_err());
+        assert!(reg.get_pv("PV:New").unwrap().is_none());
+        assert!(import("PV:Real").unwrap());
+    }
+
     /// An import owns the metadata columns only: the committed
     /// last_timestamp of an archived PV survives putPVTypeInfo and
-    /// changeTypeForPV, which both go through `import_pv`.
+    /// changeTypeForPV.
     #[test]
     fn import_pv_keeps_the_committed_last_timestamp() {
         let reg = PvRegistry::in_memory().unwrap();
@@ -1460,24 +2196,66 @@ mod tests {
 
         reg.import_pv(
             "PV:Imported",
-            ArchDbType::ScalarInt,
+            ImportOver::Row,
+            ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
-            PvStatus::Paused,
+            Some(PvStatus::Paused),
             None,
             Some("0"),
             None,
             None,
             &[],
             None,
+            Protocol::Ca,
         )
         .unwrap();
+        assert!(reg.retype_pv("PV:Imported", ArchDbType::ScalarInt).unwrap());
 
         let r = reg.get_pv("PV:Imported").unwrap().unwrap();
         assert_eq!(r.last_timestamp, Some(ts));
         assert_eq!(r.dbr_type, ArchDbType::ScalarInt);
         assert_eq!(r.status, PvStatus::Paused);
         assert_eq!(r.prec.as_deref(), Some("0"));
+    }
+
+    /// Only changeTypeForPV, which converts the stored partitions, changes
+    /// a PV's type: an import of another type, or of another element
+    /// count that makes a waveform of a scalar, is refused.
+    #[test]
+    fn import_pv_refuses_to_change_a_stored_type() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv(
+            "PV:Typed",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+        let import = |dbr_type, element_count| {
+            reg.import_pv(
+                "PV:Typed",
+                ImportOver::Row,
+                dbr_type,
+                &SampleMode::Monitor,
+                element_count,
+                Some(PvStatus::Paused),
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+        };
+        assert!(import(ArchDbType::ScalarInt, 1).is_err());
+        assert!(import(ArchDbType::ScalarDouble, 4).is_err());
+        assert_eq!(
+            reg.get_pv("PV:Typed").unwrap().unwrap().dbr_type,
+            ArchDbType::ScalarDouble
+        );
+        import(ArchDbType::ScalarDouble, 1).unwrap();
     }
 
     #[test]
@@ -1513,6 +2291,7 @@ mod tests {
 
         let reg = PvRegistry {
             conn: Mutex::new(conn),
+            request_ended: RwLock::new(None),
         };
         // Re-running init_schema should add the new columns without dropping data.
         reg.init_schema().unwrap();
@@ -1706,16 +2485,18 @@ mod tests {
         // The import writer applies the same rule.
         reg.import_pv(
             "PV:Imp",
+            ImportOver::Nothing,
             ArchDbType::ScalarInt,
             &SampleMode::Monitor,
             5,
-            PvStatus::Active,
+            Some(PvStatus::Active),
             None,
             None,
             None,
             None,
             &[],
             None,
+            Protocol::Ca,
         )
         .unwrap();
         assert_eq!(
@@ -1743,33 +2524,5 @@ mod tests {
         let rec = reg.get_pv("PV:Legacy").unwrap().unwrap();
         assert_eq!(rec.dbr_type, ArchDbType::WaveformDouble);
         assert_eq!(rec.element_count, 3);
-    }
-
-    #[test]
-    fn test_silent_pvs() {
-        let reg = PvRegistry::in_memory().unwrap();
-        reg.register_pv(
-            "PV:Silent",
-            ArchDbType::ScalarDouble,
-            &SampleMode::Monitor,
-            1,
-        )
-        .unwrap();
-        reg.register_pv(
-            "PV:NoData",
-            ArchDbType::ScalarDouble,
-            &SampleMode::Monitor,
-            1,
-        )
-        .unwrap();
-
-        // Set PV:Silent's last_timestamp to 2 hours ago.
-        let old_time = SystemTime::now() - Duration::from_secs(7200);
-        reg.update_last_timestamp("PV:Silent", old_time).unwrap();
-
-        // PV:NoData has no last_timestamp — should not appear.
-        let silent = reg.silent_pvs(Duration::from_secs(3600)).unwrap();
-        assert_eq!(silent.len(), 1);
-        assert_eq!(silent[0].pv_name, "PV:Silent");
     }
 }

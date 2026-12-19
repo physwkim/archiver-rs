@@ -6,7 +6,7 @@ A high-performance EPICS Channel Access archiver written in Rust, compatible wit
 
 - **PlainPB-compatible storage** — binary protobuf format, readable by Java archiver tools
 - **3-tier storage with automatic ETL** — Short-Term (STS), Mid-Term (MTS), Long-Term (LTS) with configurable partition granularity
-- **Monitor and Scan sampling modes** — subscribe to value changes or poll at fixed intervals
+- **Monitor and Scan sampling modes** — store every value change, or at most one change per period
 - **Post-processing** — `mean`, `min`, `max`, `std`, `firstSample` decimation on retrieval
 - **Multi-appliance cluster mode** — transparent PV routing and proxy across peers
 
@@ -165,6 +165,8 @@ Navigate to `http://localhost:17665/mgmt/ui/` in your browser.
 
 ## Configuration Reference
 
+The archiver refuses to start when the config file holds a key it does not know (a typo, or a top-level key such as `api_keys` written below a `[table]` header), and names the key.
+
 ### Top-Level
 
 | Field | Type | Default | Description |
@@ -184,6 +186,7 @@ Navigate to `http://localhost:17665/mgmt/ui/` in your browser.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_open_writers_total` | usize | *unset* | Process-wide cap on simultaneously-open `BufWriter` handles, shared across STS/MTS/LTS. When set, all three tiers draw from a single fd permit pool — total open writers across the whole process stays ≤ this number, regardless of which tier is busy. Leave unset to give each tier its own per-tier cap. Set this when you've raised `ulimit -n` for a heavily-loaded site. |
+| `registry_path` | path | `archiver.db` beside the STS `root_folder` | The PV registry (SQLite): every archived PV with its status and settings. Put it on persistent storage — with STS on tmpfs, set it, or a reboot loses the PV list. Moving the STS root without setting it opens a new, empty registry. |
 
 ### `[storage.sts]` / `[storage.mts]` / `[storage.lts]`
 
@@ -323,9 +326,10 @@ sample_mode = "scan"
 sampling_period = 5.0
 ```
 
-- **`sample_mode`**: `"monitor"` (event-driven, default) or `"scan"` (periodic polling)
-- **`sampling_period`**: seconds between reads in scan mode (default: `1.0`)
+- **`sample_mode`**: `"monitor"` (every value change, default) or `"scan"` (at most one value change per period; as in Java, a PV whose value does not change stores nothing)
+- **`sampling_period`**: the scan period in seconds (default: `1.0`)
 - Glob patterns support `*` (any characters) and `?` (single character)
+- A policy file with an unknown key or a `sampling_period` that is not a finite number stops the archiver at startup
 - Exact PV name matches take priority over glob patterns
 
 ## Post-Processing on Retrieval
@@ -574,8 +578,8 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `pv` | yes | PV name, optionally with post-processor: `mean_600(PV:Name)` |
-| `from` | no | Start time in ISO 8601 (default: 1 hour ago) |
-| `to` | no | End time in ISO 8601 (default: now) |
+| `from` | no | Start time in ISO 8601 (default: a day before `to`) |
+| `to` | no | End time in ISO 8601 (default: an hour from now) |
 | `limit` | no | Maximum number of samples to return |
 
 ### Management
@@ -585,7 +589,7 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | `/mgmt/bpl/getAllPVs` | GET | List all PV names (`?cluster=true` for cluster-wide) |
 | `/mgmt/bpl/getMatchingPVs?pv=<pattern>` | GET | Glob-pattern search (`?cluster=true` supported) |
 | `/mgmt/bpl/getPVStatus?pv=<name>` | GET | PV status and metadata (`?cluster=true` supported) |
-| `/mgmt/bpl/archivePV` | POST | Start archiving (JSON or text body) |
+| `/mgmt/bpl/archivePV` | POST | Start archiving (JSON or text body); a PV that does not connect is retried every 10 s, across restarts, until it connects, `abortArchivingPV`, or 24 h |
 | `/mgmt/bpl/pauseArchivingPV?pv=<name>` | GET | Pause archiving |
 | `/mgmt/bpl/pauseArchivingPV` | POST | Bulk pause (text body) |
 | `/mgmt/bpl/resumeArchivingPV?pv=<name>` | GET | Resume archiving |
@@ -594,11 +598,15 @@ The management UI includes a **Cluster** tab and **"Include cluster"** checkboxe
 | `/mgmt/bpl/getPVCount` | GET | Total, active, and paused counts |
 | `/mgmt/bpl/changeArchivalParameters` | GET | Update sampling (`?pv=<name>&samplingmethod=scan&samplingperiod=5`) |
 | `/mgmt/bpl/getPausedPVsReport` | GET | List paused PVs |
-| `/mgmt/bpl/getNeverConnectedPVs` | GET | PVs that never connected |
+| `/mgmt/bpl/getNeverConnectedPVs` | GET | PVs that never connected, archive requests still waiting on their PV included |
 | `/mgmt/bpl/getCurrentlyDisconnectedPVs` | GET | Currently offline PVs |
 | `/mgmt/bpl/getRecentlyAddedPVs` | GET | PVs added in last 24h |
 | `/mgmt/bpl/getRecentlyModifiedPVs` | GET | PVs modified in last 24h |
-| `/mgmt/bpl/getSilentPVsReport` | GET | PVs with no samples in last 1h |
+| `/mgmt/bpl/getSilentPVsReport` | GET | Archived PVs by the time of their last event, oldest first, `Never` for none (`?limit=<n>`) |
+| `/mgmt/bpl/getPVsByDroppedEventsBuffer`, `...Timestamp`, `...TypeChange` | GET | PVs by events dropped for that cause, most first (`?limit=<n>`) |
+| `/mgmt/bpl/getPVsByWriteErrors` | GET | PVs whose samples the write path lost or delayed, most first (`?limit=<n>`) |
+| `/mgmt/bpl/getStorageMetricsForAppliance?appliance=<id>` | GET | Total and available space, in GB, of the filesystem each store lives on |
+| `/mgmt/bpl/getETLFailures` | GET | PVs whose ETL into a store failed in its latest run: error, runs failed in a row, since when |
 | `/mgmt/bpl/getAppliancesInCluster` | GET | List cluster appliances |
 | `/mgmt/bpl/getApplianceInfo?id=<name>` | GET | Single appliance info |
 
@@ -619,17 +627,17 @@ Writes ──> [STS] ──ETL──> [MTS] ──ETL──> [LTS]
 - ETL automatically migrates aged partitions to the next tier
 - Each tier's `hold` parameter controls how many partitions to keep before migration
 - File format is PlainPB (protobuf), compatible with the Java archiver
-- File path convention: `{root}/{PV/Name}:{partition}.pb` (colons in PV names become directory separators)
+- File path convention: `{root}/{PV/Name}:{partition}.pb` (`:` and `-` in PV names become directory separators, as in the Java archiver; files written under the older `:`-only rule are moved at startup)
 
 **ETL timing:**
-- STS to MTS runs every `sts.hold * sts.partition_granularity` (e.g., 5 hours with `hold=5, granularity="hour"`)
-- MTS to LTS runs every `mts.hold * mts.partition_granularity` (e.g., 150 days with `hold=5, granularity="month"`)
+- Each stage runs once per source partition, at most every 8 hours (as Java's ETLStages): STS to MTS hourly with `granularity="hour"`, MTS to LTS every 8 hours with `granularity="day"` or longer
+- Once the oldest partition is `hold` partitions old, the oldest `gather` partitions move together (Java's hold and gather)
 
 ## Memory Management
 
 Unlike the Java archiver, which relies on JVM garbage collection and can exhibit unbounded heap growth, the Rust archiver uses bounded data structures with explicit resource management:
 
-- **Bounded sample channel** — EPICS monitor/scan producers write into a fixed-capacity channel (500K entries, ~100 MB max). When the channel is full, producers backpressure naturally instead of accumulating unbounded queues. This prevents memory exhaustion if the storage writer is temporarily slow.
+- **Bounded sample channel** — EPICS monitor/scan producers write into a fixed-capacity channel (500K entries, ~100 MB max). When the channel is full, each PV parks its newest sample until there is room, and a newer one replaces it (counted as an overflow drop), so neither memory nor the PV's connection handling waits on a slow storage writer.
 - **PV routing cache cleanup** — the cluster PV routing cache (`DashMap`) runs a background cleanup task every 5 minutes, removing expired entries that are no longer being queried.
 - **Rate limiter cleanup** — per-IP token buckets are pruned every 60 seconds, removing entries inactive for more than 5 minutes.
 - **Scoped file handles** — storage read/write operations open files within function scope and release them on completion.
@@ -646,6 +654,10 @@ cargo test --workspace
 ```toml
 listen_addr = "0.0.0.0"
 listen_port = 17665
+
+# Optional: API key authentication. A top-level key: it must come
+# before the first [table] header, or TOML puts it inside that table.
+api_keys = ["change-me-to-a-real-secret"]
 
 [storage.sts]
 root_folder = "/data/archiver/sts"
@@ -668,9 +680,6 @@ gather = 5
 [engine]
 write_period_secs = 10
 policy_file = "/etc/archiver/policies.toml"
-
-# Optional: API key authentication
-api_keys = ["change-me-to-a-real-secret"]
 
 # Optional: TLS
 [tls]

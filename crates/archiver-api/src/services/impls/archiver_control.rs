@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use archiver_core::registry::SampleMode;
-use archiver_engine::channel_manager::ChannelManager;
+use archiver_core::registry::{Archived, RequestedSampling};
+use archiver_engine::channel_manager::{ChannelManager, PvOpsHeld};
 
 use crate::services::traits::{ArchiverCommand, ArchiverQuery, ConnectionInfoDto, PvCountersDto};
 
@@ -34,6 +34,10 @@ impl ArchiverQuery for ChannelArchiverControl {
         self.inner.get_never_connected_pvs()
     }
 
+    fn archive_requested(&self, pv: &str) -> bool {
+        self.inner.archive_requested(pv)
+    }
+
     fn get_currently_disconnected_pvs(&self) -> Vec<String> {
         self.inner.get_currently_disconnected_pvs()
     }
@@ -49,6 +53,7 @@ impl ArchiverQuery for ChannelArchiverControl {
                         events_received: c.events_received,
                         events_stored: c.events_stored,
                         first_event_unix_secs: c.first_event_unix_secs,
+                        last_event_unix_secs: c.last_event_unix_secs,
                         buffer_overflow_drops: c.buffer_overflow_drops,
                         timestamp_drops: c.timestamp_drops,
                         type_change_drops: c.type_change_drops,
@@ -93,10 +98,14 @@ impl ArchiverCommand for ChannelArchiverControl {
     async fn archive_pv(
         &self,
         pv: &str,
-        mode: &SampleMode,
-        protocol: archiver_core::registry::Protocol,
-    ) -> anyhow::Result<()> {
-        self.inner.archive_pv(pv, mode, protocol).await
+        requested: &RequestedSampling,
+        protocol: archiver_core::registry::RequestedProtocol,
+    ) -> anyhow::Result<Archived> {
+        self.inner.archive_pv(pv, requested, protocol).await
+    }
+
+    fn abort_archive_request(&self, pv: &str) -> bool {
+        self.inner.abort_pending_archive(pv)
     }
 
     async fn pause_pv(&self, pv: &str) -> anyhow::Result<()> {
@@ -115,7 +124,34 @@ impl ArchiverCommand for ChannelArchiverControl {
         self.inner.destroy_pv(pv).await
     }
 
-    async fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<()> {
-        self.inner.update_archive_fields(pv, fields).await
+    async fn hold_pvs(&self, pvs: &[&str]) -> anyhow::Result<PvOpsHeld> {
+        self.inner.hold_ops(pvs).await
+    }
+
+    async fn pause_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.pause_pv_held(held, pv).await
+    }
+
+    async fn resume_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.resume_pv_held(held, pv).await
+    }
+
+    async fn restart_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.restart_pv_held(held, pv).await
+    }
+
+    async fn destroy_held_pv(&self, held: &PvOpsHeld, pv: &str) -> anyhow::Result<()> {
+        self.inner.destroy_pv_held(held, pv).await
+    }
+
+    async fn update_held_archive_fields(
+        &self,
+        held: &PvOpsHeld,
+        pv: &str,
+        fields: &[String],
+    ) -> anyhow::Result<()> {
+        self.inner
+            .update_archive_fields_held(held, pv, fields)
+            .await
     }
 }

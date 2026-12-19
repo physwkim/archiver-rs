@@ -27,12 +27,30 @@ pub struct ResolvedPeer {
     pub mgmt_url: String,
 }
 
+/// Where a PV is archived in the cluster, as [`ClusterClient::locate_pv`]
+/// finds it.
+pub enum PeerLookup {
+    Owner(ResolvedPeer),
+    NotArchived,
+    /// A peer did not answer and no other peer claimed the PV.
+    Unknown,
+}
+
+impl PeerLookup {
+    fn owner(self) -> Option<ResolvedPeer> {
+        match self {
+            Self::Owner(peer) => Some(peer),
+            Self::NotArchived | Self::Unknown => None,
+        }
+    }
+}
+
 /// Outcome of a cluster-wide getPVStatus probe. Java parity (c2d9f9e):
 /// callers must distinguish "no peer has this PV" from "a peer that might
 /// have it is unreachable" so the second case can surface as
 /// `Appliance Down` rather than the misleading `Not being archived`.
 pub enum RemoteStatusOutcome {
-    /// A peer claims it is archiving the PV (carrier).
+    /// A peer archives the PV or holds a request to: it claims it.
     Found(serde_json::Value),
     /// All peers responded and none of them archive the PV.
     NotArchived,
@@ -127,7 +145,42 @@ impl ClusterClient {
     /// Resolve which peer archives the given PV.
     /// Returns the peer's retrieval and mgmt URLs, or None if no peer archives it.
     pub async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeer> {
-        // Check cache first.
+        self.locate_pv(pv).await.owner()
+    }
+
+    /// [`Self::resolve_peer`] for each of `pvs`, in their order.
+    pub async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeer>> {
+        let found = self.locate_pvs(pvs).await;
+        found.into_iter().map(PeerLookup::owner).collect()
+    }
+
+    /// [`Self::locate_pv`] for each of `pvs`, in their order, asked
+    /// afresh: an owner a batch was sent to cannot disown one of its PVs
+    /// for it to be located again.
+    pub async fn locate_pvs(&self, pvs: &[String]) -> Vec<PeerLookup> {
+        let mut probes = self.probe_peers_many(pvs).await.into_iter();
+        pvs.iter()
+            .map(|pv| self.lookup_of(pv, probes.next().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Forget the owner cached for `pv`, which answered that it does not
+    /// hold it.
+    pub fn forget_owner(&self, pv: &str) {
+        self.pv_cache.remove(pv);
+    }
+
+    /// Which peer archives `pv`, with "no peer does" kept apart from "a
+    /// peer that might did not answer".
+    pub async fn locate_pv(&self, pv: &str) -> PeerLookup {
+        if let Some(peer) = self.cached_owner(pv) {
+            return PeerLookup::Owner(peer);
+        }
+        let probe = self.probe_peers(pv).await;
+        self.lookup_of(pv, probe)
+    }
+
+    fn cached_owner(&self, pv: &str) -> Option<ResolvedPeer> {
         if let Some(entry) = self.pv_cache.get(pv) {
             if entry.expires_at > Instant::now() {
                 return Some(ResolvedPeer {
@@ -135,54 +188,33 @@ impl ClusterClient {
                     mgmt_url: entry.mgmt_url.clone(),
                 });
             }
-            // Expired — drop ref before removing.
             drop(entry);
             self.pv_cache.remove(pv);
         }
-
-        // Query all peers concurrently for PV status.
-        let futures: Vec<_> = self
-            .peers
-            .iter()
-            .map(|peer| {
-                let url = format!(
-                    "{}/getPVStatus?pv={}",
-                    peer.mgmt_url,
-                    urlencoding::encode(pv)
-                );
-                let retrieval_url = peer.retrieval_url.clone();
-                let mgmt_url = peer.mgmt_url.clone();
-                let req = self.peer_get(&peer.mgmt_url, &url);
-                async move {
-                    let resp = req.send().await.ok()?;
-                    let body: serde_json::Value = resp.json().await.ok()?;
-                    let status = body.get("status")?.as_str()?;
-                    if status == "Being archived" {
-                        Some((retrieval_url, mgmt_url))
-                    } else {
-                        None
-                    }
-                }
-            })
-            .collect();
-
-        let results = futures::future::join_all(futures).await;
-        if let Some((retrieval_url, mgmt_url)) = results.into_iter().flatten().next() {
-            self.pv_cache.insert(
-                pv.to_string(),
-                CachedPeer {
-                    retrieval_url: retrieval_url.clone(),
-                    mgmt_url: mgmt_url.clone(),
-                    expires_at: Instant::now() + self.cache_ttl,
-                },
-            );
-            return Some(ResolvedPeer {
-                retrieval_url,
-                mgmt_url,
-            });
-        }
-
         None
+    }
+
+    /// The owner of `pv` that `probe` names, cached.
+    fn lookup_of(&self, pv: &str, probe: PeerProbe) -> PeerLookup {
+        match probe.archived {
+            Some((peer, _)) => {
+                let peer = &self.peers[peer];
+                self.pv_cache.insert(
+                    pv.to_string(),
+                    CachedPeer {
+                        retrieval_url: peer.retrieval_url.clone(),
+                        mgmt_url: peer.mgmt_url.clone(),
+                        expires_at: Instant::now() + self.cache_ttl,
+                    },
+                );
+                PeerLookup::Owner(ResolvedPeer {
+                    retrieval_url: peer.retrieval_url.clone(),
+                    mgmt_url: peer.mgmt_url.clone(),
+                })
+            }
+            None if probe.unreachable => PeerLookup::Unknown,
+            None => PeerLookup::NotArchived,
+        }
     }
 
     /// Proxy a retrieval request to a remote peer, streaming the response back.
@@ -269,14 +301,40 @@ impl ClusterClient {
         endpoint: &str,
         body: axum::body::Bytes,
     ) -> anyhow::Result<Response> {
+        self.post_mgmt(peer_mgmt_url, endpoint, body, None).await
+    }
+
+    /// [`Self::proxy_mgmt_post`] waiting at most `timeout`, in place of
+    /// the peer timeout, for the whole answer.
+    pub async fn proxy_mgmt_post_within(
+        &self,
+        peer_mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: Duration,
+    ) -> anyhow::Result<Response> {
+        self.post_mgmt(peer_mgmt_url, endpoint, body, Some(timeout))
+            .await
+    }
+
+    async fn post_mgmt(
+        &self,
+        peer_mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<Response> {
         let url = format!("{peer_mgmt_url}/{endpoint}");
 
-        let req = self
+        let mut req = self
             .http_client
             .post(&url)
             .header("X-Archiver-Proxied", "true")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
         let resp = self.apply_auth(req, peer_mgmt_url).send().await?;
 
         let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
@@ -507,26 +565,26 @@ impl ClusterClient {
     /// negative ("no peer is archiving this PV") from the case where at
     /// least one peer was unreachable. Java parity (c2d9f9e).
     pub async fn remote_pv_status_detailed(&self, pv: &str) -> RemoteStatusOutcome {
-        if self.peers.is_empty() {
-            return RemoteStatusOutcome::NotArchived;
-        }
+        self.probe_peers(pv).await.outcome()
+    }
 
-        // Each peer query yields one of three outcomes:
-        //   PeerProbe::Found(body)   — peer claims it archives this PV
-        //   PeerProbe::NotArchived   — peer responded with negative
-        //   PeerProbe::Unreachable   — HTTP / decode error
-        enum PeerProbe {
-            Found(serde_json::Value),
-            NotArchived,
-            Unreachable,
-        }
+    /// [`Self::remote_pv_status_detailed`] for each of `pvs`, in their
+    /// order.
+    pub async fn remote_pv_statuses_detailed(&self, pvs: &[String]) -> Vec<RemoteStatusOutcome> {
+        let probes = self.probe_peers_many(pvs).await;
+        probes.into_iter().map(PeerProbe::outcome).collect()
+    }
 
+    /// Ask every peer's getPVStatus about `pv`; a peer that fails leaves
+    /// the answer unknown.
+    async fn probe_peers(&self, pv: &str) -> PeerProbe {
         use futures::stream::{FuturesUnordered, StreamExt};
 
         let mut probes: FuturesUnordered<_> = self
             .peers
             .iter()
-            .map(|peer| {
+            .enumerate()
+            .map(|(i, peer)| {
                 let url = format!(
                     "{}/getPVStatus?pv={}",
                     peer.mgmt_url,
@@ -534,45 +592,139 @@ impl ClusterClient {
                 );
                 let req = self.peer_get(&peer.mgmt_url, &url);
                 async move {
-                    let resp = match req.send().await {
-                        Ok(r) => r,
-                        Err(_) => return PeerProbe::Unreachable,
+                    let Ok(resp) = req.send().await else {
+                        return PeerAnswer::Unreachable;
                     };
                     if !resp.status().is_success() {
-                        return PeerProbe::Unreachable;
+                        return PeerAnswer::Unreachable;
                     }
-                    let body: serde_json::Value = match resp.json().await {
-                        Ok(b) => b,
-                        Err(_) => return PeerProbe::Unreachable,
+                    let Ok(body) = resp.json::<serde_json::Value>().await else {
+                        return PeerAnswer::Unreachable;
                     };
-                    match body.get("status").and_then(|s| s.as_str()) {
-                        Some("Not being archived") => PeerProbe::NotArchived,
-                        Some(_) => PeerProbe::Found(body),
-                        // Malformed payload — treat as unreachable rather
-                        // than authoritative-negative so we don't mask a
-                        // sick peer.
-                        None => PeerProbe::Unreachable,
-                    }
+                    PeerAnswer::of(i, body)
                 }
             })
             .collect();
 
-        // Short-circuit on the first peer that claims the PV — without this
-        // a single dead peer in a 10-node cluster forces every status query
-        // to wait the full HTTP timeout for that peer, even when a healthy
-        // carrier already answered.
-        let mut any_unreachable = false;
-        while let Some(r) = probes.next().await {
-            match r {
-                PeerProbe::Found(body) => return RemoteStatusOutcome::Found(body),
-                PeerProbe::NotArchived => {}
-                PeerProbe::Unreachable => any_unreachable = true,
+        // The first peer that archives the PV answers; a dead peer must
+        // not hold up a carrier that already replied.
+        let mut probe = PeerProbe::default();
+        while let Some(answer) = probes.next().await {
+            probe.add(answer);
+            if probe.archived.is_some() {
+                break;
             }
         }
-        if any_unreachable {
-            RemoteStatusOutcome::ApplianceDown
-        } else {
-            RemoteStatusOutcome::NotArchived
+        probe
+    }
+
+    /// [`Self::probe_peers`] for each of `pvs`, in their order, asking
+    /// each peer once for all of them: a batch must not make a request of
+    /// a peer per PV, for the peer's rate limit to refuse the rest.
+    async fn probe_peers_many(&self, pvs: &[String]) -> Vec<PeerProbe> {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        let mut probes: Vec<PeerProbe> = pvs.iter().map(|_| PeerProbe::default()).collect();
+        if pvs.is_empty() {
+            return probes;
+        }
+        let body = serde_json::to_vec(pvs).unwrap_or_default();
+        let mut answers: FuturesUnordered<_> = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(i, peer)| {
+                let req = self
+                    .http_client
+                    .post(format!("{}/getPVStatus", peer.mgmt_url))
+                    .header("X-Archiver-Proxied", "true")
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone());
+                let req = self.apply_auth(req, &peer.mgmt_url);
+                async move { (i, peer_statuses(req).await) }
+            })
+            .collect();
+
+        while let Some((i, statuses)) = answers.next().await {
+            for (pv, probe) in pvs.iter().zip(&mut probes) {
+                let name = archiver_core::registry::normalize_pv_name(pv);
+                probe.add(match statuses.as_ref().and_then(|s| s.get(name)) {
+                    Some(body) => PeerAnswer::of(i, body.clone()),
+                    None => PeerAnswer::Unreachable,
+                });
+            }
+            if probes.iter().all(|p| p.archived.is_some()) {
+                break;
+            }
+        }
+        probes
+    }
+}
+
+/// A peer's getPVStatus answer for a list of PVs, keyed by the name it
+/// gives each; None when it gives no such answer.
+async fn peer_statuses(req: reqwest::RequestBuilder) -> Option<HashMap<String, serde_json::Value>> {
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let entries: Vec<serde_json::Value> = resp.json().await.ok()?;
+    Some(
+        entries
+            .into_iter()
+            .filter_map(|e| Some((e.get("pvName")?.as_str()?.to_string(), e)))
+            .collect(),
+    )
+}
+
+enum PeerAnswer {
+    Archived(usize, serde_json::Value),
+    Requested(serde_json::Value),
+    NotArchived,
+    Unreachable,
+}
+
+impl PeerAnswer {
+    /// What peer `peer`'s getPVStatus entry `body` says. "Initial sampling"
+    /// is a request the peer holds: it claims the PV but holds no data
+    /// yet. Any other status but "Not being archived" names the owner,
+    /// paused or not; an entry without a status leaves the answer unknown.
+    fn of(peer: usize, body: serde_json::Value) -> Self {
+        match body.get("status").and_then(|s| s.as_str()) {
+            Some("Not being archived") => Self::NotArchived,
+            Some("Initial sampling") => Self::Requested(body),
+            Some(_) => Self::Archived(peer, body),
+            None => Self::Unreachable,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PeerProbe {
+    archived: Option<(usize, serde_json::Value)>,
+    requested: Option<serde_json::Value>,
+    unreachable: bool,
+}
+
+impl PeerProbe {
+    /// Take in one peer's answer; the first peer that archives the PV
+    /// names its owner.
+    fn add(&mut self, answer: PeerAnswer) {
+        match answer {
+            PeerAnswer::Archived(i, body) => {
+                self.archived.get_or_insert((i, body));
+            }
+            PeerAnswer::Requested(body) => self.requested = Some(body),
+            PeerAnswer::NotArchived => {}
+            PeerAnswer::Unreachable => self.unreachable = true,
+        }
+    }
+
+    fn outcome(self) -> RemoteStatusOutcome {
+        match (self.archived, self.requested) {
+            (Some((_, status)), _) | (None, Some(status)) => RemoteStatusOutcome::Found(status),
+            (None, None) if self.unreachable => RemoteStatusOutcome::ApplianceDown,
+            (None, None) => RemoteStatusOutcome::NotArchived,
         }
     }
 }
@@ -688,6 +840,74 @@ async fn get_appliance_info(
     }
 
     (StatusCode::NOT_FOUND, "Appliance not found").into_response()
+}
+
+/// The answer to a request a peer sent on for a name this appliance does
+/// not hold. A peer sends one on only to the appliance its lookup names,
+/// so this one's lookup is stale.
+pub(crate) fn not_held(message: String) -> Response {
+    (StatusCode::MISDIRECTED_REQUEST, message).into_response()
+}
+
+/// An owner's answer to a request sent on: `Disowns` when it says it does
+/// not hold the PV.
+pub(crate) enum OwnerAnswer<T> {
+    Holds(T),
+    Disowns(T),
+}
+
+impl<T> OwnerAnswer<T> {
+    /// `answer`, from an owner that answered `status`.
+    pub(crate) fn by(status: StatusCode, answer: T) -> Self {
+        match status {
+            StatusCode::MISDIRECTED_REQUEST => Self::Disowns(answer),
+            _ => Self::Holds(answer),
+        }
+    }
+}
+
+impl OwnerAnswer<Response> {
+    pub(crate) fn of(resp: Response) -> Self {
+        Self::by(resp.status(), resp)
+    }
+}
+
+/// How the cluster answers a name this appliance does not.
+pub(crate) enum Elsewhere<T> {
+    Answered(T),
+    NotArchived,
+    /// A peer that might archive it did not answer.
+    Silent,
+}
+
+/// `pv` asked of the appliance archiving it with `ask`. An owner that
+/// disowns it was a cached one the PV has since left: it is forgotten and
+/// the PV located once more, and the next owner's answer stands.
+pub(crate) async fn ask_owner<T, F>(
+    cluster: &dyn crate::services::traits::ClusterRouter,
+    pv: &str,
+    mut ask: impl FnMut(crate::services::traits::ResolvedPeerDto) -> F,
+) -> Elsewhere<T>
+where
+    F: std::future::Future<Output = OwnerAnswer<T>>,
+{
+    use crate::services::traits::PeerLookupDto;
+    let mut relocated = false;
+    loop {
+        let owner = match cluster.locate_peer(pv).await {
+            PeerLookupDto::Owner(owner) => owner,
+            PeerLookupDto::NotArchived => return Elsewhere::NotArchived,
+            PeerLookupDto::Unknown => return Elsewhere::Silent,
+        };
+        match ask(owner).await {
+            OwnerAnswer::Holds(answer) => return Elsewhere::Answered(answer),
+            OwnerAnswer::Disowns(answer) if relocated => return Elsewhere::Answered(answer),
+            OwnerAnswer::Disowns(_) => {
+                cluster.forget_owner(pv);
+                relocated = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

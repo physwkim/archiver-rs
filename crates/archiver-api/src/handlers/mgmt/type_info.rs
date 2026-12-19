@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
-use archiver_core::registry::{PvStatus, SampleMode};
+use archiver_core::registry::{ImportOver, Protocol, PvStatus, SampleMode};
 
 use crate::AppState;
 use crate::dto::mgmt::{ClusterParam, PvNameParam, record_to_type_info};
@@ -63,11 +63,22 @@ pub async fn modify_meta_fields(
         return resp;
     }
 
-    let record = match state.pv_query.get_pv(&canonical) {
-        Ok(Some(r)) => r,
+    match state.pv_query.get_pv(&canonical) {
+        Ok(Some(_)) => {}
         Ok(None) => return ApiError::NotFound(format!("PV '{pv}' not found")).into_response(),
         Err(e) => return ApiError::internal(e).into_response(),
+    }
+    // Read and written holding the PV, so that no reassign, delete or
+    // resume of it runs between.
+    let held = match state.archiver_cmd.hold_pvs(&[&canonical]).await {
+        Ok(held) => held,
+        Err(e) => return ApiError::internal(e).into_response(),
     };
+    let record =
+        match crate::usecases::pause_resume::still_here(state.pv_query.as_ref(), &canonical) {
+            Ok(r) => r,
+            Err(e) => return e.into_response(),
+        };
     if record.status != PvStatus::Paused {
         return ApiError::Conflict(format!(
             "PV '{pv}' must be paused before modifying meta-fields",
@@ -109,9 +120,18 @@ pub async fn modify_meta_fields(
     }
 
     let new_fields: Vec<String> = fields.into_iter().collect();
+    let claimed = async {
+        let before = super::pv_control::claims(&state, &canonical, None, &record.archive_fields)?;
+        let after = super::pv_control::claims(&state, &canonical, None, &new_fields)?;
+        let added = after.difference(&before).cloned();
+        super::pv_control::refuse_any_claimed_elsewhere(&state, added).await
+    };
+    if let Err(e) = claimed.await {
+        return e.into_response();
+    }
     if let Err(e) = state
         .archiver_cmd
-        .update_archive_fields(&canonical, &new_fields)
+        .update_held_archive_fields(&held, &canonical, &new_fields)
         .await
     {
         return ApiError::internal(e).into_response();
@@ -172,6 +192,8 @@ pub struct PutTypeInfoBody {
     pub archive_fields: Option<Vec<String>>,
     #[serde(rename = "policyName", default)]
     pub policy_name: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
 }
 
 pub async fn put_pv_type_info(
@@ -225,11 +247,30 @@ pub async fn put_pv_type_info(
         )));
     }
 
-    let exists = state
-        .pv_query
-        .get_pv(&q.pv)
-        .map_err(ApiError::internal)?
-        .is_some();
+    // Written holding the PV and the PVs an alias of it names, before and
+    // after, and decided from what is read under that hold: a reassign or
+    // delete, which reads and removes a PV and its aliases, runs wholly
+    // before or after it.
+    let row = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
+    let was_here = row.is_some();
+    let before = row.and_then(|r| r.alias_for);
+    let names: Vec<&str> = std::iter::once(&q.pv)
+        .chain(&before)
+        .chain(&parsed.alias_for)
+        .map(String::as_str)
+        .collect();
+    let _held = state
+        .archiver_cmd
+        .hold_pvs(&names)
+        .await
+        .map_err(ApiError::internal)?;
+    let existing = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
+    if existing.is_some() != was_here
+        || existing.as_ref().and_then(|r| r.alias_for.as_ref()) != before.as_ref()
+    {
+        return Err(crate::usecases::pause_resume::changed_while_waiting(&q.pv));
+    }
+    let exists = existing.is_some();
 
     if exists && !allow_override {
         return Err(ApiError::Conflict(format!(
@@ -247,12 +288,6 @@ pub async fn put_pv_type_info(
     // Defaults pulled from the existing record on override, or from body alone
     // on create. Required fields (dbr_type, sample mode) must be present on
     // create.
-    let existing = if exists {
-        state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?
-    } else {
-        None
-    };
-
     let dbr_type_i = parsed
         .dbr_type
         .or_else(|| existing.as_ref().map(|r| r.dbr_type as i32))
@@ -288,20 +323,32 @@ pub async fn put_pv_type_info(
         } else {
             None
         },
-    );
+    )
+    .map_err(ApiError::BadRequest)?;
 
     let element_count = parsed
         .element_count
         .or_else(|| existing.as_ref().map(|r| r.element_count))
         .unwrap_or(1);
+    if let Some(r) = &existing
+        && r.dbr_type != dbr_type.with_element_count(element_count)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "'{}' is registered as {:?}; its stored data is not converted here — \
+             use changeTypeForPV",
+            q.pv, r.dbr_type
+        )));
+    }
 
-    // Java parity (cce2b1c): every PUT — both create and update — is
-    // forced to Paused regardless of what the body claims. Java's
-    // `readInNewTypeInfo` calls `setPaused(true)` unconditionally so
-    // a script that PUTs a typeinfo blob to override a running PV
-    // can't accidentally resume archiving without an explicit
-    // `resumeArchivingPV` follow-up.
-    let status = PvStatus::Paused;
+    if let Some(r) = &existing
+        && r.alias_for.is_none()
+        && parsed.alias_for.is_some()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "'{}' is a PV; delete it before making it an alias",
+            q.pv
+        )));
+    }
 
     let prec = parsed
         .prec
@@ -315,6 +362,17 @@ pub async fn put_pv_type_info(
         .alias_for
         .clone()
         .or_else(|| existing.as_ref().and_then(|r| r.alias_for.clone()));
+    if let Some(target) = &alias_for
+        && !state
+            .pv_query
+            .get_pv(target)
+            .map_err(ApiError::internal)?
+            .is_some_and(|r| r.alias_for.is_none())
+    {
+        return Err(ApiError::BadRequest(format!(
+            "alias target '{target}' is not a PV on this appliance; use addAlias"
+        )));
+    }
     let archive_fields = parsed
         .archive_fields
         .clone()
@@ -324,39 +382,48 @@ pub async fn put_pv_type_info(
         .policy_name
         .clone()
         .or_else(|| existing.as_ref().and_then(|r| r.policy_name.clone()));
+    let protocol = parsed
+        .protocol
+        .or_else(|| existing.as_ref().map(|r| r.protocol))
+        .unwrap_or_default();
+    // A new row, a field, or an alias target's fields make this appliance
+    // answer names a peer may hold.
+    let before = match &existing {
+        Some(r) => {
+            super::pv_control::claims(&state, &q.pv, r.alias_for.as_deref(), &r.archive_fields)?
+        }
+        None => Default::default(),
+    };
+    let after = super::pv_control::claims(&state, &q.pv, alias_for.as_deref(), &archive_fields)?;
+    super::pv_control::refuse_any_claimed_elsewhere(&state, after.difference(&before).cloned())
+        .await?;
 
-    state
+    let over = match exists {
+        true => ImportOver::Row,
+        false => ImportOver::Nothing,
+    };
+    let written = state
         .pv_cmd
         .import_pv(
             &q.pv,
+            over,
             dbr_type,
             &mode,
             element_count,
-            status,
+            // A new type info starts paused (PutPVTypeInfo.java:81-84, 186);
+            // an override keeps the status, which only pause/resume change.
+            None,
             parsed.created_at.as_deref(),
             prec.as_deref(),
             egu.as_deref(),
             alias_for.as_deref(),
             &archive_fields,
             policy_name.as_deref(),
+            protocol,
         )
         .map_err(ApiError::internal)?;
-
-    // Java parity (cce2b1c): the registry write above sets the record to
-    // Paused. If a CA channel was already running for this PV, the engine
-    // task is still live — flipping the registry alone leaves the engine
-    // and registry diverged until process restart. Stop the channel so
-    // both sides agree (idempotent on PVs that aren't currently active).
-    //
-    // Skip alias rows: aliases are routing entries, not archive subjects,
-    // and have no live channel. Calling pause_pv on an alias name lookups
-    // a non-existent handle, harmless but noisy in the debug log.
-    if alias_for.is_none()
-        && let Err(e) = state.archiver_cmd.pause_pv(&q.pv).await
-    {
-        // Best-effort: a missing engine handle is fine, anything else is
-        // logged but non-fatal — the registry write already succeeded.
-        tracing::debug!(pv = q.pv, "pause_pv after putPVTypeInfo: {e}");
+    if !written {
+        return Err(crate::usecases::pause_resume::changed_while_waiting(&q.pv));
     }
 
     let record = state
@@ -462,8 +529,11 @@ pub async fn rename_pv(
     if q.pv == q.newname {
         return ApiError::BadRequest("pv and newname must differ".to_string()).into_response();
     }
+    if !archiver_core::registry::is_valid_pv_name(&q.newname) {
+        return ApiError::BadRequest(format!("invalid PV name: {:?}", q.newname)).into_response();
+    }
 
-    // Rename moves files on disk — only the appliance that owns the source
+    // Rename writes files on disk — only the appliance that owns the source
     // PV can do it. Forward to the peer when the source is remote.
     let qs = format!(
         "pv={}&newname={}",
@@ -486,67 +556,99 @@ pub async fn rename_pv(
         ))
         .into_response();
     }
-    if source.status != PvStatus::Paused {
-        return ApiError::Conflict(format!(
-            "source PV '{}' must be paused before renaming (current: {:?})",
-            q.pv, source.status,
-        ))
-        .into_response();
-    }
-    match state.pv_query.get_pv(&q.newname) {
-        Ok(Some(_)) => {
-            return ApiError::Conflict(format!("destination '{}' already exists", q.newname))
-                .into_response();
-        }
-        Ok(None) => {}
-        Err(e) => return ApiError::internal(e).into_response(),
-    }
+    // Both names are held from the checks on, the peers' included: a
+    // resume of the source, or an archive or reassign of the destination,
+    // waits until the copy and both rows are done.
+    let (st, from, to) = (state.clone(), q.pv.clone(), q.newname.clone());
+    let copied = state
+        .with_pvs_held(&[&q.pv, &q.newname], move |held| async move {
+            let source = crate::usecases::pause_resume::still_here(st.pv_query.as_ref(), &from)?;
+            if source.status != PvStatus::Paused {
+                return Err(ApiError::Conflict(format!(
+                    "source PV '{from}' must be paused before renaming (current: {:?})",
+                    source.status,
+                )));
+            }
+            if st
+                .pv_query
+                .get_pv(&to)
+                .map_err(ApiError::internal)?
+                .is_some()
+            {
+                return Err(ApiError::Conflict(format!(
+                    "destination '{to}' already exists"
+                )));
+            }
+            let names = super::pv_control::claims(&st, &to, None, &source.archive_fields)?;
+            super::pv_control::refuse_any_claimed_elsewhere(&st, names).await?;
+            for pv in [&from, &to] {
+                super::refuse_unfinished_moves(&st, &held, pv).await?;
+            }
 
-    // Copy the data files first; if that fails, the registry change is not
-    // applied so the source remains the source of truth.
-    let copied = match state.storage.rename_pv(&q.pv, &q.newname).await {
+            // Insert the destination row mirroring source. Both sides remain
+            // paused until the caller resumes / deletes. Java parity
+            // (9968c378): inherit the source's `created_at` so age-based
+            // reports (silent PVs, recently added) don't reclassify the
+            // renamed PV as brand-new.
+            let created_at_str = source.created_at.to_rfc3339();
+            let written = st
+                .pv_cmd
+                .import_pv(
+                    &to,
+                    ImportOver::Nothing,
+                    source.dbr_type,
+                    &source.sample_mode,
+                    source.element_count,
+                    Some(PvStatus::Paused),
+                    Some(&created_at_str),
+                    source.prec.as_deref(),
+                    source.egu.as_deref(),
+                    None, // not an alias
+                    &source.archive_fields,
+                    source.policy_name.as_deref(),
+                    source.protocol,
+                )
+                .map_err(ApiError::internal)?;
+            if !written {
+                return Err(ApiError::Conflict(format!(
+                    "destination '{to}' already exists"
+                )));
+            }
+            // The destination row is written before the data, as Java does
+            // (RenamePVAction.java:136-143): storage never writes under a
+            // name the registry refused, and a failed copy leaves a paused
+            // row that owns whatever was copied, so deletePV can remove it.
+            // A move in flight would leave its half-copied partition,
+            // without its checkpoint, under the new name.
+            let copied = st
+                .storage
+                .rename_pv(&from, &to)
+                .await
+                .map_err(ApiError::internal)?;
+            // The copied partitions end where the source's committed
+            // last_timestamp says; the new row starts there so a resume
+            // drops the connect-time redelivery instead of storing it again.
+            if let Some(ts) = source.last_timestamp {
+                st.pv_cmd
+                    .update_last_timestamp(&to, ts)
+                    .map_err(ApiError::internal)?;
+            }
+            st.pv_cmd
+                .set_status(&from, PvStatus::Paused)
+                .map_err(ApiError::internal)?;
+            Ok(copied)
+        })
+        .await;
+    let copied = match copied {
         Ok(c) => c,
-        Err(e) => return ApiError::internal(e).into_response(),
+        Err(e) => return e.into_response(),
     };
-
-    // Insert the destination row mirroring source. Both sides remain paused
-    // until the caller resumes / deletes. Java parity (9968c378): inherit
-    // the source's `created_at` so age-based reports (silent PVs, recently
-    // added) don't reclassify the renamed PV as brand-new.
-    let created_at_str = source.created_at.to_rfc3339();
-    if let Err(e) = state.pv_cmd.import_pv(
-        &q.newname,
-        source.dbr_type,
-        &source.sample_mode,
-        source.element_count,
-        PvStatus::Paused,
-        Some(&created_at_str),
-        source.prec.as_deref(),
-        source.egu.as_deref(),
-        None, // not an alias
-        &source.archive_fields,
-        source.policy_name.as_deref(),
-    ) {
-        return ApiError::internal(e).into_response();
-    }
-    // The moved partitions end where the source's committed
-    // last_timestamp says; the new row starts there so a resume drops
-    // the connect-time redelivery instead of storing it again.
-    if let Some(ts) = source.last_timestamp
-        && let Err(e) = state.pv_cmd.update_last_timestamp(&q.newname, ts)
-    {
-        return ApiError::internal(e).into_response();
-    }
-
-    if let Err(e) = state.pv_cmd.set_status(&q.pv, PvStatus::Paused) {
-        return ApiError::internal(e).into_response();
-    }
 
     axum::Json(serde_json::json!({
         "status": "ok",
         "from": q.pv,
         "to": q.newname,
-        "files_moved": copied,
+        "partitions_copied": copied,
     }))
     .into_response()
 }

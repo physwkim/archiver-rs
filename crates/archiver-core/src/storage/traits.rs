@@ -138,6 +138,10 @@ pub trait StoragePlugin: Send + Sync {
         }
     }
 
+    /// Every sample stored for `pv`, as [`Self::delete_pv_data`] would
+    /// delete it: no time window, no store skipped for retrieval.
+    async fn read_all_pv_data(&self, pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>>;
+
     /// Delete all stored data for a PV. Returns the number of files deleted.
     /// Default implementation returns 0 (no-op for backward compatibility).
     async fn delete_pv_data(&self, _pv: &str) -> anyhow::Result<u64> {
@@ -189,20 +193,39 @@ pub trait StoragePlugin: Send + Sync {
         Vec::new()
     }
 
+    /// How many times the writer of `pv`'s appends has lost bytes: read
+    /// before appending, for [`Self::sync_pv_durable`]. Never drained, so
+    /// reading it takes nothing from the flush owner.
+    fn loss_epoch(&self, _pv: &str) -> u64 {
+        0
+    }
+
+    /// Makes every byte appended for `pv` durable, files and directory
+    /// entries, whatever other PVs' writers do; fails when its writer lost
+    /// bytes since [`Self::loss_epoch`] read `since`, whoever's flush met
+    /// the loss. Default: nothing to sync.
+    async fn sync_pv_durable(&self, _pv: &str, _since: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Per-tier summary scoped to a single PV: name, root folder, granularity,
     /// and how many `.pb` files this tier holds for that PV. Total size /
     /// total files are left None.
     fn stores_for_pv(&self, pv: &str) -> anyhow::Result<Vec<StoreSummary>>;
 
     /// Per-tier summary aggregated across all PVs: total size on disk and
-    /// total file count. `pv_file_count` is left None.
-    fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>>;
+    /// total file count. `pv_file_count` is left None. It reads every
+    /// data file, so it does that off the runtime.
+    async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>>;
 
-    /// Rename `from` → `to` in this storage backend. Implementations may copy
-    /// or rename underlying files; the contract is that after a successful
-    /// return, reads for `to` see all data previously stored under `from` and
-    /// reads for `from` see none. Defaults to error so missing implementations
-    /// surface explicitly.
+    /// Each store's name and root folder, reading no file.
+    fn store_roots(&self) -> Vec<(String, PathBuf)>;
+
+    /// Copy `from`'s data to `to` (Java renamePV is a copy): after a
+    /// successful return, reads for `to` see all data stored under `from`,
+    /// and `from` keeps its data until the caller deletes it. Returns the
+    /// number of partitions copied. Defaults to error so missing
+    /// implementations surface explicitly.
     async fn rename_pv(&self, _from: &str, _to: &str) -> anyhow::Result<u64> {
         anyhow::bail!("rename_pv not implemented for this storage plugin")
     }

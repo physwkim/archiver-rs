@@ -22,6 +22,7 @@ pub async fn get_appliance_metrics(
     let summaries = state
         .storage
         .appliance_metrics()
+        .await
         .map_err(ApiError::internal)?;
 
     let total = state.pv_query.count(None).unwrap_or(0);
@@ -62,6 +63,121 @@ pub async fn get_appliance_metrics(
         },
         "stores": stores,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct ApplianceQuery {
+    pub appliance: Option<String>,
+}
+
+/// `GET /mgmt/bpl/getStorageMetricsForAppliance?appliance=<id>`: Java's
+/// `StorageReportDetails`, the space of the filesystem each store lives
+/// on, in GB. Another appliance's request goes to it, and is `[]` when
+/// that appliance does not answer, as in Java. Java's ETL copy times are
+/// not tracked here and are left out.
+pub async fn storage_metrics_for_appliance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApplianceQuery>,
+) -> Response {
+    if let (Some(cluster), Some(appliance)) = (state.cluster.as_ref(), q.appliance.as_deref())
+        && appliance != cluster.identity_name()
+        && headers.get("X-Archiver-Proxied").is_none()
+    {
+        let Some(peer) = cluster.find_peer_by_name(appliance) else {
+            return ApiError::NotFound(format!("appliance '{appliance}' is not in the cluster"))
+                .into_response();
+        };
+        let qs = format!("appliance={}", urlencoding::encode(appliance));
+        return match cluster
+            .proxy_mgmt_get(&peer.mgmt_url, "getStorageMetricsForAppliance", &qs)
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                tracing::warn!(appliance, status = %resp.status(), "No storage metrics from the appliance");
+                axum::Json(serde_json::json!([])).into_response()
+            }
+            Err(e) => {
+                tracing::warn!(appliance, "No storage metrics from the appliance: {e:#}");
+                axum::Json(serde_json::json!([])).into_response()
+            }
+        };
+    }
+    let roots = state.storage.store_roots();
+    let mut stores = Vec::with_capacity(roots.len());
+    for (name, root) in roots {
+        let space =
+            tokio::task::spawn_blocking(move || archiver_core::storage::disk::disk_space(&root))
+                .await;
+        let mut entry = serde_json::json!({ "name": name });
+        match space {
+            Ok(Ok(space)) => {
+                let gb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let (total, available) = (gb(space.total), gb(space.available));
+                entry["total_space"] = java_decimal(total).into();
+                entry["available_space"] = java_decimal(available).into();
+                entry["available_space_percent"] = java_decimal(available * 100.0 / total).into();
+            }
+            Ok(Err(e)) => tracing::warn!(store = name, "Cannot read the store's disk space: {e}"),
+            Err(e) => tracing::warn!(store = name, "Disk space read panicked: {e}"),
+        }
+        stores.push(entry);
+    }
+    axum::Json(stores).into_response()
+}
+
+/// Java's `DecimalFormat("###,###,###,###,###,###.##")`: grouped, at most
+/// two decimals rounded half to even, no trailing zeros, and no integer
+/// digit for a value under one.
+fn java_decimal(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return "\u{221e}".to_string();
+    }
+    let cents = (value * 100.0).round_ties_even() as u64;
+    let int = (cents / 100).to_string();
+    let mut grouped = String::new();
+    for (i, digit) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let fraction = format!("{:02}", cents % 100);
+    let fraction = fraction.trim_end_matches('0');
+    match (cents / 100, fraction) {
+        (_, "") => grouped,
+        (0, f) => format!(".{f}"),
+        (_, f) => format!("{grouped}.{f}"),
+    }
+}
+
+/// `GET /mgmt/bpl/getETLFailures`: the PVs whose ETL into a store failed
+/// in its latest run, with the error and how many runs in a row failed.
+/// Java has no such report; its ETL failures go only to the log.
+pub async fn etl_failures(State(state): State<AppState>) -> Response {
+    let rfc3339 = |t: std::time::SystemTime| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339();
+    let entries: Vec<serde_json::Value> = state
+        .etl_chain
+        .iter()
+        .flat_map(|exec| {
+            exec.failures().into_iter().map(|(pv, f)| {
+                serde_json::json!({
+                    "pvName": pv,
+                    "source": exec.source_name(),
+                    "dest": exec.dest_name(),
+                    "error": f.error,
+                    "failedRuns": f.runs,
+                    "failingSince": rfc3339(f.since),
+                    "lastFailure": rfc3339(f.last),
+                })
+            })
+        })
+        .collect();
+    axum::Json(entries).into_response()
 }
 
 /// `GET /mgmt/bpl/consolidateDataForPV?pv=<name>&storage=<TIER>`
@@ -141,10 +257,28 @@ pub async fn consolidate_data_for_pv(
     // the one whose dest matches the requested tier. The chain is
     // [STS→MTS, MTS→LTS]; consolidating to MTS runs only the first, to LTS
     // runs both.
+    let through = state
+        .etl_chain
+        .iter()
+        .position(|e| e.dest_name().to_ascii_uppercase() == target);
+    let chain = match through {
+        Some(last) => &state.etl_chain[..=last],
+        None if state.etl_chain.is_empty() => &[][..],
+        None => {
+            return ApiError::BadRequest(format!(
+                "unknown target tier '{target}'; expected one of: {}",
+                state
+                    .etl_chain
+                    .iter()
+                    .map(|e| e.dest_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .into_response();
+        }
+    };
     let mut moved: Vec<serde_json::Value> = Vec::new();
-    let mut found_target = false;
-    for executor in &state.etl_chain {
-        let dest_name = executor.dest_name().to_ascii_uppercase();
+    for executor in chain {
         let count = match executor.consolidate_pv(&canonical).await {
             Ok(c) => c,
             Err(e) => return ApiError::internal(e).into_response(),
@@ -154,22 +288,6 @@ pub async fn consolidate_data_for_pv(
             "dest": executor.dest_name(),
             "files_moved": count,
         }));
-        if dest_name == target {
-            found_target = true;
-            break;
-        }
-    }
-    if !found_target && !state.etl_chain.is_empty() {
-        return ApiError::BadRequest(format!(
-            "unknown target tier '{target}'; expected one of: {}",
-            state
-                .etl_chain
-                .iter()
-                .map(|e| e.dest_name())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-        .into_response();
     }
 
     let stores = match state.storage.stores_for_pv(&canonical) {
@@ -245,4 +363,24 @@ pub async fn reset_failover_caches(
         "status": "ok",
         "cleared": 0,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::java_decimal;
+
+    #[test]
+    fn java_decimal_formats_as_decimal_format_does() {
+        for (value, text) in [
+            (0.0, "0"),
+            (0.5, ".5"),
+            (0.125, ".12"),
+            (100.0, "100"),
+            (1234.0, "1,234"),
+            (1234.5, "1,234.5"),
+            (1_234_567.891, "1,234,567.89"),
+        ] {
+            assert_eq!(java_decimal(value), text, "{value}");
+        }
+    }
 }

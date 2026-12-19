@@ -10,14 +10,18 @@ mod reports;
 mod system;
 mod type_info;
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::AppState;
+use crate::cluster::{Elsewhere, OwnerAnswer, ask_owner};
 use crate::dto::mgmt::BulkResult;
-use crate::services::traits::ClusterRouter;
+use crate::errors::ApiError;
+use crate::services::traits::{ClusterRouter, PeerLookupDto, ResolvedPeerDto};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -30,7 +34,10 @@ pub fn routes() -> Router<AppState> {
             "/mgmt/bpl/getPVStatus",
             get(pv_query::get_pv_status).post(pv_query::get_pv_status_post),
         )
-        .route("/mgmt/bpl/archivePV", post(pv_control::archive_pv))
+        .route(
+            "/mgmt/bpl/archivePV",
+            get(pv_control::archive_pv_get).post(pv_control::archive_pv),
+        )
         .route(
             "/mgmt/bpl/pauseArchivingPV",
             get(pv_control::pause_archiving_pv).post(pv_control::bulk_pause_archiving_pv),
@@ -79,6 +86,10 @@ pub fn routes() -> Router<AppState> {
             "/mgmt/bpl/abortArchivingPV",
             get(pv_control::abort_archiving_pv),
         )
+        .route(
+            "/mgmt/bpl/abortArchivingPVForThisAppliance",
+            get(pv_control::abort_archiving_pv_for_this_appliance),
+        )
         .route("/mgmt/bpl/exportConfig", get(config_io::export_config))
         .route("/mgmt/bpl/importConfig", post(config_io::import_config))
         .route("/mgmt/bpl/addAlias", get(aliases::add_alias))
@@ -106,6 +117,11 @@ pub fn routes() -> Router<AppState> {
             "/mgmt/bpl/getApplianceMetrics",
             get(operations::get_appliance_metrics),
         )
+        .route(
+            "/mgmt/bpl/getStorageMetricsForAppliance",
+            get(operations::storage_metrics_for_appliance),
+        )
+        .route("/mgmt/bpl/getETLFailures", get(operations::etl_failures))
         .route(
             "/mgmt/bpl/consolidateDataForPV",
             get(operations::consolidate_data_for_pv),
@@ -205,6 +221,22 @@ pub fn routes() -> Router<AppState> {
             get(p2::dropped_events_type_change_report),
         )
         .route(
+            "/mgmt/bpl/getPVsByDroppedEventsBuffer",
+            get(p2::pvs_by_dropped_events_buffer),
+        )
+        .route(
+            "/mgmt/bpl/getPVsByDroppedEventsTimestamp",
+            get(p2::pvs_by_dropped_events_timestamp),
+        )
+        .route(
+            "/mgmt/bpl/getPVsByDroppedEventsTypeChange",
+            get(p2::pvs_by_dropped_events_type_change),
+        )
+        .route(
+            "/mgmt/bpl/getPVsByWriteErrors",
+            get(p2::pvs_by_write_errors),
+        )
+        .route(
             "/mgmt/bpl/getLostConnectionsReport",
             get(p2::lost_connections_report),
         )
@@ -276,6 +308,19 @@ pub fn routes() -> Router<AppState> {
             post(p2::receive_pv_migration)
                 .layer(axum::extract::DefaultBodyLimit::max(MIGRATION_BODY_LIMIT)),
         )
+        .layer(axum::middleware::from_fn(run_whole))
+}
+
+/// Runs a mgmt request as its own task: a client that goes away, or a
+/// forward that times out, would otherwise stop a change between its
+/// steps (its files, then its registry row). A Java servlet likewise
+/// runs on after a disconnect.
+async fn run_whole(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    tokio::spawn(next.run(request)).await.unwrap_or_else(|e| {
+        axum::response::IntoResponse::into_response(crate::errors::ApiError::internal(format!(
+            "mgmt request failed: {e}"
+        )))
+    })
 }
 
 /// Cap for the migration bundle body — generous enough to hold
@@ -290,6 +335,28 @@ const MIGRATION_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// (Java archiver parity — the registry only stores bare channel names).
 /// Then resolves alias mapping. Without the normalize step, `pv://X` and
 /// `X` would be treated as different PVs.
+/// Refuse a change to `pv`'s files while an ETL move of it is unfinished:
+/// the move resumes from byte offsets and file names the change would
+/// make wrong.
+pub(super) async fn refuse_unfinished_moves(
+    state: &AppState,
+    _held: &crate::state::PvsHeld,
+    pv: &str,
+) -> Result<(), crate::errors::ApiError> {
+    let mut unfinished = Vec::new();
+    for stage in &state.etl_chain {
+        let moves = stage.unfinished_moves(pv).await;
+        unfinished.extend(moves.map_err(crate::errors::ApiError::internal)?);
+    }
+    if unfinished.is_empty() {
+        return Ok(());
+    }
+    Err(crate::errors::ApiError::Conflict(format!(
+        "an ETL move of '{pv}' is unfinished ({unfinished:?}); retry once the \
+         next ETL cycle has finished it"
+    )))
+}
+
 pub(super) fn resolve_canonical(state: &AppState, pv: &str) -> String {
     let normalized = archiver_core::registry::normalize_pv_name(pv);
     state
@@ -311,22 +378,73 @@ pub(super) async fn try_mgmt_dispatch(
     qs: &str,
     headers: &HeaderMap,
 ) -> Option<Response> {
+    let (cluster, canonical) = match dispatch_of(state, pv, headers) {
+        Dispatch::Here => return None,
+        Dispatch::Refused(refused) => return Some(refused),
+        Dispatch::Sent(cluster, canonical) => (cluster, canonical),
+    };
+    let cluster_ref = cluster.as_ref();
+    let forward = |owner: ResolvedPeerDto| async move {
+        let forwarded = cluster_ref
+            .proxy_mgmt_get(&owner.mgmt_url, endpoint, qs)
+            .await;
+        OwnerAnswer::of(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+    };
+    answered_elsewhere(
+        ask_owner(cluster.as_ref(), &canonical, forward).await,
+        &canonical,
+    )
+}
+
+/// Where a management request for a PV goes.
+enum Dispatch {
+    Here,
+    Refused(Response),
+    /// To the cluster, by the PV's canonical name.
+    Sent(Arc<dyn ClusterRouter>, String),
+}
+
+/// Where a management request for `pv` goes. A request a peer sent is
+/// not sent on, so none goes round, and is refused when nothing here
+/// holds `pv`.
+fn dispatch_of(state: &AppState, pv: &str, headers: &HeaderMap) -> Dispatch {
     if headers.get("X-Archiver-Proxied").is_some() {
-        return None;
+        let name = archiver_core::registry::normalize_pv_name(pv);
+        return match crate::pv_data::requested_here(state.pv_query.as_ref(), name) {
+            Ok(Some(_)) => Dispatch::Here,
+            Ok(None) => Dispatch::Refused(crate::cluster::not_held(format!(
+                "PV {name} is not archived on this appliance"
+            ))),
+            Err(e) => Dispatch::Refused(ApiError::internal(e).into_response()),
+        };
     }
-    let cluster = state.cluster.as_ref()?;
-    let canonical = state.pv_query.canonical_name(pv).ok()?;
+    let Some(cluster) = state.cluster.as_ref() else {
+        return Dispatch::Here;
+    };
+    let canonical = match state.pv_query.canonical_name(pv) {
+        Ok(canonical) => canonical,
+        Err(e) => return Dispatch::Refused(ApiError::internal(e).into_response()),
+    };
     // Real PV exists locally → handle locally.
-    if let Ok(Some(rec)) = state.pv_query.get_pv(&canonical)
-        && rec.alias_for.is_none()
-    {
-        return None;
+    match state.pv_query.get_pv(&canonical) {
+        Ok(Some(rec)) if rec.alias_for.is_none() => Dispatch::Here,
+        Ok(_) => Dispatch::Sent(cluster.clone(), canonical),
+        Err(e) => Dispatch::Refused(ApiError::internal(e).into_response()),
     }
-    let resolved = cluster.resolve_peer(&canonical).await?;
-    cluster
-        .proxy_mgmt_get(&resolved.mgmt_url, endpoint, qs)
-        .await
-        .ok()
+}
+
+/// The answer to a management request the cluster gave, `None` when it
+/// is answered here; a refusal when a peer that might own the PV did not
+/// answer, since answering here could make a second owner or deny one.
+fn answered_elsewhere(asked: Elsewhere<Response>, canonical: &str) -> Option<Response> {
+    match asked {
+        Elsewhere::Answered(resp) => Some(resp),
+        Elsewhere::NotArchived => None,
+        Elsewhere::Silent => Some(
+            ApiError::Conflict(format!("PV {canonical}: {}", pv_control::PEER_SILENT))
+                .into_response(),
+        ),
+    }
 }
 
 /// POST counterpart of [`try_mgmt_dispatch`] — forwards the body so
@@ -340,46 +458,49 @@ pub(super) async fn try_mgmt_dispatch_post(
     body: axum::body::Bytes,
     headers: &HeaderMap,
 ) -> Option<Response> {
-    if headers.get("X-Archiver-Proxied").is_some() {
-        return None;
-    }
-    let cluster = state.cluster.as_ref()?;
-    let canonical = state.pv_query.canonical_name(pv).ok()?;
-    if let Ok(Some(rec)) = state.pv_query.get_pv(&canonical)
-        && rec.alias_for.is_none()
-    {
-        return None;
-    }
-    let resolved = cluster.resolve_peer(&canonical).await?;
+    let (cluster, canonical) = match dispatch_of(state, pv, headers) {
+        Dispatch::Here => return None,
+        Dispatch::Refused(refused) => return Some(refused),
+        Dispatch::Sent(cluster, canonical) => (cluster, canonical),
+    };
     let endpoint_with_qs = if qs.is_empty() {
         endpoint.to_string()
     } else {
         format!("{endpoint}?{qs}")
     };
-    cluster
-        .proxy_mgmt_post(&resolved.mgmt_url, &endpoint_with_qs, body)
-        .await
-        .ok()
+    let (cluster_ref, endpoint_with_qs, body) = (cluster.as_ref(), &endpoint_with_qs, &body);
+    let forward = |owner: ResolvedPeerDto| async move {
+        let forwarded = cluster_ref
+            .proxy_mgmt_post(&owner.mgmt_url, endpoint_with_qs, body.clone())
+            .await;
+        OwnerAnswer::of(forwarded.unwrap_or_else(|e| ApiError::bad_gateway(e).into_response()))
+    };
+    answered_elsewhere(
+        ask_owner(cluster.as_ref(), &canonical, forward).await,
+        &canonical,
+    )
+}
+
+/// Where each PV of a bulk request goes, by cluster ownership.
+#[derive(Default)]
+pub(super) struct Routed {
+    pub local: Vec<String>,
+    /// By the owning peer's mgmt URL.
+    pub remote: std::collections::HashMap<String, Vec<String>>,
+    /// Those a peer that might own them did not answer for, answered
+    /// neither here nor there.
+    pub silent: Vec<String>,
 }
 
 /// Route PVs to local vs remote batches based on cluster ownership.
-/// Returns (local_pvs, remote_batches_by_mgmt_url).
-pub(super) async fn route_pvs(
-    state: &AppState,
-    pvs: &[String],
-    is_proxied: bool,
-) -> (Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let mut local = Vec::new();
-    let mut remote: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-
-    if is_proxied {
-        return (pvs.to_vec(), remote);
-    }
-
-    let cluster = match state.cluster.as_ref() {
+pub(super) async fn route_pvs(state: &AppState, pvs: &[String], is_proxied: bool) -> Routed {
+    let mut routed = Routed::default();
+    let cluster = match state.cluster.as_ref().filter(|_| !is_proxied) {
         Some(c) => c,
-        None => return (pvs.to_vec(), remote),
+        None => {
+            routed.local = pvs.to_vec();
+            return routed;
+        }
     };
 
     // Pre-fetch all real local PV names and the alias map in two single
@@ -398,21 +519,41 @@ pub(super) async fn route_pvs(
         .into_iter()
         .collect();
 
-    for pv in pvs {
-        let canonical = alias_map.get(pv).cloned().unwrap_or_else(|| pv.clone());
-        if local_set.contains(&canonical) {
-            local.push(pv.clone());
-        } else if let Some(resolved) = cluster.resolve_peer(&canonical).await {
-            remote
+    let canonicals: Vec<String> = pvs
+        .iter()
+        .map(|pv| alias_map.get(pv).cloned().unwrap_or_else(|| pv.clone()))
+        .collect();
+    let asked: Vec<String> = canonicals
+        .iter()
+        .filter(|c| !local_set.contains(*c))
+        .cloned()
+        .collect();
+    let mut owners = cluster.locate_peers(&asked).await.into_iter();
+    for (pv, canonical) in pvs.iter().zip(&canonicals) {
+        let owner = if local_set.contains(canonical) {
+            PeerLookupDto::NotArchived
+        } else {
+            owners.next().unwrap_or(PeerLookupDto::Unknown)
+        };
+        match owner {
+            PeerLookupDto::Owner(resolved) => routed
+                .remote
                 .entry(resolved.mgmt_url)
                 .or_default()
-                .push(pv.clone());
-        } else {
-            local.push(pv.clone());
+                .push(pv.clone()),
+            PeerLookupDto::NotArchived => routed.local.push(pv.clone()),
+            PeerLookupDto::Unknown => routed.silent.push(pv.clone()),
         }
     }
+    routed
+}
 
-    (local, remote)
+/// A bulk result for each of `silent`, as [`Routed::silent`] has them.
+pub(super) fn silent_results(silent: Vec<String>) -> impl Iterator<Item = BulkResult> {
+    silent.into_iter().map(|pv_name| BulkResult {
+        pv_name,
+        status: pv_control::PEER_SILENT.to_string(),
+    })
 }
 
 /// Forward all remote PV batches to their respective peers and collect results.

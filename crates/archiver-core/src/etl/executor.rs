@@ -10,10 +10,24 @@ use tracing::{debug, error, info, warn};
 // slow NFS. Use 24 h as the default, matching Java's chosen bound.
 const DEFAULT_MOVE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
+use crate::etl::pv_locks::{PvFileLocks, PvFilesHeld};
 use crate::registry::{PvRegistry, PvStatus};
-use crate::storage::plainpb::PlainPbStoragePlugin;
+use crate::storage::partition::{PartitionGranularity, partition_start};
 use crate::storage::plainpb::reader::PbFileReader;
+use crate::storage::plainpb::{
+    PlainPbStoragePlugin, list_pv_ckpt_files, list_pv_done_markers, list_pv_pb_files_pub,
+};
 use crate::storage::traits::{AppendMeta, EventStream, StoragePlugin};
+
+/// A PV whose ETL failed in the latest run: its error, and how many runs
+/// in a row failed, since when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EtlFailure {
+    pub error: String,
+    pub runs: u64,
+    pub since: SystemTime,
+    pub last: SystemTime,
+}
 
 /// ETL executor — periodically moves data from source tier to destination tier.
 pub struct EtlExecutor {
@@ -30,35 +44,51 @@ pub struct EtlExecutor {
     /// Optional PV registry — when present, paused PVs are skipped
     /// (Java parity 92db337).
     pv_registry: Option<Arc<PvRegistry>>,
-    /// Serializes `move_file`'s critical section. Held across the whole
-    /// move (locate → flush → checkpoint → append → commit → delete).
-    ///
-    /// Two distinct races require serialization:
-    /// 1. WITHIN an executor: the periodic loop task and an operator's
-    ///    `consolidate_pv` hold the SAME `Arc<EtlExecutor>` (`main.rs`
-    ///    `etl_chain`), so two moves could interleave appends into the
-    ///    same aggregating dest partition, or a truncate-on-retry could
-    ///    clobber another mover's bytes.
-    /// 2. ACROSS executors sharing a tier: a tier is one executor's DEST
-    ///    and the next executor's SOURCE (MTS is `STS→MTS`'s dest and
-    ///    `MTS→LTS`'s source, via the shared `tiered.mts` `Arc`). With a
-    ///    per-executor gate, `STS→MTS` appending to an MTS day-partition
-    ///    can interleave with `MTS→LTS` reading-then-deleting that same
-    ///    partition: the reader snapshots D, the appender commits new
-    ///    samples into D, the reader deletes D → the appended samples
-    ///    never reached LTS and are lost (reachable via a backfilled STS
-    ///    sample for a day being consolidated). The per-PV slot lock stops
-    ///    torn file ops but NOT this read-copy-delete vs append ordering.
-    ///
-    /// So the gate is SHARED across the whole ETL chain: `main.rs` builds
-    /// one `Arc<Mutex>` and hands it to every executor via
-    /// `with_shared_move_gate`. A single chain-wide gate (vs a per-PV /
-    /// per-partition lock map) is chosen because moves are already serial
-    /// per caller and ETL is a cold background path: the only lost
-    /// parallelism is one move waiting on another, and it avoids an
-    /// unbounded lock map. `new` defaults to a private per-executor gate
-    /// so a standalone executor (tests) is still self-serialized.
-    move_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The locks on PVs' files, one set shared by the whole ETL chain and
+    /// mgmt (`main.rs`). A move holds its PV's lock throughout: two moves
+    /// into one aggregating dest partition, or `STS→MTS` appending to an
+    /// MTS partition that `MTS→LTS` is reading and then deleting, would
+    /// otherwise lose or duplicate samples. Each such pair works on one
+    /// PV's files, so a lock per PV is enough, and a PV stuck on a dead
+    /// mount holds up no other. `new` gives a private set, which
+    /// serializes a standalone executor (tests) alone.
+    pv_locks: PvFileLocks,
+    /// One slot for a PV's work that a run stopped waiting on and left
+    /// running (see `run_pv`).
+    left_running: Arc<tokio::sync::Semaphore>,
+    /// The PVs whose ETL failed in the latest run that looked at them,
+    /// written by `run_once` alone.
+    failures: std::sync::Mutex<HashMap<String, EtlFailure>>,
+}
+
+/// What the executor's work on a PV's files needs, owned: that work runs
+/// as its own task holding the PV's lock, as a dropped caller would
+/// otherwise free the lock while the work's file I/O went on on the
+/// blocking pool, beside the next move.
+struct Mover {
+    source: Arc<PlainPbStoragePlugin>,
+    dest: Arc<PlainPbStoragePlugin>,
+    hold: u32,
+    gather: u32,
+    move_timeout: Duration,
+}
+
+/// Asks the copy to stop once the move waiting on it goes away: at its
+/// timeout, or when the runtime shuts down.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What one run over the registry found: the PVs whose ETL failed, and
+/// those it left for a later run as their files were busy.
+#[derive(Default)]
+struct PvRuns {
+    failed: HashMap<String, String>,
+    busy: Vec<String>,
 }
 
 impl EtlExecutor {
@@ -90,35 +120,41 @@ impl EtlExecutor {
             gather,
             move_timeout: DEFAULT_MOVE_TIMEOUT,
             pv_registry: None,
-            move_gate: Arc::new(tokio::sync::Mutex::new(())),
+            pv_locks: PvFileLocks::default(),
+            left_running: Arc::new(tokio::sync::Semaphore::new(1)),
+            failures: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    /// Share one move gate across every executor in the ETL chain so no
-    /// two moves run concurrently anywhere in the chain. Required because
-    /// adjacent executors share a tier (one's dest is the next's source):
-    /// without a shared gate, `STS→MTS` appending to an MTS partition can
-    /// interleave with `MTS→LTS` reading-then-deleting it and lose the
-    /// appended samples (see the `move_gate` field). `main.rs` constructs
-    /// one `Arc<Mutex>` and calls this on every executor.
-    pub fn with_shared_move_gate(mut self, gate: Arc<tokio::sync::Mutex<()>>) -> Self {
-        self.move_gate = gate;
+    /// The PVs whose ETL failed in the latest run, by name.
+    pub fn failures(&self) -> Vec<(String, EtlFailure)> {
+        let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut failures: Vec<_> = failures
+            .iter()
+            .map(|(pv, f)| (pv.clone(), f.clone()))
+            .collect();
+        failures.sort_by(|(a, _), (b, _)| a.cmp(b));
+        failures
+    }
+
+    /// Take PVs' locks from `locks`, the set every executor of the chain
+    /// and mgmt share (see the `pv_locks` field).
+    pub fn with_shared_pv_locks(mut self, locks: PvFileLocks) -> Self {
+        self.pv_locks = locks;
         self
     }
 
-    /// The move gate this executor serializes its moves on. Held by
-    /// operations outside the ETL that rewrite a partition in place
-    /// (changeTypeForPV's conversion) so they cannot interleave with a
-    /// move of the same file.
-    pub fn move_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.move_gate.clone()
+    /// The locks this executor takes on PVs' files, which a change to a
+    /// PV's stored files outside the ETL takes too.
+    pub fn pv_locks(&self) -> PvFileLocks {
+        self.pv_locks.clone()
     }
 
-    /// Wire a PV registry so the executor can skip paused PVs in
-    /// `run_once`. Java parity (92db337): without this, PB files for a
-    /// paused PV continue to migrate out of the STS, which surprises
-    /// operators who expect the data to stay accessible there until the
-    /// PV resumes.
+    /// Wire the PV registry the periodic ETL enumerates: every registered
+    /// PV that is neither an alias nor paused (Java parity 92db337: a
+    /// paused PV's partitions stay in the source tier until it resumes).
+    /// Without a registry the periodic ETL has no PVs to move;
+    /// `consolidate_pv` names its PV and needs none.
     pub fn with_pv_registry(mut self, registry: Arc<PvRegistry>) -> Self {
         self.pv_registry = Some(registry);
         self
@@ -136,7 +172,7 @@ impl EtlExecutor {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(e) = self.run_once().await {
+                    if let Err(e) = self.run_once(SystemTime::now()).await {
                         error!("ETL error: {e}");
                     }
                 }
@@ -148,9 +184,42 @@ impl EtlExecutor {
         }
     }
 
-    /// Execute one round of ETL: find old partition files in source, move to dest.
-    /// Groups files by PV name for coherent transfers.
-    async fn run_once(&self) -> anyhow::Result<()> {
+    /// Execute one round of ETL as of `now`, one registered PV at a time:
+    /// Java runs one ETL job per PV and looks its partitions up by the PV's
+    /// key (PlainStoragePlugin.java:757, ETLJob.java:56-64), so a PV's
+    /// files are never inferred from the tier's tree and one PV's failure
+    /// does not stop the others.
+    async fn run_once(&self, now: SystemTime) -> anyhow::Result<()> {
+        let run = self.run_pvs(now).await?;
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut before = std::mem::take(&mut *failures);
+        let mut after: HashMap<String, EtlFailure> = run
+            .failed
+            .into_iter()
+            .map(|(pv, error)| {
+                let (runs, since) = before.get(&pv).map_or((1, now), |f| (f.runs + 1, f.since));
+                let failure = EtlFailure {
+                    error,
+                    runs,
+                    since,
+                    last: now,
+                };
+                (pv, failure)
+            })
+            .collect();
+        // A PV this run could not look at keeps what the last run found.
+        for pv in run.busy {
+            if let Some(failure) = before.remove(&pv) {
+                after.insert(pv, failure);
+            }
+        }
+        *failures = after;
+        Ok(())
+    }
+
+    /// Run each PV's ETL; none when the step does not run at all.
+    async fn run_pvs(&self, now: SystemTime) -> anyhow::Result<PvRuns> {
+        let mut runs = PvRuns::default();
         // Operator-controlled bypass (Java's SKIP_<NAME>_FOR_ETL named flag,
         // adc5889a). Set during e.g. an OS migration to pause writes into a
         // particular tier without restarting the appliance.
@@ -159,14 +228,94 @@ impl EtlExecutor {
                 dest = self.dest.name(),
                 "ETL skipped: SKIP_<DEST>_FOR_ETL flag set"
             );
-            return Ok(());
+            return Ok(runs);
         }
 
-        let source_root = self.source.root_folder();
-        if !source_root.exists() {
-            return Ok(());
+        let Some(registry) = self.pv_registry.as_ref() else {
+            debug!("ETL: no PV registry wired; no PVs to move");
+            return Ok(runs);
+        };
+        for record in registry.all_records()? {
+            // Aliases hold no data of their own.
+            if record.alias_for.is_some() {
+                continue;
+            }
+            // A paused PV keeps its partitions in this tier until it
+            // resumes (Java parity 92db337); a move of it begun before, or
+            // by a pause's consolidation, is finished.
+            let begun_only = record.status == PvStatus::Paused;
+            match self.run_pv(&record.pv_name, now, begun_only).await {
+                None => {
+                    debug!(pv = record.pv_name, "ETL deferring: its files are busy");
+                    runs.busy.push(record.pv_name);
+                }
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    warn!(pv = record.pv_name, "ETL failed for PV: {e:#}");
+                    runs.failed.insert(record.pv_name, format!("{e:#}"));
+                }
+            }
         }
+        Ok(runs)
+    }
 
+    /// One PV's ETL as of `now`, as its own task holding the PV's files.
+    /// A run waits up to one ETL period for another move or a mgmt change
+    /// to free the files, and `None`, for a later run, past that or when
+    /// that work was left running: a PV the other stage holds at each of
+    /// its runs would otherwise never move. Work still going after one
+    /// period, as on a file whose I/O hangs, is left running, failed, so
+    /// the run goes on to the next PV; later runs skip the PV until that
+    /// work ends. Only one PV is left at a time: on a dead mount every PV
+    /// hangs, and leaving each would pile up blocking threads.
+    async fn run_pv(
+        &self,
+        pv: &str,
+        now: SystemTime,
+        begun_only: bool,
+    ) -> Option<anyhow::Result<()>> {
+        let wait = Duration::from_secs(self.period_secs);
+        let held = self.pv_locks.lock_within(pv, wait).await?;
+        let hold = held.mark();
+        let (this, owned) = (self.mover(), pv.to_string());
+        let mut work =
+            tokio::spawn(
+                async move { Self::run_pv_owned(&this, &held, &owned, now, begun_only).await },
+            );
+        let done = match tokio::time::timeout(wait, &mut work).await {
+            Ok(done) => done,
+            Err(_) => match self.left_running.clone().try_acquire_owned() {
+                Ok(slot) => {
+                    hold.left_running();
+                    let pv = pv.to_string();
+                    tokio::spawn(async move {
+                        match work.await {
+                            Ok(Ok(())) => info!(pv, "ETL work left running ended"),
+                            Ok(Err(e)) => warn!(pv, "ETL work left running failed: {e:#}"),
+                            Err(e) => warn!(pv, "ETL work left running failed: {e}"),
+                        }
+                        drop(slot);
+                    });
+                    return Some(Err(anyhow::anyhow!(
+                        "still running after {wait:?}; left running, holding its files"
+                    )));
+                }
+                Err(_) => work.await,
+            },
+        };
+        Some(done.unwrap_or_else(|e| Err(anyhow::anyhow!("ETL task failed: {e}"))))
+    }
+
+    /// Reap the PV's orphan checkpoints, then select its movable
+    /// partitions in the source tier and move each; with `begun_only`,
+    /// those whose move a run resumes.
+    async fn run_pv_owned(
+        this: &Mover,
+        held: &PvFilesHeld,
+        pv: &str,
+        now: SystemTime,
+        begun_only: bool,
+    ) -> anyhow::Result<()> {
         // Reap terminal orphan checkpoints before moving. A checkpoint whose
         // owning source has been deleted (a crash in the commit's
         // delete-source → remove-checkpoint window) is otherwise never cleared
@@ -177,109 +326,88 @@ impl EtlExecutor {
         // checkpoint (its dest) and the tier that holds the owner (its source),
         // so it alone can verify owner-gone. The next tier cannot (it does not
         // know where the finer tier lives).
-        self.reap_orphan_checkpoints(source_root).await?;
-
-        let pb_files = list_pb_files(source_root)?;
-
-        // Group every source partition by its TRUE PV name — the same
-        // key the writer slots use (`pv_name_from_path`) — so per-PV
-        // hold/gather and the live-partition exclusion are applied PER
-        // PV. The old path globally sorted one flat file list and took
-        // the lexicographically smallest, which let a PV whose name
-        // sorts early surrender even its live (newest) partition to ETL.
-        let mut grouped: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for file in pb_files {
-            match self.source.pv_name_from_path(&file) {
-                Some(pv) => grouped.entry(pv).or_default().push(file),
-                None => warn!(?file, "ETL: could not derive PV name from path; skipping"),
+        let mut failed = Vec::new();
+        if let Err(e) = Self::reap_orphan_checkpoints(this, held, pv).await {
+            failed.push(format!("reaping checkpoints: {e:#}"));
+        }
+        // Off the worker: this opens every held partition, and a hung
+        // mount would otherwise stall the runtime.
+        let (root, owned_pv) = (this.source.root_folder().to_path_buf(), pv.to_string());
+        let (granularity, hold, gather) =
+            (this.source.partition_granularity(), this.hold, this.gather);
+        let dest_root = this.dest.root_folder().to_path_buf();
+        let selection = tokio::task::spawn_blocking(move || {
+            if begun_only {
+                return begun_moves(&root, &dest_root, &owned_pv);
+            }
+            let files = list_pv_pb_files_pub(&root, &owned_pv)?;
+            anyhow::Ok(select_movable(
+                &files,
+                first_event_time,
+                now,
+                granularity,
+                hold,
+                gather,
+            ))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ETL partition selection panicked: {e}"))??;
+        failed.extend(selection.unreadable);
+        for file in &selection.movable {
+            info!(pv, ?file, dest = this.dest.name(), "ETL moving file");
+            if let Err(e) = Self::move_owned(this, held, pv, file).await {
+                failed.push(format!("moving {}: {e:#}", file.display()));
             }
         }
-
-        // Java parity (92db337): skip files whose owning PV is paused.
-        // `grouped`'s keys come from `pv_name_from_path`, which inverts
-        // `pv_name_to_key` exactly (`is_valid_pv_name` rejects `/`, so
-        // the `:` → `/` encoding is injective), so the raw registry
-        // name is the matching key. Computed once per tick to keep the
-        // registry lookup off the per-file path.
-        let paused: HashSet<String> = match self.pv_registry.as_ref() {
-            Some(reg) => reg
-                .pvs_by_status(PvStatus::Paused)
-                .map(|recs| recs.into_iter().map(|r| r.pv_name).collect())
-                .unwrap_or_else(|e| {
-                    warn!("ETL: failed to read paused PVs from registry: {e}");
-                    HashSet::new()
-                }),
-            None => HashSet::new(),
-        };
-
-        let hold = self.hold as usize;
-        let gather = self.gather as usize;
-
-        for (pv, mut files) in grouped {
-            if paused.contains(&pv) {
-                debug!(pv, "ETL skipping paused PV");
-                continue;
-            }
-            // Chronological within the PV: `{prefix}:{YYYY_MM_DD_HH}.pb`
-            // sorts lexicographically == by time.
-            files.sort();
-            let movable = select_movable(&files, hold, gather);
-            if movable.is_empty() {
-                continue;
-            }
-            debug!(pv, count = movable.len(), "ETL processing PV group");
-            for file in movable {
-                info!(?file, dest = self.dest.name(), "ETL moving file");
-                if let Err(e) = self.move_file(file).await {
-                    warn!(?file, "ETL failed to move file: {e}");
-                }
-            }
+        match failed.is_empty() {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("{}", failed.join("; "))),
         }
-
-        Ok(())
     }
 
     /// Remove orphan checkpoints in the DEST tier whose owning source (in the
     /// SOURCE tier) no longer exists — the terminal-partition wedge fix.
     ///
-    /// Held under the move gate so it never races a `move_file` mid-establishing
-    /// or mid-removing a checkpoint: while a move holds the gate its owner
-    /// source is present, so a gate-held reap only ever sees genuinely orphaned
+    /// Run holding the PV's lock so it never races a move mid-establishing
+    /// or mid-removing a checkpoint: while a move holds the lock its owner
+    /// source is present, so the reap only ever sees genuinely orphaned
     /// (owner-gone) or torn checkpoints. A parseable checkpoint whose owner is
     /// still on disk is an in-flight aggregation and is left untouched.
     ///
-    /// `source_root` is passed in (already confirmed to exist by the caller) so
-    /// the owner's path can be reconstructed by mirroring the checkpoint's
+    /// The owner's path is reconstructed by mirroring the checkpoint's
     /// dest-relative sub-directory into the source tier — both tiers lay a PV's
     /// partitions out under the same relative path.
-    async fn reap_orphan_checkpoints(&self, source_root: &Path) -> anyhow::Result<()> {
-        let _gate = self.move_gate.lock().await;
-
-        let dest_root = self.dest.root_folder();
-        for ckpt_path in list_ckpt_files(dest_root)? {
-            let ck = match read_ckpt(&ckpt_path) {
-                Some(ck) => ck,
-                None => {
+    async fn reap_orphan_checkpoints(
+        this: &Mover,
+        _held: &PvFilesHeld,
+        pv: &str,
+    ) -> anyhow::Result<()> {
+        let source_root = this.source.root_folder();
+        let dest_root = this.dest.root_folder();
+        let mut unreadable = Vec::new();
+        let (root, owned_pv) = (dest_root.to_path_buf(), pv.to_string());
+        let ckpts = Self::off_worker(move || list_pv_ckpt_files(&root, &owned_pv)).await?;
+        for ckpt_path in ckpts {
+            let path = ckpt_path.clone();
+            let ck = match Self::off_worker(move || Ok(read_ckpt(&path))).await? {
+                Ok(CkptRead::Valid(ck)) => ck,
+                Ok(CkptRead::Absent) => continue,
+                Ok(CkptRead::Torn) => {
                     // Torn (crashed mid-create, so it predates any append —
                     // D is at its committed length). Remove it: a torn
                     // checkpoint on a terminal partition wedges the next tier
                     // just as an orphan does.
                     warn!(?ckpt_path, "ETL reaping torn dest checkpoint");
-                    Self::remove_ckpt_off_worker(&self.dest, &ckpt_path).await?;
+                    Self::remove_ckpt_off_worker(&this.dest, &ckpt_path).await?;
+                    continue;
+                }
+                Err(e) => {
+                    unreadable.push(format!("reading {}: {e}", ckpt_path.display()));
                     continue;
                 }
             };
 
-            // Reconstruct the owner's path in the source tier by mirroring the
-            // checkpoint's sub-directory (relative to the dest root) under the
-            // source root.
-            let owner_path = match ckpt_path
-                .parent()
-                .and_then(|p| p.strip_prefix(dest_root).ok())
-            {
-                Some(rel) => source_root.join(rel).join(&ck.owner),
-                None => source_root.join(&ck.owner),
-            };
+            let owner_path = owner_path(&ckpt_path, &ck.owner, source_root, dest_root);
             // Only reap when the owner is DEFINITIVELY absent. `exists()`
             // coerces a transient stat error (ESTALE / EIO on a flaky mount) to
             // `false`; reaping on that would drop a LIVE owner's checkpoint and
@@ -287,7 +415,10 @@ impl EtlExecutor {
             // Ok(true) (present, in-flight) and Err(_) (uncertain) both mean
             // "not provably gone": leave the checkpoint for a healthy-mount
             // cycle — or move_file's owner-retry resume — to handle.
-            if !matches!(owner_path.try_exists(), Ok(false)) {
+            if !matches!(
+                Self::off_worker(move || Ok(owner_path.try_exists())).await?,
+                Ok(false)
+            ) {
                 continue;
             }
 
@@ -312,9 +443,28 @@ impl EtlExecutor {
                 state = ck.state.as_str(),
                 "ETL reaping orphaned dest checkpoint (owner source gone)"
             );
-            Self::remove_ckpt_off_worker(&self.dest, &ckpt_path).await?;
+            Self::remove_ckpt_off_worker(&this.dest, &ckpt_path).await?;
         }
-        Ok(())
+        match unreadable.is_empty() {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!("{}", unreadable.join("; "))),
+        }
+    }
+
+    /// The sidecars of `pv`'s moves out of this stage's source that a
+    /// later run resumes: a dest checkpoint whose owner is still in the
+    /// source, or cannot be told gone, and a v0.4.0 `.etl_done` marker
+    /// whose source is still there. A torn checkpoint, one whose owner is
+    /// gone and a marker whose source is gone leave no move: a run drops
+    /// them without touching D. The answer holds while `pv`'s files are
+    /// held.
+    pub async fn unfinished_moves(&self, pv: &str) -> anyhow::Result<Vec<PathBuf>> {
+        let (source, dest, pv) = (self.source.clone(), self.dest.clone(), pv.to_string());
+        tokio::task::spawn_blocking(move || {
+            let moves = unfinished_moves(source.root_folder(), dest.root_folder(), &pv)?;
+            Ok(moves.into_iter().map(|(sidecar, _)| sidecar).collect())
+        })
+        .await?
     }
 
     pub fn source_name(&self) -> &str {
@@ -336,23 +486,35 @@ impl EtlExecutor {
     /// checkpoint, or grown/live since the copy) stays in the source tier and
     /// is not counted, so the operator is never told a deferred file migrated.
     pub async fn consolidate_pv(&self, pv: &str) -> anyhow::Result<u64> {
+        let (this, locks, pv) = (self.mover(), self.pv_locks.clone(), pv.to_string());
+        Self::own_task(async move {
+            let held = locks.lock(&pv).await;
+            Self::consolidate_owned(&this, &held, &pv).await
+        })
+        .await
+    }
+
+    async fn consolidate_owned(this: &Mover, held: &PvFilesHeld, pv: &str) -> anyhow::Result<u64> {
         // Flush any buffered writes for the source tier so we move
         // everything that's been written so far.
-        self.source.flush_writes().await?;
-
-        let pv_files =
-            crate::storage::plainpb::list_pv_pb_files_pub(self.source.root_folder(), pv)?;
+        let source = this.source.clone();
+        let owned_pv = pv.to_string();
+        let pv_files = Self::off_worker(move || {
+            source.flush_pv_for_read(&owned_pv)?;
+            list_pv_pb_files_pub(source.root_folder(), &owned_pv)
+        })
+        .await?;
         let attempted = pv_files.len();
         info!(
             pv,
             attempted,
-            source = self.source.name(),
-            dest = self.dest.name(),
+            source = this.source.name(),
+            dest = this.dest.name(),
             "Consolidating PV files",
         );
         let mut moved = 0u64;
         for file in &pv_files {
-            match self.move_file(file).await {
+            match Self::move_owned(this, held, pv, file).await {
                 Ok(true) => moved += 1,
                 Ok(false) => {
                     debug!(?file, "consolidate_pv: deferred, left in source tier");
@@ -375,13 +537,15 @@ impl EtlExecutor {
     /// cycle.
     async fn delete_moved_source(
         source: &Arc<PlainPbStoragePlugin>,
+        pv: &str,
         path: &Path,
         copied_len: u64,
     ) -> anyhow::Result<bool> {
         let source = source.clone();
+        let pv = pv.to_string();
         let owned = path.to_path_buf();
         let removed = tokio::task::spawn_blocking(move || {
-            source.remove_moved_partition_if_len(&owned, copied_len)
+            source.remove_moved_partition_if_len(&pv, &owned, copied_len)
         })
         .await;
         match removed {
@@ -404,12 +568,9 @@ impl EtlExecutor {
     /// `spawn_blocking` keeps the fsync on the blocking pool, matching the
     /// discipline already used for `truncate_partition`/`delete_moved_source`.
     ///
-    /// Every caller `.await`s to completion. The MUTATING wrappers
-    /// (create/overwrite/remove) run only OUTSIDE the copy timeout, so a
-    /// timeout-elapse can never detach a mutation past `_gate` (see the detach
-    /// note in `move_file`); `sync_partition_off_worker` runs inside the
-    /// timeout but is non-mutating (fsync only), so a detached-by-timeout sync
-    /// is harmless.
+    /// Every caller `.await`s to completion, and none runs under the copy
+    /// timeout, so a timeout-elapse can never detach a mutation past the
+    /// PV's lock (see the detach note in `move_owned`).
     async fn ckpt_blocking<F>(what: &'static str, op: F) -> anyhow::Result<()>
     where
         F: FnOnce() -> std::io::Result<()> + Send + 'static,
@@ -419,6 +580,18 @@ impl EtlExecutor {
             Ok(Err(e)) => Err(anyhow::anyhow!("ETL {what} failed: {e}")),
             Err(e) => Err(anyhow::anyhow!("ETL {what} task panicked: {e}")),
         }
+    }
+
+    /// `op`, a file read or stat, on the blocking pool: on a hung mount
+    /// it would otherwise hold a runtime worker.
+    async fn off_worker<T, F>(op: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    {
+        tokio::task::spawn_blocking(op)
+            .await
+            .map_err(|e| anyhow::anyhow!("ETL file task panicked: {e}"))?
     }
 
     async fn create_ckpt_off_worker(
@@ -453,18 +626,9 @@ impl EtlExecutor {
         Self::ckpt_blocking("checkpoint removal", move || dest.remove_etl_sidecar(&ckpt)).await
     }
 
-    async fn sync_partition_off_worker(
-        dest: &Arc<PlainPbStoragePlugin>,
-        path: &Path,
-    ) -> anyhow::Result<()> {
-        let (dest, path) = (dest.clone(), path.to_path_buf());
-        Self::ckpt_blocking("durable-sync of dest partition", move || {
-            dest.sync_partition_durable(&path)
-        })
-        .await
-    }
-
-    /// Move a single PB file from source to destination tier.
+    /// Move one of `pv_name`'s partition files from source to destination
+    /// tier. The dest partition and its header follow `pv_name`, never the
+    /// source file's header, which may name another PV.
     ///
     /// Idempotent by construction: the copy anchors on an owner-stamped
     /// `<D>.pb.etl_ckpt` checkpoint that survives until the source is
@@ -480,13 +644,12 @@ impl EtlExecutor {
     /// grew / stayed live since the copy. A deferred file is left in the source
     /// tier for a later cycle; callers that report progress must not count it
     /// as moved.
-    async fn move_file(&self, source_path: &Path) -> anyhow::Result<bool> {
-        // Serialize every move so no two run concurrently against the same
-        // aggregating dest partition (see `move_gate`). Held across the
-        // whole function — recovery included — so a move and a same-source
-        // recovery can't race either.
-        let _gate = self.move_gate.lock().await;
-
+    async fn move_owned(
+        this: &Mover,
+        _held: &PvFilesHeld,
+        pv_name: &str,
+        source_path: &Path,
+    ) -> anyhow::Result<bool> {
         // A partition with a pending INBOUND checkpoint is mid-aggregation by
         // a FINER tier (an in-flight append, or a crash-left partial). It is
         // not eligible for ANY outbound move: reading it would promote the
@@ -498,7 +661,8 @@ impl EtlExecutor {
         // moves the partition out cleanly. No-op for the finest tier (nothing
         // feeds it via ETL, so it never carries an inbound checkpoint).
         let inbound_ckpt = source_path.with_extension("pb.etl_ckpt");
-        if inbound_ckpt.exists() {
+        let inbound = inbound_ckpt.clone();
+        if Self::off_worker(move || Ok(inbound.try_exists()?)).await? {
             debug!(
                 ?source_path,
                 ?inbound_ckpt,
@@ -507,66 +671,62 @@ impl EtlExecutor {
             return Ok(false);
         }
 
-        // Java parity (3daedae): the bulk COPY is wrapped in a timeout so a
-        // hung NFS mount can't block the ETL loop indefinitely. But every
+        // Java parity (3daedae): the bulk COPY has a timeout. Every
         // DESTRUCTIVE file mutation — the owner-retry `truncate_partition`
-        // and the source unlink — is awaited to completion OUTSIDE that
-        // timeout. `tokio::time::timeout` drops its inner future on elapse,
-        // and dropping a future that is `.await`ing a `spawn_blocking`
+        // and the source unlink — is awaited to completion OUTSIDE it:
+        // dropping a future that is `.await`ing a `spawn_blocking`
         // JoinHandle DETACHES the blocking task (blocking tasks are never
         // cancelled — they run to completion). A detached `truncate_partition`
-        // could then `set_len` D to a stale anchor AFTER `_gate` is released,
+        // could then `set_len` D to a stale anchor AFTER the PV's lock is released,
         // rolling a LATER move's just-committed bytes off D — silent,
-        // permanent loss. So the timeout wraps only the cancellation-safe
-        // copy loop: abandoning it mid-append leaves a partial tail past the
-        // checkpoint anchor that the next retry's owner truncate rolls back.
-        let timeout = self.move_timeout;
+        // permanent loss. The copy itself is stopped and waited for at its
+        // timeout, never detached; abandoning it mid-append leaves a partial
+        // tail past the checkpoint anchor that the next retry's owner
+        // truncate rolls back.
+        let timeout = this.move_timeout;
         let source_path = source_path.to_path_buf();
-        let dest = self.dest.clone();
-        let source = self.source.clone();
-        let source_name = self.source.name().to_string();
-        let dest_name = self.dest.name().to_string();
+        let dest = this.dest.clone();
+        let source = this.source.clone();
+        let source_name = this.source.name().to_string();
+        let dest_name = this.dest.name().to_string();
 
-        // Route by the PATH-derived name, never by the header's
-        // `pvname`. The path is the identity every other step uses
-        // (grouping, the pause check, writer-slot lookups), and
-        // `rename_pv` moves partitions without rewriting headers, so
-        // after renamePV A→B a B partition still says A inside —
-        // routing by it migrated B's data under A, where no reader
-        // looks for it.
-        let pv_name = source.pv_name_from_path(&source_path).ok_or_else(|| {
-            anyhow::anyhow!("ETL: cannot derive PV name from partition path {source_path:?}")
-        })?;
-
-        let mut reader = match PbFileReader::open(&source_path) {
-            Ok(r) => r,
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                // The source is already gone. `consolidate_pv` lists a PV's
-                // files BEFORE taking the per-move gate, so the periodic loop
-                // (sharing this executor's `move_gate`) can migrate one first;
-                // by the time this call wins the gate the file is deleted.
-                // Nothing to move — report DEFERRED, not an error, so
-                // consolidate_pv doesn't spuriously hard-fail the whole PV over
-                // a file that was in fact correctly migrated.
-                debug!(
-                    ?source_path,
-                    "ETL move_file: source already gone (migrated by a concurrent cycle); skipping"
-                );
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
         // The source length as the copy reads it. The commit deletes the
         // source only if it is STILL exactly this long — proof that D holds
         // every byte we copied and no uncopied tail (a concurrent backfill
         // append into this old partition) grew it since. A grown source is
         // refused at the delete and the checkpoint drives a truncate + full
         // re-copy next cycle, so a late-arriving sample can't be deleted
-        // uncopied.
-        let copied_len = std::fs::metadata(&source_path)?.len();
+        // uncopied. With it, the first sample, which locates D.
+        let path = source_path.clone();
+        let opened = Self::off_worker(move || {
+            let mut reader = match PbFileReader::open(&path) {
+                Ok(r) => r,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            let copied_len = std::fs::metadata(&path)?.len();
+            let first = reader.next_event()?;
+            Ok(Some((reader, copied_len, first)))
+        })
+        .await?;
+        let (mut reader, copied_len, first) = match opened {
+            Some(opened) => opened,
+            None => {
+                // The source is already gone, removed since it was listed.
+                // Nothing to move — report DEFERRED, not an error, so
+                // consolidate_pv doesn't hard-fail the whole PV over it.
+                debug!(
+                    ?source_path,
+                    "ETL move_file: source already gone (migrated by a concurrent cycle); skipping"
+                );
+                return Ok(false);
+            }
+        };
         let desc = reader.description().clone();
         let dbr_type = desc.db_type;
 
@@ -576,18 +736,19 @@ impl EtlExecutor {
         // derived from the first (the construction-time granularity guard
         // makes that hold; the per-sample check below catches a stray
         // out-of-range ts).
-        let Some(first_sample) = reader.next_event()? else {
+        let Some(first_sample) = first else {
             // Empty source partition (header only) — nothing reached D. Delete
             // it, but still length-gated on `copied_len` so a backfill that
             // raced real samples in since the open is not deleted uncopied (it
             // fails the gate and is re-processed, now non-empty, next cycle).
             // The delete's own outcome IS the move outcome: removed ⇒ moved
             // out, refused (raced backfill) ⇒ deferred.
-            let removed = Self::delete_moved_source(&source, &source_path, copied_len).await?;
+            let removed =
+                Self::delete_moved_source(&source, pv_name, &source_path, copied_len).await?;
             return Ok(removed);
         };
 
-        let d_path = dest.file_path_for(&pv_name, first_sample.timestamp);
+        let d_path = dest.file_path_for(pv_name, first_sample.timestamp);
         let ckpt = d_path.with_extension("pb.etl_ckpt");
         let s_filename = source_path
             .file_name()
@@ -595,17 +756,19 @@ impl EtlExecutor {
             .ok_or_else(|| anyhow::anyhow!("ETL: source path has no filename: {source_path:?}"))?
             .to_string();
 
-        // Flush the dest tier so D's on-disk length reflects every
+        // Flush the PV's dest writer so D's on-disk length reflects every
         // previously-committed byte before we anchor to it. A failed flush
         // means an unknown dirty tail — abort (keep source) and never measure
         // a length we can't trust.
-        dest.flush_writes().await?;
+        let (dest_f, pv_f) = (dest.clone(), pv_name.to_string());
+        Self::off_worker(move || dest_f.flush_pv_for_read(&pv_f)).await?;
         // Only a genuinely ABSENT D anchors at 0. A non-NotFound stat error
         // (EIO/EACCES on a flaky mount) must NOT be coerced to 0: that false
         // anchor would be stamped into the checkpoint and a later owner-retry
         // would `truncate_partition(D, 0)`, destroying every prior source's
         // committed samples. Abort the move (keep source) instead.
-        let len_before = match std::fs::metadata(&d_path) {
+        let d = d_path.clone();
+        let len_before = match Self::off_worker(move || Ok(std::fs::metadata(&d))).await? {
             Ok(m) => m.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => {
@@ -631,6 +794,8 @@ impl EtlExecutor {
         // loss, unlike v0.4.0's unconditional marker-found delete). HEAD never
         // writes this marker, so it is absent in steady state.
         let done_marker = source_path.with_extension("pb.etl_done");
+        let marker = done_marker.clone();
+        let holds_v040_copy = Self::off_worker(move || Ok(marker.try_exists()?)).await?;
 
         // Establish or resume this source's checkpoint on D and settle on the
         // `anchor` this copy appends from. A retry rolls D back to `anchor` and
@@ -652,8 +817,12 @@ impl EtlExecutor {
         // (a detached `truncate_partition` could `set_len` D after the gate is
         // released and roll a later move's bytes off D — silent loss).
         let mut rollback_to: Option<u64> = None;
-        let anchor = match read_ckpt(&ckpt) {
-            Some(ck) if ck.owner == s_filename => {
+        let path = ckpt.clone();
+        let found = Self::off_worker(move || Ok(read_ckpt(&path)))
+            .await?
+            .map_err(|e| anyhow::anyhow!("reading ETL dest checkpoint {}: {e}", ckpt.display()))?;
+        let anchor = match found {
+            CkptRead::Valid(ck) if ck.owner == s_filename => {
                 if ck.state == CkptState::Copying {
                     // `Copying`: `[anchor..]` is a PARTIAL copy of THIS instance.
                     // A source is deleted only AFTER its `Committed` transition, so
@@ -717,7 +886,7 @@ impl EtlExecutor {
                     len_before
                 }
             }
-            Some(ck) => {
+            CkptRead::Valid(ck) => {
                 // A DIFFERENT source owns an in-flight append to D.
                 let owner_src = source_path
                     .parent()
@@ -728,7 +897,10 @@ impl EtlExecutor {
                 // OTHER source's live checkpoint below and strand its resume (or
                 // duplicate). Ok(true) (present) and Err(_) (uncertain) both
                 // mean "do not treat as orphan" — defer.
-                if !matches!(owner_src.try_exists(), Ok(false)) {
+                if !matches!(
+                    Self::off_worker(move || Ok(owner_src.try_exists())).await?,
+                    Ok(false)
+                ) {
                     // The owner will finish or retry its own copy; appending
                     // now would interleave two sources into D. Defer — a later
                     // cycle retries this source once the owner clears its
@@ -755,7 +927,7 @@ impl EtlExecutor {
                 // than blind-append it after the orphan's tail — else it
                 // duplicates. The orphan owner's tail is in a disjoint range, so
                 // the bounded dedup read never touches it.
-                if done_marker.exists() {
+                if holds_v040_copy {
                     dedup_against_dest = true;
                 }
                 Self::remove_ckpt_off_worker(&dest, &ckpt).await?;
@@ -772,12 +944,12 @@ impl EtlExecutor {
                 .await?;
                 len_before
             }
-            None => {
+            found @ (CkptRead::Torn | CkptRead::Absent) => {
                 // Torn (present-but-unparseable) or absent HEAD checkpoint. A
                 // torn checkpoint is fsync'd before any append byte, so it always
                 // predates an append → D is at its true committed length; discard
                 // it and re-anchor from len_before.
-                if ckpt.exists() {
+                if let CkptRead::Torn = found {
                     warn!(?ckpt, "ETL discarding torn dest checkpoint");
                     Self::remove_ckpt_off_worker(&dest, &ckpt).await?;
                 }
@@ -785,7 +957,7 @@ impl EtlExecutor {
                 // `.etl_done` marker means D already holds this source's copy —
                 // dedup the re-copy instead of blind-appending (see the
                 // `done_marker` note above).
-                if done_marker.exists() {
+                if holds_v040_copy {
                     dedup_against_dest = true;
                 }
                 Self::create_ckpt_off_worker(
@@ -809,9 +981,10 @@ impl EtlExecutor {
         // released and roll a later move's committed bytes off D.
         if let Some(anchor_len) = rollback_to {
             let dest_for_trunc = dest.clone();
+            let pv_for_trunc = pv_name.to_string();
             let d_for_trunc = d_path.clone();
             tokio::task::spawn_blocking(move || {
-                dest_for_trunc.truncate_partition(&d_for_trunc, anchor_len)
+                dest_for_trunc.truncate_partition(&pv_for_trunc, &d_for_trunc, anchor_len)
             })
             .await??;
         }
@@ -831,11 +1004,15 @@ impl EtlExecutor {
             // the read to `[S_start, S_end)` — the slice that holds exactly this
             // source's prior copy. first_sample is in this source's range, so
             // its partition boundaries at the SOURCE granularity delimit it.
-            let src_g = self.source.partition_granularity();
+            let src_g = this.source.partition_granularity();
             let s_start = crate::storage::partition::partition_start(first_sample.timestamp, src_g);
             let s_end =
                 crate::storage::partition::next_partition_start(first_sample.timestamp, src_g);
-            Some(read_partition_timestamps_in_range(&d_path, s_start, s_end)?)
+            let d = d_path.clone();
+            Some(
+                Self::off_worker(move || read_partition_timestamps_in_range(&d, s_start, s_end))
+                    .await?,
+            )
         } else {
             None
         };
@@ -852,53 +1029,82 @@ impl EtlExecutor {
             headers: desc.headers.clone(),
         };
 
-        // Bulk copy — the only genuinely NFS-hang-prone bulk work, so bound
-        // it with the timeout. Abandoning it mid-append is safe: the peeked
-        // first sample defines D; every subsequent sample must map to the
-        // SAME D (a stray out-of-range ts would append to a second, unguarded
-        // partition — refuse the move), and a partial tail past the anchor is
-        // rolled back by the next retry's owner truncate.
-        tokio::time::timeout(timeout, async {
-            // `None` ⇒ copy everything (the common path). `Some(set)` ⇒ skip any
-            // sample D already holds (the preserved-committed-tail re-copy).
-            let already_in_dest =
-                |ts: SystemTime| dest_ts.as_ref().is_some_and(|set| set.contains(&ts));
-            if !already_in_dest(first_sample.timestamp) {
-                dest.append_event_with_meta(&pv_name, dbr_type, &first_sample, &append_meta)
-                    .await?;
-            }
-            while let Some(sample) = reader.next_event()? {
-                if dest.file_path_for(&pv_name, sample.timestamp) != d_path {
-                    return Err(anyhow::anyhow!(
-                        "ETL: a sample timestamp in {source_path:?} maps to a different dest \
-                         partition than {d_path:?}; refusing to split the copy"
-                    ));
+        // Bulk copy — the only genuinely NFS-hang-prone bulk work. It reads
+        // and writes files, so it runs on the blocking pool, and the timeout
+        // only asks it to stop: it is waited for either way, as an append
+        // that outlived the PV's lock could interleave with the next move into D.
+        // Abandoning it mid-append is safe: the peeked first sample defines
+        // D; every subsequent sample must map to the SAME D (a stray
+        // out-of-range ts would append to a second, unguarded partition —
+        // refuse the move), and a partial tail past the anchor is rolled back
+        // by the next retry's owner truncate.
+        let stop = StopOnDrop(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let copy = {
+            let stop = stop.0.clone();
+            let rt = tokio::runtime::Handle::current();
+            let (dest, pv, d_path, source_path) = (
+                dest.clone(),
+                pv_name.to_string(),
+                d_path.clone(),
+                source_path.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let lost_before = dest.loss_epoch(&pv);
+                // `None` ⇒ copy everything (the common path). `Some(set)` ⇒
+                // skip any sample D already holds (the preserved-committed-tail
+                // re-copy).
+                let already_in_dest =
+                    |ts: SystemTime| dest_ts.as_ref().is_some_and(|set| set.contains(&ts));
+                if !already_in_dest(first_sample.timestamp) {
+                    rt.block_on(dest.append_event_with_meta(
+                        &pv,
+                        dbr_type,
+                        &first_sample,
+                        &append_meta,
+                    ))?;
                 }
-                if already_in_dest(sample.timestamp) {
-                    continue;
+                while let Some(sample) = reader.next_event()? {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        anyhow::bail!("ETL copy of {source_path:?} stopped");
+                    }
+                    if dest.file_path_for(&pv, sample.timestamp) != d_path {
+                        return Err(anyhow::anyhow!(
+                            "ETL: a sample timestamp in {source_path:?} maps to a different dest \
+                             partition than {d_path:?}; refusing to split the copy"
+                        ));
+                    }
+                    if already_in_dest(sample.timestamp) {
+                        continue;
+                    }
+                    rt.block_on(dest.append_event_with_meta(&pv, dbr_type, &sample, &append_meta))?;
                 }
-                dest.append_event_with_meta(&pv_name, dbr_type, &sample, &append_meta)
-                    .await?;
+                // Durability BEFORE the commit. Flush the PV's dest writer, then
+                // fsync D's data AND its directory entry UNCONDITIONALLY so the
+                // copy survives a crash before we delete the source. The copied
+                // samples are already-archived history being RELOCATED, not
+                // loss-tolerant fresh ingest — and the source delete is now
+                // unconditionally durable, so once it runs there is no original
+                // left to re-copy from. Gating D's durability on
+                // `fsync_on_flush` (as the ordinary flush path is) would, on the
+                // default config, leave a window where a power loss after the
+                // durable source delete permanently loses the copy (finding #9
+                // R10). So decouple it, exactly as the checkpoint sidecar and
+                // source unlink were decoupled.
+                // A flush by anyone else that lost this writer's bytes fails it.
+                dest.sync_partition_durable(&pv, &d_path, lost_before)?;
+                anyhow::Ok(())
+            })
+        };
+        tokio::pin!(copy);
+        let copied = match tokio::time::timeout(timeout, &mut copy).await {
+            Ok(copied) => copied,
+            Err(_) => {
+                drop(stop);
+                let _ = copy.await;
+                anyhow::bail!("ETL move_file copy timed out after {timeout:?} for {source_path:?}");
             }
-            // Durability BEFORE the commit. Flush all dest writers, then fsync
-            // D's data AND its directory entry UNCONDITIONALLY so the copy
-            // survives a crash before we delete the source. The copied samples
-            // are already-archived history being RELOCATED, not loss-tolerant
-            // fresh ingest — and the source delete is now unconditionally
-            // durable, so once it runs there is no original left to re-copy
-            // from. Gating D's durability on `fsync_on_flush` (as the ordinary
-            // flush path is) would, on the default config, leave a window where
-            // a power loss after the durable source delete permanently loses the
-            // copy (finding #9 R10). So decouple it, exactly as the checkpoint
-            // sidecar and source unlink were decoupled.
-            dest.flush_writes().await?;
-            Self::sync_partition_off_worker(&dest, &d_path).await?;
-            anyhow::Ok(())
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("ETL move_file copy timed out after {timeout:?} for {source_path:?}")
-        })??;
+        };
+        copied.map_err(|e| anyhow::anyhow!("ETL copy task panicked: {e}"))??;
 
         // The copy is durable in D. Transition the checkpoint
         // `copying → committed` ATOMICALLY (write-temp + rename): the tail
@@ -944,7 +1150,7 @@ impl EtlExecutor {
         //
         // Awaited to completion (never under the copy timeout) so the unlink
         // can't detach and race a later move.
-        if !Self::delete_moved_source(&source, &source_path, copied_len).await? {
+        if !Self::delete_moved_source(&source, pv_name, &source_path, copied_len).await? {
             // Still live/dirty, or grew an uncopied tail since the copy. Keep
             // BOTH source and checkpoint: the durable copy stays anchored, and
             // the next cycle rolls D back to the anchor and re-copies the
@@ -964,7 +1170,7 @@ impl EtlExecutor {
         // plain blind move never pays this unlink. Best-effort; a leftover is
         // harmless (HEAD ignores it once the source is gone).
         if dedup_against_dest {
-            let _ = std::fs::remove_file(&done_marker);
+            let _ = Self::off_worker(move || Ok(std::fs::remove_file(&done_marker))).await;
         }
         metrics::counter!(
             "archiver_etl_files_moved_total",
@@ -973,6 +1179,36 @@ impl EtlExecutor {
         )
         .increment(1);
         Ok(true)
+    }
+
+    /// `move_owned` as its own task, once the PV's files are free.
+    #[cfg(test)]
+    async fn move_file(&self, pv_name: &str, source_path: &Path) -> anyhow::Result<bool> {
+        let (this, locks) = (self.mover(), self.pv_locks.clone());
+        let (pv, path) = (pv_name.to_string(), source_path.to_path_buf());
+        Self::own_task(async move {
+            let held = locks.lock(&pv).await;
+            Self::move_owned(&this, &held, &pv, &path).await
+        })
+        .await
+    }
+
+    fn mover(&self) -> Mover {
+        Mover {
+            source: self.source.clone(),
+            dest: self.dest.clone(),
+            hold: self.hold,
+            gather: self.gather,
+            move_timeout: self.move_timeout,
+        }
+    }
+
+    async fn own_task<T: Send + 'static>(
+        work: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        tokio::spawn(work)
+            .await
+            .map_err(|e| anyhow::anyhow!("ETL task failed: {e}"))?
     }
 }
 
@@ -1013,6 +1249,66 @@ impl CkptState {
             "committed" => Some(CkptState::Committed),
             _ => None,
         }
+    }
+}
+
+/// `pv`'s moves from the tier at `source_root` into the one at
+/// `dest_root` that a run resumes, each as the sidecar naming it and its
+/// source partition: a dest checkpoint whose owner is present, or cannot
+/// be told gone, and a v0.4.0 `.etl_done` marker whose source is present.
+/// A checkpoint that cannot be read names no source.
+fn unfinished_moves(
+    source_root: &Path,
+    dest_root: &Path,
+    pv: &str,
+) -> anyhow::Result<Vec<(PathBuf, Option<PathBuf>)>> {
+    let present = |path: &Path| !matches!(path.try_exists(), Ok(false));
+    let mut unfinished = Vec::new();
+    for ckpt in list_pv_ckpt_files(dest_root, pv)? {
+        let owner = match read_ckpt(&ckpt) {
+            Ok(CkptRead::Valid(ck)) => owner_path(&ckpt, &ck.owner, source_root, dest_root),
+            Ok(CkptRead::Absent | CkptRead::Torn) => continue,
+            Err(_) => {
+                unfinished.push((ckpt, None));
+                continue;
+            }
+        };
+        if present(&owner) {
+            unfinished.push((ckpt, Some(owner)));
+        }
+    }
+    for marker in list_pv_done_markers(source_root, pv)? {
+        let source = marker.with_extension("");
+        if present(&source) {
+            unfinished.push((marker, Some(source)));
+        }
+    }
+    Ok(unfinished)
+}
+
+/// The partitions of `pv` whose move a run resumes, oldest first.
+fn begun_moves(source_root: &Path, dest_root: &Path, pv: &str) -> anyhow::Result<Selection> {
+    let mut selection = Selection::default();
+    for (sidecar, source) in unfinished_moves(source_root, dest_root, pv)? {
+        match source {
+            Some(source) => selection.movable.push(source),
+            None => selection
+                .unreadable
+                .push(format!("reading {}", sidecar.display())),
+        }
+    }
+    selection.movable.sort();
+    selection.movable.dedup();
+    Ok(selection)
+}
+
+/// Where a dest checkpoint's owner lives: the checkpoint's directory under
+/// the dest root, mirrored under the source root, as both tiers lay a PV's
+/// partitions out under one relative path.
+fn owner_path(ckpt: &Path, owner: &str, source_root: &Path, dest_root: &Path) -> PathBuf {
+    match ckpt.parent().and_then(|p| p.strip_prefix(dest_root).ok()) {
+        Some(rel) => source_root.join(rel).join(owner),
+        None => source_root.join(owner),
     }
 }
 
@@ -1058,14 +1354,29 @@ fn ckpt_contents(state: CkptState, anchor: u64, owner: &str, dedup: bool) -> Vec
     format!("{}\n{anchor}\n{owner}\n{dedup}\n", state.as_str()).into_bytes()
 }
 
-/// Parse an ETL checkpoint sidecar into a [`Ckpt`]. Returns `None` for a
-/// missing, torn, or otherwise unparseable file (including an unrecognized
-/// state token) — the caller treats that uniformly as "no valid checkpoint".
-/// Because the checkpoint's establishment is fsync'd before any append byte, a
-/// torn file always predates an append, so discarding it and re-anchoring from
-/// D's current length is safe.
-fn read_ckpt(path: &Path) -> Option<Ckpt> {
-    let content = std::fs::read_to_string(path).ok()?;
+/// What an ETL checkpoint sidecar's path holds.
+enum CkptRead {
+    Absent,
+    /// A file that does not parse (an unrecognized state token included).
+    /// Its establishment is fsync'd before any append byte, so a torn file
+    /// predates an append: discarding it and re-anchoring from D's current
+    /// length is safe.
+    Torn,
+    Valid(Ckpt),
+}
+
+/// Read an ETL checkpoint sidecar. A file that cannot be read (EACCES,
+/// EIO) is an error, not [`CkptRead::Torn`]: it may hold a live checkpoint.
+fn read_ckpt(path: &Path) -> std::io::Result<CkptRead> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(parse_ckpt(&bytes).map_or(CkptRead::Torn, CkptRead::Valid)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CkptRead::Absent),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_ckpt(bytes: &[u8]) -> Option<Ckpt> {
+    let content = std::str::from_utf8(bytes).ok()?;
     let mut lines = content.lines();
     let state = CkptState::parse(lines.next()?.trim())?;
     let anchor: u64 = lines.next()?.trim().parse().ok()?;
@@ -1092,37 +1403,89 @@ fn read_ckpt(path: &Path) -> Option<Ckpt> {
     })
 }
 
-/// Per-PV ETL selection over one PV's chronologically-sorted partition
-/// files. Keeps the newest `hold.max(1)` partitions in the source tier
-/// and returns the oldest movable ones, at most `gather`.
-///
-/// The `.max(1)` is the structural live-partition guard: the newest
-/// partition is the one the writer may still be appending to, so it is
-/// NEVER offered for a move regardless of `hold` (including `hold == 0`).
-fn select_movable(sorted: &[PathBuf], hold: usize, gather: usize) -> &[PathBuf] {
-    let keep = hold.max(1);
-    if sorted.len() <= keep {
-        return &[];
-    }
-    let movable = &sorted[..sorted.len() - keep];
-    &movable[..movable.len().min(gather)]
+/// How often an ETL stage runs: every source partition, at most every
+/// 8 h (Java ETLStages.addStage).
+pub fn etl_period_secs(source: PartitionGranularity) -> u64 {
+    source.approx_seconds().min(8 * 3600)
 }
 
-/// Recursively list all .pb files under a directory.
-fn list_pb_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(list_pb_files(&path)?);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("pb") {
-                files.push(path);
+/// Per-PV ETL selection over one PV's chronologically-sorted partition
+/// files, as Java PlainStoragePlugin.getETLStreams: hold is met once the
+/// oldest partition's first event is at or before the last second of the
+/// partition `hold` partitions back; then every partition whose first
+/// event is at or before the last second of the partition
+/// `hold - gather + 1` back moves. `hold == gather == 0` moves all. A
+/// partition without samples moves (the move deletes it); one whose
+/// first event cannot be read stays, and is named in `unreadable`.
+///
+/// The newest partition never moves: the writer may still be appending
+/// to it.
+fn select_movable(
+    sorted: &[PathBuf],
+    first_event: impl Fn(&Path) -> anyhow::Result<Option<SystemTime>>,
+    now: SystemTime,
+    granularity: PartitionGranularity,
+    hold: u32,
+    gather: u32,
+) -> Selection {
+    let mut selection = Selection::default();
+    let Some((_live, older)) = sorted.split_last() else {
+        return selection;
+    };
+    if hold == 0 && gather == 0 {
+        selection.movable = older.to_vec();
+        return selection;
+    }
+    let last_second_before = |partitions_back: i64| {
+        let back_secs = partitions_back * granularity.approx_seconds() as i64;
+        let back = if back_secs >= 0 {
+            now - Duration::from_secs(back_secs as u64)
+        } else {
+            now + Duration::from_secs(back_secs.unsigned_abs())
+        };
+        partition_start(back, granularity) - Duration::from_secs(1)
+    };
+    let hold_time = last_second_before(i64::from(hold));
+    let gather_time = last_second_before(i64::from(hold) - i64::from(gather) + 1);
+
+    let mut hold_ok = false;
+    for path in older {
+        let first = match first_event(path) {
+            Ok(Some(first)) => first,
+            Ok(None) => {
+                selection.movable.push(path.clone());
+                continue;
             }
+            Err(e) => {
+                selection
+                    .unreadable
+                    .push(format!("reading {}: {e:#}", path.display()));
+                continue;
+            }
+        };
+        if !hold_ok {
+            if first > hold_time {
+                break;
+            }
+            hold_ok = true;
+        }
+        if first <= gather_time {
+            selection.movable.push(path.clone());
         }
     }
-    Ok(files)
+    selection
+}
+
+/// What [`select_movable`] chose: the partitions to move, and those it
+/// could not read, which stay and fail the PV's run.
+#[derive(Debug, Default)]
+struct Selection {
+    movable: Vec<PathBuf>,
+    unreadable: Vec<String>,
+}
+
+fn first_event_time(path: &Path) -> anyhow::Result<Option<SystemTime>> {
+    Ok(PbFileReader::open(path)?.next_event()?.map(|s| s.timestamp))
 }
 
 /// Collect every sample timestamp already stored in a dest partition so a
@@ -1155,90 +1518,696 @@ fn read_partition_timestamps_in_range(
     Ok(set)
 }
 
-/// Recursively list all `.pb.etl_ckpt` checkpoint sidecars under a directory.
-/// Matches the `etl_ckpt` extension only, so the `.etl_ckpt.tmp` scratch file
-/// of an in-flight atomic overwrite (extension `tmp`) is never returned.
-fn list_ckpt_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(list_ckpt_files(&path)?);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("etl_ckpt") {
-                files.push(path);
-            }
-        }
-    }
-    Ok(files)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::collections::HashMap;
 
     fn p(part: &str) -> PathBuf {
         PathBuf::from(format!("/data/SIM/Sine:{part}.pb"))
     }
 
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> SystemTime {
+        use chrono::TimeZone;
+        chrono::Utc
+            .with_ymd_and_hms(y, mo, d, h, mi, sec)
+            .unwrap()
+            .into()
+    }
+
+    /// Hour partitions of 2024-03-10 keyed by hour, each with the given
+    /// first event; selection as of 12:30 with hold 5, gather 3, so hold
+    /// is met at 06:59:59 and gather reaches 08:59:59.
+    fn select_hours(first_events: &[(u32, SystemTime)]) -> Vec<PathBuf> {
+        let files: Vec<PathBuf> = first_events
+            .iter()
+            .map(|(h, _)| p(&format!("2024_03_10_{h:02}")))
+            .collect();
+        let by_path: HashMap<PathBuf, SystemTime> = files
+            .iter()
+            .cloned()
+            .zip(first_events.iter().map(|(_, t)| *t))
+            .collect();
+        select_movable(
+            &files,
+            |path| Ok(by_path.get(path).copied()),
+            utc(2024, 3, 10, 12, 30, 0),
+            PartitionGranularity::Hour,
+            5,
+            3,
+        )
+        .movable
+    }
+
     #[test]
-    fn select_movable_keeps_newest_hold_and_excludes_live() {
-        // 4 partitions, oldest→newest. hold=2 keeps the newest 2; the
-        // oldest 2 are movable.
-        let files = vec![
-            p("2024_03_01"),
-            p("2024_03_02"),
-            p("2024_03_03"),
-            p("2024_03_04"),
-        ];
-        let movable = select_movable(&files, 2, 10);
-        assert_eq!(movable, &files[..2], "oldest two are movable");
+    fn select_movable_hold_met_at_last_second_of_hold_partition() {
+        let at = |h, m, sec| utc(2024, 3, 10, h, m, sec);
+        let mut events = vec![(6, at(6, 59, 59))];
+        events.extend((7..=12).map(|h| (h, at(h, 0, 0))));
+        assert_eq!(
+            select_hours(&events),
+            vec![p("2024_03_10_06"), p("2024_03_10_07"), p("2024_03_10_08")]
+        );
+
+        let events: Vec<_> = (7..=12).map(|h| (h, at(h, 0, 0))).collect();
         assert!(
-            !movable.contains(&p("2024_03_04")),
-            "newest/live partition must never be movable"
+            select_hours(&events).is_empty(),
+            "oldest first event 07:00:00 is past hold (06:59:59)"
         );
     }
 
     #[test]
-    fn select_movable_clamps_hold_zero_to_keep_live() {
-        // hold=0 would move everything — but the live (newest)
-        // partition must still be kept. keep == max(0,1) == 1.
-        let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
-        let movable = select_movable(&files, 0, 10);
-        assert_eq!(movable, &files[..2], "all but the newest are movable");
-        assert!(!movable.contains(&p("2024_03_03")));
-    }
-
-    #[test]
-    fn select_movable_caps_at_gather() {
-        let files = vec![
-            p("2024_03_01"),
-            p("2024_03_02"),
-            p("2024_03_03"),
-            p("2024_03_04"),
-            p("2024_03_05"),
+    fn select_movable_gathers_up_to_last_second_of_gather_partition() {
+        let at = |h, m, sec| utc(2024, 3, 10, h, m, sec);
+        let events = vec![
+            (5, at(5, 0, 0)),
+            (8, at(8, 59, 59)),
+            (9, at(9, 0, 0)),
+            (12, at(12, 0, 0)),
         ];
-        // hold=1 leaves 4 movable, gather caps to the oldest 2.
-        let movable = select_movable(&files, 1, 2);
-        assert_eq!(movable, &files[..2]);
+        assert_eq!(
+            select_hours(&events),
+            vec![p("2024_03_10_05"), p("2024_03_10_08")]
+        );
     }
 
     #[test]
-    fn select_movable_empty_when_at_or_below_hold() {
+    fn select_movable_never_moves_newest_partition() {
         let files = vec![p("2024_03_01"), p("2024_03_02")];
+        let movable = select_movable(
+            &files,
+            |path| {
+                Ok(Some(if path == p("2024_03_01") {
+                    utc(2024, 3, 1, 0, 0, 0)
+                } else {
+                    utc(2024, 3, 2, 0, 0, 0)
+                }))
+            },
+            utc(2024, 6, 1, 0, 0, 0),
+            PartitionGranularity::Day,
+            5,
+            3,
+        )
+        .movable;
+        assert_eq!(movable, vec![p("2024_03_01")]);
+    }
+
+    #[test]
+    fn select_movable_hold_and_gather_zero_moves_all_but_newest() {
+        let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
+        let movable = select_movable(
+            &files,
+            |_| Ok(None),
+            utc(2024, 3, 3, 0, 0, 0),
+            PartitionGranularity::Day,
+            0,
+            0,
+        )
+        .movable;
+        assert_eq!(movable, files[..2].to_vec());
         assert!(
-            select_movable(&files, 2, 10).is_empty(),
-            "<= hold partitions: nothing moves"
+            select_movable(
+                &[],
+                |_| Ok(None),
+                SystemTime::now(),
+                PartitionGranularity::Day,
+                0,
+                0
+            )
+            .movable
+            .is_empty()
         );
+    }
+
+    /// A partition with no sample has no first event to hold it back;
+    /// a partition whose first event cannot be read stays put, named.
+    #[test]
+    fn select_movable_moves_empty_and_skips_unreadable_partitions() {
+        let files = vec![p("2024_03_01"), p("2024_03_02"), p("2024_03_03")];
+        let selection = select_movable(
+            &files,
+            |path| {
+                if path == p("2024_03_01") {
+                    Ok(None)
+                } else {
+                    anyhow::bail!("unreadable")
+                }
+            },
+            utc(2024, 3, 3, 0, 0, 0),
+            PartitionGranularity::Day,
+            5,
+            3,
+        );
+        assert_eq!(selection.movable, vec![p("2024_03_01")]);
+        assert_eq!(selection.unreadable.len(), 1, "{selection:?}");
         assert!(
-            select_movable(&files, 5, 10).is_empty(),
-            "fewer than hold: nothing moves"
+            selection.unreadable[0].contains("2024_03_02"),
+            "{selection:?}"
         );
+    }
+
+    #[test]
+    fn etl_period_is_source_partition_capped_at_eight_hours() {
+        assert_eq!(etl_period_secs(PartitionGranularity::Hour), 3600);
+        assert_eq!(etl_period_secs(PartitionGranularity::Day), 8 * 3600);
+    }
+
+    /// STS hour / hold 5 / gather 3 (the README tiers), ETL on its period
+    /// while one partition fills per hour: the tier stays bounded instead
+    /// of gaining partitions every cycle.
+    #[tokio::test]
+    async fn run_once_drains_source_as_fast_as_it_fills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let period = etl_period_secs(PartitionGranularity::Hour);
+        let pv = "DRAIN:PV";
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), period, 5, 3)
+            .with_pv_registry(registry_with(&[pv]));
+        let t0 = partition_start(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS),
+            PartitionGranularity::Hour,
+        );
+        let mut most = 0;
+        for h in 0..48u64 {
+            let hour = t0 + Duration::from_secs(h * 3600);
+            let sample = ArchiverSample::new(
+                hour + Duration::from_secs(60),
+                ArchiverValue::ScalarDouble(h as f64),
+            );
+            src.append_event(pv, sample.value.db_type(), &sample)
+                .await
+                .unwrap();
+            src.flush_writes().await.unwrap();
+            if (h * 3600) % period == 0 {
+                exec.run_once(hour + Duration::from_secs(1800))
+                    .await
+                    .unwrap();
+            }
+            let held = crate::storage::plainpb::list_pv_pb_files_pub(src.root_folder(), pv)
+                .unwrap()
+                .len();
+            most = most.max(held);
+        }
+        assert!(most <= 7, "STS held up to {most} partitions of one PV");
+    }
+
+    /// The failures are the PVs whose ETL failed in the latest run, with
+    /// the runs in a row that failed; a run that succeeds clears its PV.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failures_hold_the_pvs_the_latest_run_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Fine", "LOCKED:Pv"]));
+        for pv in ["ETL:Fine", "LOCKED:Pv"] {
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await;
+        }
+        let locked = tmp.path().join("sts/LOCKED");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + h * 3600);
+
+        exec.run_once(at(1)).await.unwrap();
+        exec.run_once(at(2)).await.unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failures = exec.failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let (pv, failure) = &failures[0];
+        assert_eq!(pv, "LOCKED:Pv");
+        assert_eq!(
+            (failure.runs, failure.since, failure.last),
+            (2, at(1), at(2))
+        );
+        assert!(!failure.error.is_empty());
+
+        exec.run_once(at(3)).await.unwrap();
+        assert!(exec.failures().is_empty());
+    }
+
+    /// A run leaves a PV whose files another move or a mgmt change works
+    /// on past one ETL period for a later run, and moves the other PVs.
+    #[tokio::test]
+    async fn a_busy_pv_holds_up_no_other_pv_of_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 1, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:Busy", "ETL:Free"]));
+        let mut older = Vec::new();
+        for pv in ["ETL:Busy", "ETL:Free"] {
+            older.push(write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await);
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        }
+
+        let _busy = exec.pv_locks().lock("ETL:Busy").await;
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        tokio::time::timeout(Duration::from_secs(5), exec.run_once(at))
+            .await
+            .expect("the run waits on no PV")
+            .unwrap();
+        assert!(older[0].exists(), "the busy PV is left for a later run");
+        assert!(!older[1].exists(), "the free PV moved");
+        assert!(exec.failures().is_empty());
+    }
+
+    /// A dest checkpoint made a named pipe, whose read hangs, as on a dead
+    /// mount, until this is dropped.
+    #[cfg(unix)]
+    struct HungCheckpoint(PathBuf);
+
+    #[cfg(unix)]
+    impl HungCheckpoint {
+        fn new(dest: &PlainPbStoragePlugin, pv: &str) -> Option<Self> {
+            let d_path = dest.file_path_for(pv, sample_at(BASE_SECS, 1.0).timestamp);
+            std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+            let ckpt = d_path.with_extension("pb.etl_ckpt");
+            let made = std::process::Command::new("mkfifo").arg(&ckpt).status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("skipped: no mkfifo");
+                return None;
+            }
+            Some(Self(ckpt))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HungCheckpoint {
+        fn drop(&mut self) {
+            // Opened for both, it opens with no reader. Not a checkpoint: it
+            // reads as torn and is reaped.
+            let pipe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0);
+            if let Ok(mut w) = pipe {
+                let _ = std::io::Write::write_all(&mut w, b"torn");
+            }
+        }
+    }
+
+    /// A PV whose work hangs past one ETL period is left running, failed:
+    /// the run moves the PVs after it, and later runs skip the PV until
+    /// that work ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_pv_is_left_running_and_the_run_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 2, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:A-Hung", "ETL:B-Free"]));
+        let mut older = Vec::new();
+        for pv in ["ETL:A-Hung", "ETL:B-Free"] {
+            older.push(write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await);
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        }
+        let Some(hung) = HungCheckpoint::new(&dest, "ETL:A-Hung") else {
+            return;
+        };
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        for (run, takes) in [(0, Duration::from_secs(5)), (1, Duration::from_secs(1))] {
+            // The second run skips the PV left running at once.
+            tokio::time::timeout(takes, exec.run_once(at))
+                .await
+                .expect("the run goes on past the hung PV")
+                .unwrap();
+            let failed = exec.failures();
+            assert_eq!(failed.len(), 1, "run {run}");
+            assert_eq!(failed[0].0, "ETL:A-Hung");
+            assert!(failed[0].1.error.contains("left running"), "{failed:?}");
+        }
+        assert!(!older[1].exists(), "the PV after the hung one moved");
+
+        drop(hung);
+        let free = tokio::time::timeout(Duration::from_secs(5), exec.pv_locks().lock("ETL:A-Hung"))
+            .await
+            .expect("the hung work ends and frees the PV");
+        drop(free);
+        exec.run_once(at).await.unwrap();
+        assert!(exec.failures().is_empty());
+        assert!(!older[0].exists());
+    }
+
+    /// One PV is left running at a time: with a second PV hung, as every
+    /// PV on a dead mount is, the run waits on it rather than leave a
+    /// blocked thread per PV.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_leaves_one_hung_pv_running_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = Arc::new(
+            EtlExecutor::new(src.clone(), dest.clone(), 1, 0, 0)
+                .with_pv_registry(registry_with(&["ETL:A-Hung", "ETL:B-Hung"])),
+        );
+        for pv in ["ETL:A-Hung", "ETL:B-Hung"] {
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS, 1.0)]).await;
+            write_source_partition(&src, pv, &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        }
+        let (Some(_hung_a), Some(hung_b)) = (
+            HungCheckpoint::new(&dest, "ETL:A-Hung"),
+            HungCheckpoint::new(&dest, "ETL:B-Hung"),
+        ) else {
+            return;
+        };
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        let run = tokio::spawn({
+            let exec = exec.clone();
+            async move { exec.run_once(at).await }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!run.is_finished(), "a second hung PV was left running");
+        drop(hung_b);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the run ends once the second PV's work does")
+            .unwrap()
+            .unwrap();
+        let failed: Vec<String> = exec.failures().into_iter().map(|(pv, _)| pv).collect();
+        assert_eq!(failed, ["ETL:A-Hung"]);
+    }
+
+    /// A run waits for a PV's files that another move or a mgmt change
+    /// holds for a moment: both ETL stages walk the PVs in one order, and
+    /// one skipping each PV the other held would leave it unmoved.
+    #[tokio::test]
+    async fn a_pv_busy_for_a_moment_moves_in_the_same_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:Busy"]));
+        let older = write_source_partition(&src, "ETL:Busy", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:Busy", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+
+        let busy = exec.pv_locks().lock("ETL:Busy").await;
+        let freed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(busy);
+        });
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        tokio::time::timeout(Duration::from_secs(5), exec.run_once(at))
+            .await
+            .expect("the run ends once the files are freed")
+            .unwrap();
+        freed.await.unwrap();
+        assert!(!older.exists(), "moved in the same run");
+        assert!(exec.failures().is_empty());
+    }
+
+    /// A move flushes its own PV's writers only: another PV's writer that
+    /// fails to flush, here into a file deleted under it, fails no move.
+    #[tokio::test]
+    async fn another_pvs_failed_flush_fails_no_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 0)
+            .with_pv_registry(registry_with(&["ETL:X"]));
+        let older = write_source_partition(&src, "ETL:X", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:X", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        let other = sample_at(BASE_SECS, 3.0);
+        dest.append_event("ETL:Y", other.value.db_type(), &other)
+            .await
+            .unwrap();
+        std::fs::remove_file(dest.file_path_for("ETL:Y", other.timestamp)).unwrap();
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 7200);
+        exec.run_once(at).await.unwrap();
+        assert!(!older.exists(), "moved");
+        assert!(exec.failures().is_empty(), "{:?}", exec.failures());
+    }
+
+    /// A PV a run leaves for later, its files busy, keeps the failure the
+    /// last run that looked at it found.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_pv_keeps_its_last_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 1, 5, 3)
+            .with_pv_registry(registry_with(&["LOCKED:Pv"]));
+        write_source_partition(&src, "LOCKED:Pv", &[sample_at(BASE_SECS, 1.0)]).await;
+        let locked = tmp.path().join("sts/LOCKED");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + h * 3600);
+        exec.run_once(at(1)).await.unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let busy = exec.pv_locks().lock("LOCKED:Pv").await;
+        exec.run_once(at(2)).await.unwrap();
+        let failures = exec.failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!((failures[0].1.runs, failures[0].1.last), (1, at(1)));
+
+        drop(busy);
+        exec.run_once(at(3)).await.unwrap();
+        assert!(exec.failures().is_empty());
+    }
+
+    /// A run that moves nothing, its source tier gone, leaves no failure
+    /// of an earlier run standing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_with_no_source_clears_the_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["LOCKED:Pv"]));
+        write_source_partition(&src, "LOCKED:Pv", &[sample_at(BASE_SECS, 1.0)]).await;
+        let locked = tmp.path().join("sts/LOCKED");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = |h: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + h * 3600);
+        exec.run_once(at(1)).await.unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(exec.failures().len(), 1);
+
+        std::fs::remove_dir_all(tmp.path().join("sts")).unwrap();
+        exec.run_once(at(2)).await.unwrap();
+        assert!(exec.failures().is_empty(), "{:?}", exec.failures());
+    }
+
+    /// A source tier the ETL cannot look into, as a mount gone stale,
+    /// fails each PV of the run rather than reading as an empty tier.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_source_tier_fails_its_pvs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mount = tmp.path().join("mount");
+        let src = plugin(mount.join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["LOCKED:Pv"]));
+        write_source_partition(&src, "LOCKED:Pv", &[sample_at(BASE_SECS, 1.0)]).await;
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&mount).is_ok() {
+            std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: root reads a mode-000 directory");
+            return;
+        }
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 3600);
+        exec.run_once(at).await.unwrap();
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failed: Vec<_> = exec.failures().into_iter().map(|(pv, _)| pv).collect();
+        assert_eq!(failed, ["LOCKED:Pv"]);
+    }
+
+    /// A PV whose ETL cannot progress is reported though no move failed:
+    /// a held partition it cannot read, or a dest checkpoint it cannot
+    /// read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failures_hold_a_pv_whose_etl_cannot_progress() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Corrupt", "ETL:Ckpt"]));
+        let corrupt =
+            write_source_partition(&src, "ETL:Corrupt", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:Corrupt", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        std::fs::write(&corrupt, b"\xff\xff\xff\xff\n").unwrap();
+        let d_path = dest.file_path_for("ETL:Ckpt", sample_at(BASE_SECS, 1.0).timestamp);
+        std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        std::fs::write(&ckpt, b"copying").unwrap();
+        std::fs::set_permissions(&ckpt, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&ckpt).is_ok() {
+            eprintln!("skipped: root reads a mode-000 file");
+            return;
+        }
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 24 * 3600);
+        exec.run_once(now).await.unwrap();
+        std::fs::set_permissions(&ckpt, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let failed: Vec<String> = exec.failures().into_iter().map(|(pv, _)| pv).collect();
+        assert_eq!(failed, ["ETL:Ckpt", "ETL:Corrupt"]);
+    }
+
+    /// Choosing what to move opens held partitions; one whose open hangs,
+    /// as on a dead mount, does not stall the runtime. A named pipe opens
+    /// only once something writes it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_partition_whose_open_hangs_does_not_stall_the_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest, 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Hung"]));
+        let old = write_source_partition(&src, "ETL:Hung", &[sample_at(BASE_SECS, 1.0)]).await;
+        write_source_partition(&src, "ETL:Hung", &[sample_at(BASE_SECS + 3600, 2.0)]).await;
+        std::fs::remove_file(&old).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&old).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no mkfifo");
+            return;
+        }
+        let pipe = old.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            // A header that does not decode: the partition is skipped.
+            let mut w = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap();
+            std::io::Write::write_all(&mut w, b"\xff\n").unwrap();
+        });
+
+        let run = tokio::spawn(async move {
+            exec.run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400))
+                .await
+        });
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let woke = started.elapsed();
+        release.join().unwrap();
+        run.await.unwrap().unwrap();
+        assert!(woke < Duration::from_secs(1), "woke after {woke:?}");
+    }
+
+    /// Reading a dest checkpoint that hangs, as on a dead mount, does not
+    /// stall the runtime either. A named pipe reads only once something
+    /// writes it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_checkpoint_whose_read_hangs_does_not_stall_the_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3)
+            .with_pv_registry(registry_with(&["ETL:Hung"]));
+        write_source_partition(&src, "ETL:Hung", &[sample_at(BASE_SECS, 1.0)]).await;
+        let d_path = dest.file_path_for("ETL:Hung", sample_at(BASE_SECS, 1.0).timestamp);
+        std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        let made = std::process::Command::new("mkfifo").arg(&ckpt).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no mkfifo");
+            return;
+        }
+        let pipe = ckpt.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            // Not a checkpoint: it reads as torn and is reaped.
+            let mut w = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+            std::io::Write::write_all(&mut w, b"torn").unwrap();
+        });
+
+        let run = tokio::spawn(async move {
+            exec.run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400))
+                .await
+        });
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let woke = started.elapsed();
+        release.join().unwrap();
+        run.await.unwrap().unwrap();
+        assert!(woke < Duration::from_secs(1), "woke after {woke:?}");
+        assert!(!ckpt.exists());
+    }
+
+    /// ETL walks the registry, not the tier: each registered PV's files
+    /// are found by its key (`-` folds like `:`), a paused PV and files of
+    /// an unregistered name stay, and one PV whose directory cannot be
+    /// read does not stop the others.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_once_moves_each_registered_pv_by_its_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let registry = registry_with(&["ETL:A-B", "ETL:Held", "A:Locked"]);
+        registry.set_status("ETL:Held", PvStatus::Paused).unwrap();
+        let exec =
+            EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3).with_pv_registry(registry);
+
+        let old = sample_at(BASE_SECS, 1.0);
+        let live = sample_at(BASE_SECS + 3600, 2.0);
+        for pv in ["ETL:A-B", "ETL:Held", "ETL:Gone", "A:Locked"] {
+            write_source_partition(&src, pv, std::slice::from_ref(&old)).await;
+            write_source_partition(&src, pv, std::slice::from_ref(&live)).await;
+        }
+        let locked = tmp.path().join("sts/A");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = exec
+            .run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400))
+            .await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+
+        let moved = dest.file_path_for("ETL:A-B", old.timestamp);
         assert!(
-            select_movable(&[], 1, 10).is_empty(),
-            "no partitions: nothing moves"
+            moved.starts_with(tmp.path().join("mts/ETL/A")),
+            "dest partition under the Java key: {moved:?}"
         );
+        assert_eq!(count_samples(&moved), 1, "ETL:A-B's old partition moved");
+        assert!(!src.file_path_for("ETL:A-B", old.timestamp).exists());
+        assert!(src.file_path_for("ETL:A-B", live.timestamp).exists());
+        for pv in ["ETL:Held", "ETL:Gone", "A:Locked"] {
+            assert!(
+                src.file_path_for(pv, old.timestamp).exists(),
+                "{pv}'s old partition stays in the source tier"
+            );
+            assert!(!dest.file_path_for(pv, old.timestamp).exists());
+        }
     }
 
     // ---- crash-safety tests for the idempotent copy (finding #9) ----
@@ -1261,6 +2230,21 @@ mod tests {
 
     fn plugin(root: PathBuf, name: &str, g: PartitionGranularity) -> Arc<PlainPbStoragePlugin> {
         Arc::new(PlainPbStoragePlugin::new(name, root, g))
+    }
+
+    fn registry_with(pvs: &[&str]) -> Arc<PvRegistry> {
+        let registry = PvRegistry::in_memory().unwrap();
+        for pv in pvs {
+            registry
+                .register_pv(
+                    pv,
+                    crate::types::ArchDbType::ScalarDouble,
+                    &crate::registry::SampleMode::Monitor,
+                    1,
+                )
+                .unwrap();
+        }
+        Arc::new(registry)
     }
 
     /// Append `samples` (all in one source partition) via the source tier
@@ -1287,6 +2271,42 @@ mod tests {
         n
     }
 
+    /// A run finishes a paused PV's move begun before it paused, and moves
+    /// none of its other partitions, which stay until it resumes.
+    #[tokio::test]
+    async fn a_run_finishes_a_paused_pvs_begun_move_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let pv = "PAUSED:Pv";
+        let registry = registry_with(&[pv]);
+        registry.set_status(pv, PvStatus::Paused).unwrap();
+        let exec =
+            EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 0).with_pv_registry(registry);
+
+        let begun: Vec<_> = (0..5).map(|i| sample_at(BASE_SECS + i, i as f64)).collect();
+        let s_path = write_source_partition(&src, pv, &begun).await;
+        let later: Vec<_> = (0..5)
+            .map(|i| sample_at(BASE_SECS + 3600 + i, i as f64))
+            .collect();
+        let later_path = write_source_partition(&src, pv, &later).await;
+        let newest = [sample_at(BASE_SECS + 7200, 0.0)];
+        write_source_partition(&src, pv, &newest).await;
+        let d_path = dest.file_path_for(pv, begun[0].timestamp);
+        std::fs::create_dir_all(d_path.parent().unwrap()).unwrap();
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        let owner = s_path.file_name().unwrap().to_str().unwrap();
+        std::fs::write(&ckpt, ckpt_contents(CkptState::Copying, 0, owner, false)).unwrap();
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86400);
+        exec.run_once(now).await.unwrap();
+
+        assert!(!s_path.exists(), "the begun move is finished");
+        assert!(!ckpt.exists());
+        assert_eq!(count_samples(&d_path), begun.len());
+        assert!(later_path.exists(), "a paused PV's partition stays");
+    }
+
     #[tokio::test]
     async fn move_file_fresh_copy_commits_and_cleans() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1302,18 +2322,51 @@ mod tests {
         let d_path = dest.file_path_for(pv, samples[0].timestamp);
         let ckpt = d_path.with_extension("pb.etl_ckpt");
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(count_samples(&d_path), 50, "dest holds every sample once");
         assert!(!s_path.exists(), "source deleted after durable copy");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
     }
 
-    /// renamePV moves partitions without rewriting their headers, so a
-    /// renamed partition's header still names the OLD PV. The move must
-    /// route by the path (the new name), not the header.
+    /// A move whose caller goes away, as a consolidateDataForPV request
+    /// whose client hangs up, still runs whole: it never frees the move
+    /// gate while its copy goes on, for a retry to copy over it.
     #[tokio::test]
-    async fn move_file_routes_by_path_name_not_header_pvname() {
+    async fn a_move_whose_caller_is_dropped_still_runs_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = Arc::new(EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100));
+
+        let pv = "SimpleSine";
+        let samples: Vec<_> = (0..50)
+            .map(|i| sample_at(BASE_SECS + i, i as f64))
+            .collect();
+        let s_path = write_source_partition(&src, pv, &samples).await;
+        let d_path = dest.file_path_for(pv, samples[0].timestamp);
+
+        let locks = exec.pv_locks();
+        let in_flight_move = locks.lock(pv).await;
+        let caller = tokio::spawn({
+            let (exec, s_path) = (exec.clone(), s_path.clone());
+            async move { exec.move_file(pv, &s_path).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        caller.abort();
+        drop(in_flight_move);
+        // The lock is fair: this waits for the move queued on it first.
+        let _moved = locks.lock(pv).await;
+
+        assert_eq!(count_samples(&d_path), 50);
+        assert!(!s_path.exists());
+    }
+
+    /// A partition's header may name another PV (a file placed under a
+    /// PV's key by hand, or by a rename that kept headers). The move
+    /// routes by the PV it was asked to move, never by the header.
+    #[tokio::test]
+    async fn move_file_routes_by_given_pv_not_header_pvname() {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
@@ -1323,7 +2376,6 @@ mod tests {
             .map(|i| sample_at(BASE_SECS + i, i as f64))
             .collect();
         let old_path = write_source_partition(&src, "Old:PV", &samples).await;
-        // What rename_pv does on disk: move the file, header untouched.
         let new_path = src.file_path_for("New:PV", samples[0].timestamp);
         std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
         std::fs::rename(&old_path, &new_path).unwrap();
@@ -1333,7 +2385,7 @@ mod tests {
             "test premise: header still carries the old name"
         );
 
-        assert!(exec.move_file(&new_path).await.unwrap());
+        assert!(exec.move_file("New:PV", &new_path).await.unwrap());
 
         let d_new = dest.file_path_for("New:PV", samples[0].timestamp);
         let d_old = dest.file_path_for("Old:PV", samples[0].timestamp);
@@ -1380,7 +2432,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -1439,7 +2491,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // 25 prior + 40 for S, each exactly once. A truncate-to-0 would
         // give 40; a non-truncated partial would give 25 + 15 + 40 = 80.
@@ -1479,12 +2531,78 @@ mod tests {
         .unwrap();
 
         // Must defer: return Ok without touching D, source, or checkpoint.
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(s_path.exists(), "source kept when deferring");
         assert!(!d_path.exists(), "dest partition untouched when deferring");
-        let ck = read_ckpt(&ckpt).expect("owner checkpoint intact");
+        let Ok(CkptRead::Valid(ck)) = read_ckpt(&ckpt) else {
+            panic!("owner checkpoint intact");
+        };
         assert_eq!(ck.owner, owner_name);
+    }
+
+    /// Make `path` unreadable; `false` where that does not stop a read (root).
+    #[cfg(unix)]
+    fn make_unreadable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read(path).is_err()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_file_keeps_a_checkpoint_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+
+        let pv = "SimpleSine";
+        let samples: Vec<_> = (0..40)
+            .map(|i| sample_at(BASE_SECS + i, i as f64))
+            .collect();
+        let s_path = write_source_partition(&src, pv, &samples).await;
+        let d_path = dest.file_path_for(pv, samples[0].timestamp);
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        let owner = s_path.file_name().unwrap().to_str().unwrap();
+        dest.create_etl_sidecar(&ckpt, &ckpt_contents(CkptState::Copying, 0, owner, false))
+            .unwrap();
+        if !make_unreadable(&ckpt) {
+            return;
+        }
+
+        assert!(exec.move_file(pv, &s_path).await.is_err());
+
+        assert!(ckpt.exists(), "checkpoint kept");
+        assert!(s_path.exists(), "source kept");
+        assert!(!d_path.exists(), "nothing copied");
+    }
+
+    /// A sidecar of the source the mover cannot stat (a symlink to itself:
+    /// ELOOP) is not read as absent: the move stops with the source kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_file_stops_on_a_source_sidecar_it_cannot_stat() {
+        for ext in ["pb.etl_ckpt", "pb.etl_done"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+            let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+            let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+
+            let pv = "SimpleSine";
+            let samples: Vec<_> = (0..40)
+                .map(|i| sample_at(BASE_SECS + i, i as f64))
+                .collect();
+            let s_path = write_source_partition(&src, pv, &samples).await;
+            let sidecar = s_path.with_extension(ext);
+            std::os::unix::fs::symlink(&sidecar, &sidecar).unwrap();
+
+            assert!(exec.move_file(pv, &s_path).await.is_err(), "{ext}");
+
+            assert!(s_path.exists(), "{ext}: source kept");
+            let d_path = dest.file_path_for(pv, samples[0].timestamp);
+            assert!(!d_path.exists(), "{ext}: nothing copied");
+        }
     }
 
     #[tokio::test]
@@ -1508,7 +2626,7 @@ mod tests {
         dest.create_etl_sidecar(&ckpt, b"garbage-not-a-length")
             .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(count_samples(&d_path), 40, "copied exactly once");
         assert!(!s_path.exists());
@@ -1518,7 +2636,7 @@ mod tests {
     #[tokio::test]
     async fn move_file_concurrent_same_dest_partition_no_corruption() {
         // Two sources (hour 22 + hour 23, same day → same dest partition D)
-        // moved concurrently. The move gate serializes them so D ends with
+        // moved concurrently. The PV's lock serializes them so D ends with
         // both sources' samples, each exactly once, and no torn frames.
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
@@ -1541,7 +2659,7 @@ mod tests {
             "both hours land in the same day partition"
         );
 
-        let (r1, r2) = tokio::join!(exec.move_file(&s1_path), exec.move_file(&s2_path));
+        let (r1, r2) = tokio::join!(exec.move_file(pv, &s1_path), exec.move_file(pv, &s2_path));
         r1.unwrap();
         r2.unwrap();
 
@@ -1556,24 +2674,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_gate_serializes_cross_executor_moves_without_loss() {
+    async fn shared_locks_serialize_cross_executor_moves_without_loss() {
         // MTS is `STS→MTS`'s DEST and `MTS→LTS`'s SOURCE (shared plugin).
-        // Without a shared move gate, STS→MTS appending to an MTS day
+        // Without shared locks, STS→MTS appending to an MTS day
         // partition D can interleave with MTS→LTS reading-then-deleting D,
-        // losing the appended samples. With the chain-wide gate the two
-        // moves serialize, so every sample ends in exactly one of MTS-D or
-        // the LTS partition — none lost, none duplicated — whichever move
-        // wins the gate first.
+        // losing the appended samples. With the PV's lock shared across the
+        // chain the two moves serialize, so every sample ends in exactly one
+        // of MTS-D or the LTS partition — none lost, none duplicated —
+        // whichever move takes the lock first.
         let tmp = tempfile::tempdir().unwrap();
         let sts = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let mts = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
         let lts = plugin(tmp.path().join("lts"), "LTS", PartitionGranularity::Year);
 
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let locks = PvFileLocks::default();
         let sts_mts = EtlExecutor::new(sts.clone(), mts.clone(), 3600, 0, 100)
-            .with_shared_move_gate(gate.clone());
+            .with_shared_pv_locks(locks.clone());
         let mts_lts = EtlExecutor::new(mts.clone(), lts.clone(), 3600, 0, 100)
-            .with_shared_move_gate(gate.clone());
+            .with_shared_pv_locks(locks.clone());
 
         let pv = "SimpleSine";
         // A prior day already sits in MTS as partition D (25 samples),
@@ -1600,7 +2718,10 @@ mod tests {
             "STS partition aggregates into the same MTS day D"
         );
 
-        let (r1, r2) = tokio::join!(sts_mts.move_file(&s_path), mts_lts.move_file(&d_path));
+        let (r1, r2) = tokio::join!(
+            sts_mts.move_file(pv, &s_path),
+            mts_lts.move_file(pv, &d_path)
+        );
         r1.unwrap();
         r2.unwrap();
 
@@ -1656,7 +2777,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "resume deletes the source");
         assert!(!ckpt.exists(), "resume clears its own dest checkpoint");
@@ -1706,7 +2827,7 @@ mod tests {
         .unwrap();
 
         // Move must DEFER: partition untouched, nothing promoted to LTS.
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
         assert!(s_path.exists(), "deferred: MTS partition not deleted");
         assert_eq!(count_samples(&s_path), 30, "deferred: partition unchanged");
         assert!(!d_path.exists(), "deferred: nothing written to LTS");
@@ -1718,7 +2839,7 @@ mod tests {
         // Finer tier completes and clears its checkpoint → the partition is
         // now eligible and the move proceeds.
         src.remove_etl_sidecar(&inbound_ckpt).unwrap();
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
         assert!(!s_path.exists(), "moved: MTS partition deleted");
         assert_eq!(
             count_samples(&d_path),
@@ -1751,7 +2872,7 @@ mod tests {
         std::fs::create_dir_all(d_parent.parent().unwrap()).unwrap();
         std::fs::write(d_parent, b"not a directory").unwrap();
 
-        let err = exec.move_file(&s_path).await.unwrap_err();
+        let err = exec.move_file(pv, &s_path).await.unwrap_err();
         assert!(
             err.to_string().contains("cannot stat dest partition"),
             "aborted at the anchor stat, not coerced to 0: {err}"
@@ -1792,7 +2913,7 @@ mod tests {
         // A backfill re-creates the same-named partition with NEW samples not
         // yet in D. Evict the cached writer + unlink first so a fresh file is
         // created at the same path.
-        assert!(src.remove_moved_partition(&s_path).unwrap());
+        assert!(src.remove_moved_partition(pv, &s_path).unwrap());
         let backfill: Vec<_> = (0..5)
             .map(|i| sample_at(BASE_SECS + 100 + i, 900.0 + i as f64))
             .collect();
@@ -1802,7 +2923,7 @@ mod tests {
             "backfill re-creates the same partition path"
         );
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "backfill partition moved out");
         assert_eq!(
@@ -1857,7 +2978,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "re-created source moved out");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
@@ -1916,7 +3037,7 @@ mod tests {
         src.flush_writes().await.unwrap();
         assert_eq!(count_samples(&s_path), 25, "source grew to 25");
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert!(!s_path.exists(), "grown source moved out");
         assert!(!ckpt.exists(), "checkpoint cleared on commit");
@@ -1961,7 +3082,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2007,7 +3128,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // The committed 20 are preserved (never truncated) AND the re-copy is
         // deduped against D — every source sample is already present, so nothing
@@ -2063,7 +3184,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2114,7 +3235,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2165,7 +3286,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2216,7 +3337,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2268,7 +3389,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2326,7 +3447,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // Committed tail [t20..t24] survives (never truncated); the subset's
         // fresh sample is dedup-appended after it. D = 25 (t0..t24) + 1 = 26.
@@ -2374,7 +3495,7 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert!(!ckpt.exists(), "v0.4.0 wrote no HEAD checkpoint");
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2414,7 +3535,7 @@ mod tests {
         let marker = s_path.with_extension("pb.etl_done");
         std::fs::write(&marker, b"").unwrap();
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         assert_eq!(
             count_samples(&d_path),
@@ -2428,12 +3549,9 @@ mod tests {
 
     #[tokio::test]
     async fn move_file_absent_source_is_deferred_not_error() {
-        // Round-6 OBS-A: consolidate_pv lists a PV's files BEFORE taking the
-        // per-move gate, so the periodic loop (sharing this executor's
-        // move_gate) can migrate one first. move_file on the now-absent source
-        // must report Ok(false) (nothing to move), not Err — otherwise
-        // consolidate_pv spuriously hard-fails the whole PV over a file that was
-        // in fact correctly migrated.
+        // A listed file removed before its move: move_file on the absent
+        // source must report Ok(false) (nothing to move), not Err —
+        // otherwise consolidate_pv hard-fails the whole PV over it.
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
@@ -2441,7 +3559,7 @@ mod tests {
 
         let absent = tmp.path().join("sts").join("SimpleSine:2023_11_14_22.pb");
         assert!(!absent.exists());
-        let moved = exec.move_file(&absent).await.unwrap();
+        let moved = exec.move_file("SimpleSine", &absent).await.unwrap();
         assert!(
             !moved,
             "absent source reported deferred (Ok(false)), not error"
@@ -2459,7 +3577,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
 
         let pv = "SimpleSine";
 
@@ -2502,7 +3621,7 @@ mod tests {
         )
         .unwrap();
 
-        exec.run_once().await.unwrap();
+        exec.run_once(SystemTime::now()).await.unwrap();
 
         assert!(!orphan_ckpt.exists(), "terminal orphan checkpoint reaped");
         assert_eq!(
@@ -2524,7 +3643,8 @@ mod tests {
         let sts = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let mts = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
         let lts = plugin(tmp.path().join("lts"), "LTS", PartitionGranularity::Year);
-        let sts_mts = EtlExecutor::new(sts.clone(), mts.clone(), 3600, 0, 100);
+        let sts_mts = EtlExecutor::new(sts.clone(), mts.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
         let mts_lts = EtlExecutor::new(mts.clone(), lts.clone(), 3600, 0, 100);
 
         let pv = "SimpleSine";
@@ -2559,19 +3679,71 @@ mod tests {
         write_source_partition(&sts, pv, &keep).await;
 
         // Before the reap: MTS→LTS defers on the inbound orphan checkpoint.
-        mts_lts.move_file(&d_path).await.unwrap();
+        mts_lts.move_file(pv, &d_path).await.unwrap();
         assert!(d_path.exists(), "wedged: D not moved while orphan present");
         let lts_path = lts.file_path_for(pv, samples[0].timestamp);
         assert!(!lts_path.exists(), "wedged: nothing reached LTS");
 
         // STS→MTS's reap removes the orphan (its owner STS source is gone).
-        sts_mts.run_once().await.unwrap();
+        sts_mts.run_once(SystemTime::now()).await.unwrap();
         assert!(!ckpt.exists(), "orphan reaped by the forward tier");
 
         // Now MTS→LTS proceeds: D migrates to LTS.
-        mts_lts.move_file(&d_path).await.unwrap();
+        mts_lts.move_file(pv, &d_path).await.unwrap();
         assert!(!d_path.exists(), "unwedged: D moved out to LTS");
         assert_eq!(count_samples(&lts_path), 20, "D's samples reached LTS once");
+    }
+
+    /// An unreadable directory in either tier (a `lost+found` at the
+    /// mount root) is no PV's; a registered PV still has its orphan
+    /// checkpoint reaped and its partitions moved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_once_unaffected_by_unreadable_dirs_in_either_tier() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let pv = "ETL:Ok";
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 5, 3)
+            .with_pv_registry(registry_with(&[pv]));
+
+        let old = sample_at(BASE_SECS, 1.0);
+        let live = sample_at(BASE_SECS + 3600, 2.0);
+        write_source_partition(&src, pv, std::slice::from_ref(&old)).await;
+        write_source_partition(&src, pv, std::slice::from_ref(&live)).await;
+        let orphan_ckpt = dest
+            .file_path_for(pv, old.timestamp + Duration::from_secs(10 * 86_400))
+            .with_extension("pb.etl_ckpt");
+        dest.create_etl_sidecar(
+            &orphan_ckpt,
+            &ckpt_contents(CkptState::Committed, 0, "Ok:1999_01_01_00.pb", false),
+        )
+        .unwrap();
+        let locked = [
+            tmp.path().join("sts/lost+found"),
+            tmp.path().join("mts/lost+found"),
+        ];
+        for dir in &locked {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let result = exec
+            .run_once(SystemTime::UNIX_EPOCH + Duration::from_secs(BASE_SECS + 30 * 86_400))
+            .await;
+        for dir in &locked {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        result.unwrap();
+
+        assert_eq!(count_samples(&dest.file_path_for(pv, old.timestamp)), 1);
+        assert!(!src.file_path_for(pv, old.timestamp).exists());
+        assert!(
+            !orphan_ckpt.exists(),
+            "the PV's orphan checkpoint is reaped"
+        );
     }
 
     #[tokio::test]
@@ -2587,7 +3759,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
 
         let pv = "SimpleSine";
         // D holds 20 durably-committed samples.
@@ -2611,7 +3784,7 @@ mod tests {
         // Source root must exist for the reap to run.
         write_source_partition(&src, pv, &[sample_at(BASE_SECS + 5 * 86_400, 0.0)]).await;
 
-        exec.run_once().await.unwrap();
+        exec.run_once(SystemTime::now()).await.unwrap();
 
         assert!(
             !ckpt.exists(),
@@ -2622,6 +3795,34 @@ mod tests {
             20,
             "committed tail preserved — NOT truncated"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_keeps_a_checkpoint_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
+        let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["SimpleSine"]));
+
+        let pv = "SimpleSine";
+        let samples: Vec<_> = (0..10)
+            .map(|i| sample_at(BASE_SECS + i, i as f64))
+            .collect();
+        let owner_path = write_source_partition(&src, pv, &samples).await;
+        let owner = owner_path.file_name().unwrap().to_str().unwrap();
+        let d_path = dest.file_path_for(pv, samples[0].timestamp);
+        let ckpt = d_path.with_extension("pb.etl_ckpt");
+        dest.create_etl_sidecar(&ckpt, &ckpt_contents(CkptState::Copying, 0, owner, false))
+            .unwrap();
+        if !make_unreadable(&ckpt) {
+            return;
+        }
+
+        exec.run_once(SystemTime::now()).await.unwrap();
+
+        assert!(ckpt.exists(), "a checkpoint the reap cannot read is kept");
     }
 
     #[tokio::test]
@@ -2636,7 +3837,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = plugin(tmp.path().join("sts"), "STS", PartitionGranularity::Hour);
         let dest = plugin(tmp.path().join("mts"), "MTS", PartitionGranularity::Day);
-        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100);
+        let exec = EtlExecutor::new(src.clone(), dest.clone(), 3600, 0, 100)
+            .with_pv_registry(registry_with(&["Sim:Orphan"]));
 
         // A colon in the PV name → pv_key "Sim/Orphan" → the partition lives in
         // a subdir (`<root>/Sim/Orphan:<part>.pb`), so the reap reconstructs the
@@ -2665,7 +3867,7 @@ mod tests {
         std::fs::create_dir_all(src.root_folder()).unwrap();
         std::fs::write(src.root_folder().join("Sim"), b"not a dir").unwrap();
 
-        exec.run_once().await.unwrap();
+        exec.run_once(SystemTime::now()).await.unwrap();
 
         assert!(
             ckpt.exists(),
@@ -2744,7 +3946,7 @@ mod tests {
             vec![("EGU".to_string(), "mm".to_string())]
         );
 
-        exec.move_file(&s_path).await.unwrap();
+        exec.move_file(pv, &s_path).await.unwrap();
 
         // The fresh dest header must carry the SAME metadata, not defaults.
         let dst_desc = PbFileReader::open(&d_path).unwrap().description().clone();

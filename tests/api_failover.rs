@@ -281,3 +281,128 @@ async fn failover_tolerates_unreachable_peer() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["val"], 42.0);
 }
+
+/// A window that ends at the earliest date a calendar can name starts a
+/// day before it when `from` is absent; asking a peer for it must not
+/// take the request down.
+#[tokio::test]
+async fn failover_answers_a_window_at_the_earliest_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Year,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "PV:Local",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry.clone()));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: Some(Arc::new(FailoverState {
+            peers: vec!["http://127.0.0.1:1/retrieval".to_string()], // dead port
+            timeout: Duration::from_secs(1),
+        })),
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+
+    let app = build_router(state, &SecurityConfig::default());
+    let req = Request::builder()
+        .uri("/retrieval/data/getData.json?pv=PV:Local&to=-262143-01-01T00:00:00Z")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// A failover fetch from a peer is answered from local storage alone: two
+/// archivers naming each other as peers would otherwise fetch from each
+/// other without end. A client's own request still asks the peers.
+#[tokio::test]
+async fn failover_fetch_is_answered_without_asking_peers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let peer = axum::Router::new().route(
+        "/retrieval/data/getData.raw",
+        axum::routing::get(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Vec::<u8>::new() }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}/retrieval", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Year,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv("PV:Both", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: Some(Arc::new(FailoverState {
+            peers: vec![peer_url],
+            timeout: Duration::from_secs(5),
+        })),
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let uri =
+        "/retrieval/data/getData.raw?pv=PV:Both&from=2024-01-01T00:00:00Z&to=2024-01-01T00:01:00Z";
+
+    let fetch = Request::builder()
+        .uri(uri)
+        .header("X-Archiver-Failover", "1")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(fetch).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    let own = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let resp = app.oneshot(own).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}

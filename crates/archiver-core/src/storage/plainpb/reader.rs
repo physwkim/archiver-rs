@@ -166,7 +166,23 @@ impl EventStream for PbBytesReader {
                 );
                 return Ok(None);
             }
-            if line_buf.is_empty() {
+            // Java InputStreamBackedEventStreamIterator: an empty line
+            // announces a new PayloadInfo chunk (next year, or new type).
+            if line_buf.len() <= 1 {
+                let mut header_line = Vec::new();
+                if self.reader.read_until(codec::NEWLINE, &mut header_line)? == 0 {
+                    return Ok(None);
+                }
+                if header_line.last() == Some(&codec::NEWLINE) {
+                    header_line.pop();
+                }
+                match PayloadInfo::decode(codec::unescape(&header_line).as_slice()) {
+                    Ok(info) => self.desc = EventStreamDesc::from_payload_info(&info),
+                    Err(e) => {
+                        warn!("PB bytes-stream: undecodable chunk header, ending stream: {e}");
+                        return Ok(None);
+                    }
+                }
                 continue;
             }
             let raw_bytes = codec::unescape(&line_buf);
@@ -429,4 +445,53 @@ fn sample_from_parts(
             .collect(),
         field_actual_change: field_actual_change.unwrap_or(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::storage::plainpb::writer::{build_payload_info, encode_sample};
+
+    fn line(bytes: &[u8]) -> Vec<u8> {
+        let mut frame = codec::escape(bytes);
+        frame.push(codec::NEWLINE);
+        frame
+    }
+
+    /// A PB-over-HTTP body that crosses a year boundary carries a second
+    /// PayloadInfo after an empty line; samples after it decode with
+    /// the new chunk's year.
+    #[test]
+    fn bytes_reader_switches_to_each_chunk_header() {
+        let dbr = ArchDbType::ScalarDouble;
+        // 2024-12-31 23:59:58 and 2025-01-01 00:00:02 UTC.
+        let last_2024 = ArchiverSample::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_598),
+            ArchiverValue::ScalarDouble(1.0),
+        );
+        let first_2025 = ArchiverSample::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_602),
+            ArchiverValue::ScalarDouble(2.0),
+        );
+        let mut body = Vec::new();
+        body.extend(line(
+            &build_payload_info("YEAR:PV", dbr, 2024, None, &[]).encode_to_vec(),
+        ));
+        body.extend(line(&encode_sample(dbr, &last_2024).unwrap()));
+        body.push(codec::NEWLINE);
+        body.extend(line(
+            &build_payload_info("YEAR:PV", dbr, 2025, None, &[]).encode_to_vec(),
+        ));
+        body.extend(line(&encode_sample(dbr, &first_2025).unwrap()));
+
+        let mut reader = PbBytesReader::from_bytes(body).unwrap();
+        let mut read = Vec::new();
+        while let Some(sample) = reader.next_event().unwrap() {
+            read.push(sample.timestamp);
+        }
+        assert_eq!(read, vec![last_2024.timestamp, first_2025.timestamp]);
+        assert_eq!(reader.description().year, 2025);
+    }
 }

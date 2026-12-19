@@ -26,7 +26,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::dto::mgmt::PvNameParam;
 use crate::errors::ApiError;
-use crate::pv_input::PvListInput;
+use crate::pv_input::RequestedPvList;
 
 /// Default per-PV CA timeout for the live-value endpoints, in seconds.
 /// Caller may override via `?timeout=<secs>`.
@@ -46,7 +46,7 @@ pub async fn get_engine_data(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<LiveTimeoutParam>,
-    PvListInput(pvs): PvListInput,
+    RequestedPvList(pvs): RequestedPvList,
 ) -> Response {
     let timeout = p.timeout.unwrap_or(DEFAULT_LIVE_TIMEOUT_SECS);
     let qs = p
@@ -60,18 +60,25 @@ pub async fn get_engine_data(
         out.insert(k, v);
     }
     for pv in local_pvs {
-        let canonical = state
-            .pv_query
-            .canonical_name(&pv)
-            .unwrap_or_else(|_| pv.clone());
+        let canonical = canonical_of(&state, &pv);
         let entry = match state.archiver_query.live_value(&canonical, timeout).await {
             Some(Ok(v)) => serde_json::json!({"value": v}),
             Some(Err(e)) => serde_json::json!({"error": e}),
             None => serde_json::json!({"error": "not archived on this appliance"}),
         };
-        out.insert(canonical, entry);
+        out.insert(pv, entry);
     }
     axum::Json(serde_json::Value::Object(out)).into_response()
+}
+
+/// The archived PV a requested name stands for: `.VAL` and a protocol
+/// prefix stripped, an alias resolved.
+fn canonical_of(state: &AppState, requested: &str) -> String {
+    let name = archiver_core::registry::normalize_pv_name(requested);
+    state
+        .pv_query
+        .canonical_name(name)
+        .unwrap_or_else(|_| name.to_string())
 }
 
 /// Java parity (26124b6): split a multi-PV engine BPL request into local
@@ -109,13 +116,26 @@ async fn dispatch_engine_pvs(
     let mut local_pvs: Vec<String> = Vec::new();
     let mut by_peer: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    for pv in pvs {
-        let canonical = alias_map.get(&pv).cloned().unwrap_or_else(|| pv.clone());
-        if local_set.contains(&canonical) {
-            local_pvs.push(pv);
-            continue;
-        }
-        match cluster.resolve_peer(&canonical).await {
+    let canonicals: Vec<String> = pvs
+        .iter()
+        .map(|pv| {
+            let name = archiver_core::registry::normalize_pv_name(pv);
+            alias_map.get(name).map_or(name, String::as_str).to_string()
+        })
+        .collect();
+    let asked: Vec<String> = canonicals
+        .iter()
+        .filter(|c| !local_set.contains(*c))
+        .cloned()
+        .collect();
+    let mut owners = cluster.resolve_peers(&asked).await.into_iter();
+    for (pv, canonical) in pvs.into_iter().zip(canonicals) {
+        let owner = if local_set.contains(&canonical) {
+            None
+        } else {
+            owners.next().flatten()
+        };
+        match owner {
             Some(resolved) => by_peer.entry(resolved.mgmt_url).or_default().push(pv),
             None => local_pvs.push(pv),
         }
@@ -131,6 +151,16 @@ async fn dispatch_engine_pvs(
             .proxy_mgmt_post(&peer_mgmt_url, &endpoint_with_qs, body.into())
             .await
         {
+            Ok(resp) if !resp.status().is_success() => {
+                let status = resp.status();
+                tracing::warn!(peer = peer_mgmt_url, "engine peer answered {status}");
+                for pv in &batch {
+                    remote_results.push((
+                        pv.clone(),
+                        serde_json::json!({"error": format!("peer answered {status}")}),
+                    ));
+                }
+            }
             Ok(resp) => {
                 let (_, body) = resp.into_parts();
                 // 64 MB cap on peer responses — engine BPL replies are
@@ -191,7 +221,7 @@ pub async fn get_data_at_time_engine(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(p): Query<LiveTimeoutParam>,
-    PvListInput(pvs): PvListInput,
+    RequestedPvList(pvs): RequestedPvList,
 ) -> Response {
     let timeout = p.timeout.unwrap_or(DEFAULT_LIVE_TIMEOUT_SECS);
     let qs = p
@@ -205,10 +235,7 @@ pub async fn get_data_at_time_engine(
         out.insert(k, v);
     }
     for pv in local_pvs {
-        let canonical = state
-            .pv_query
-            .canonical_name(&pv)
-            .unwrap_or_else(|_| pv.clone());
+        let canonical = canonical_of(&state, &pv);
 
         let last_event = state
             .pv_query
@@ -240,7 +267,7 @@ pub async fn get_data_at_time_engine(
         if let Some(e) = error {
             entry.insert("error".into(), serde_json::Value::String(e));
         }
-        out.insert(canonical, serde_json::Value::Object(entry));
+        out.insert(pv, serde_json::Value::Object(entry));
     }
     axum::Json(serde_json::Value::Object(out)).into_response()
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use archiver_core::registry::{PvRecord, PvStatus, SampleMode};
+use archiver_core::registry::{Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode};
 
 #[derive(Serialize, Deserialize)]
 pub struct BulkResult {
@@ -87,12 +87,35 @@ pub struct PvStatusResponse {
 #[derive(Deserialize, Clone)]
 pub struct ArchivePvRequest {
     pub pv: Option<String>,
-    #[serde(default)]
-    pub sampling_period: Option<f64>,
-    #[serde(default)]
+    /// As the client wrote it, read with the method by
+    /// [`ArchivePvRequest::requested_sampling`], so a bad one fails only
+    /// its own entry of a batch.
+    #[serde(default, alias = "samplingperiod")]
+    pub sampling_period: Option<serde_json::Value>,
+    #[serde(default, alias = "samplingmethod")]
     pub sampling_method: Option<String>,
     #[serde(default)]
     pub appliance: Option<String>,
+}
+
+impl ArchivePvRequest {
+    /// The sampling asked for; the period a number or a string that reads
+    /// as one, an empty one not given, as Java reads it
+    /// (ArchivePVAction.java:103).
+    pub fn requested_sampling(&self) -> Result<RequestedSampling, String> {
+        let period = match &self.sampling_period {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if s.is_empty() => None,
+            Some(serde_json::Value::Number(n)) => n.as_f64(),
+            Some(serde_json::Value::String(s)) => Some(
+                s.trim()
+                    .parse()
+                    .map_err(|_| format!("sampling period {s:?} is not a number"))?,
+            ),
+            Some(other) => return Err(format!("sampling period {other} is not a number")),
+        };
+        requested_sampling(self.sampling_method.as_deref(), period)
+    }
 }
 
 #[derive(Deserialize)]
@@ -204,21 +227,53 @@ pub struct ExportRecord {
         default
     )]
     pub policy_name: Option<String>,
+    #[serde(default)]
+    pub protocol: Protocol,
 }
 
 // --- Conversion functions ---
 
-/// Minimum allowed scan period (100ms).
-const MIN_SCAN_PERIOD_SECS: f64 = 0.1;
+pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> Result<SampleMode, String> {
+    sample_mode_with(&SampleMode::Monitor, method, period)
+}
 
-pub fn parse_sample_mode(method: Option<&str>, period: Option<f64>) -> SampleMode {
-    match method {
-        Some("scan") | Some("Scan") | Some("SCAN") => {
-            let period_secs = period.unwrap_or(1.0).max(MIN_SCAN_PERIOD_SECS);
-            SampleMode::Scan { period_secs }
+pub fn requested_sampling(
+    method: Option<&str>,
+    period: Option<f64>,
+) -> Result<RequestedSampling, String> {
+    let mode = parse_sample_mode(method, period)?;
+    Ok(if period.is_some() {
+        RequestedSampling::Explicit(mode)
+    } else {
+        RequestedSampling::Fallback(mode)
+    })
+}
+
+/// `current` with the requested method and period applied; a parameter
+/// the request leaves out keeps its current value.
+pub fn sample_mode_with(
+    current: &SampleMode,
+    method: Option<&str>,
+    period: Option<f64>,
+) -> Result<SampleMode, String> {
+    let current_period = match current {
+        SampleMode::Scan { period_secs } => Some(*period_secs),
+        SampleMode::Monitor => None,
+    };
+    let scan = match method {
+        None => current_period.is_some(),
+        Some(m) if m.eq_ignore_ascii_case("scan") => true,
+        Some(m) if m.eq_ignore_ascii_case("monitor") => false,
+        Some(other) => {
+            return Err(format!(
+                "unknown sampling method {other:?}; expected SCAN or MONITOR"
+            ));
         }
-        _ => SampleMode::Monitor,
+    };
+    if !scan {
+        return Ok(SampleMode::Monitor);
     }
+    SampleMode::scan(period.or(current_period).unwrap_or(1.0)).map_err(|e| e.to_string())
 }
 
 pub fn record_to_report_entry(r: PvRecord) -> ReportEntry {

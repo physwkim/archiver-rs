@@ -253,6 +253,10 @@ impl StoragePlugin for InjectingStorage {
         Ok(Vec::new())
     }
 
+    async fn read_all_pv_data(&self, _pv: &str) -> anyhow::Result<Vec<Box<dyn EventStream>>> {
+        Ok(Vec::new())
+    }
+
     async fn get_last_known_event(&self, pv: &str) -> anyhow::Result<Option<ArchiverSample>> {
         if self.tail_hidden_from_retrieval.load(Ordering::SeqCst) {
             return Ok(None);
@@ -294,8 +298,12 @@ impl StoragePlugin for InjectingStorage {
         Ok(Vec::new())
     }
 
-    fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
+    async fn appliance_metrics(&self) -> anyhow::Result<Vec<StoreSummary>> {
         Ok(Vec::new())
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
     }
 }
 
@@ -1747,9 +1755,7 @@ async fn clean_flush_persists_all_timestamps() {
 /// `PvSample.dbr_type` is the registry type captured once per
 /// archiving task, so a differing type can only arrive from a NEW
 /// task: changeTypeForPV + resume, or deletePV + re-archive with a
-/// new native type. The shard's first-seen map treated exactly that
-/// as a type change and dropped every later sample for the rest of
-/// the process while the PV stayed Active.
+/// new native type. The shard stores both generations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_gate_accepts_new_registry_type_from_a_new_task() {
     let storage = InjectingStorage::new();
@@ -1787,50 +1793,6 @@ async fn type_gate_accepts_new_registry_type_from_a_new_task() {
         0,
         "a new task's registry type is not a type change"
     );
-    shutdown(sd_tx, join).await;
-}
-
-/// The real type-change signal is the value the IOC now sends
-/// disagreeing with the archived type — the exact pair the PB codec
-/// refuses. That must be dropped at the shard with the observed type
-/// recorded, not surface as a storage write error.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn type_gate_drops_value_that_disagrees_with_registry_type() {
-    let storage = InjectingStorage::new();
-    let registry = Arc::new(PvRegistry::in_memory().unwrap());
-    registry
-        .register_pv("A", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
-        .unwrap();
-    let (tx, sd_tx, join) = spawn_loop(storage.clone(), registry.clone(), fast_cfg());
-
-    let counters = Arc::new(PvCounters::default());
-    tx.send(pv_sample("A", ts(100), 1.0, &counters))
-        .await
-        .unwrap();
-    tx.send(PvSample::new(
-        "A".to_string(),
-        ArchDbType::ScalarDouble,
-        ArchiverSample::new(ts(200), ArchiverValue::ScalarInt(7)),
-        Some(1),
-        Some(counters.clone()),
-    ))
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let a: Vec<_> = storage
-        .appends_snapshot()
-        .into_iter()
-        .filter(|r| r.pv == "A")
-        .collect();
-    assert_eq!(a.len(), 1, "mismatched value must not reach storage: {a:?}");
-    assert_eq!(counters.type_change_drops.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        counters.latest_observed_dbr.load(Ordering::Relaxed),
-        ArchDbType::ScalarInt as i32,
-        "latest_observed_dbr must name the type the IOC now sends"
-    );
-    assert_eq!(counters.storage_write_errors.load(Ordering::Relaxed), 0);
     shutdown(sd_tx, join).await;
 }
 
@@ -2057,7 +2019,8 @@ async fn shutdown_drain_delivers_the_main_queue_tail_to_every_shard() {
 
 /// The ordering gate requires a strictly newer timestamp: a sample
 /// carrying the last accepted timestamp is the same event redelivered
-/// (CA and PVA resend the current value on every connect).
+/// (CA and PVA resend the current value on every connect), dropped
+/// without a count, as Java's `ArchiveChannel.addValueToBuffer` drops it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn equal_timestamp_sample_is_dropped_as_a_redelivery() {
     let cfg = fast_cfg();
@@ -2084,7 +2047,7 @@ async fn equal_timestamp_sample_is_dropped_as_a_redelivery() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    assert_eq!(counters.timestamp_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.timestamp_drops.load(Ordering::Relaxed), 0);
     let stored: Vec<SystemTime> = storage
         .appends_snapshot()
         .into_iter()
@@ -2093,6 +2056,29 @@ async fn equal_timestamp_sample_is_dropped_as_a_redelivery() {
     assert_eq!(stored, vec![t1, t2]);
 
     shutdown(sd_tx, join).await;
+}
+
+/// An older sample is counted once for its timestamp until a newer one
+/// is stored, as Java's `PVMetrics.addTimestampWrongEventCount` counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_timestamp_counts_once_until_a_sample_is_stored() {
+    let (t1, t2, t3) = (ts(1000), ts(1001), ts(1002));
+    let (stored, drops) = seed_case(
+        None,
+        None,
+        &[
+            (t2, 1.0),
+            (t1, 2.0),
+            (t1, 3.0),
+            (t3, 4.0),
+            (t1, 5.0),
+            (t3, 6.0),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(stored, vec![t2, t3]);
+    assert_eq!(drops, 2);
 }
 
 fn nanos(t: SystemTime) -> u64 {
@@ -2174,7 +2160,7 @@ async fn gate_seeds_from_a_store_tail_ahead_of_the_registry() {
     )
     .await;
     assert_eq!(stored, vec![ts(1001)]);
-    assert_eq!(drops, 1);
+    assert_eq!(drops, 0);
 }
 
 /// A tier under `SKIP_<TIER>_FOR_RETRIEVAL` is hidden from readers,
@@ -2193,7 +2179,7 @@ async fn gate_seeds_from_a_tail_hidden_from_retrieval() {
     )
     .await;
     assert_eq!(stored, vec![ts(1001)]);
-    assert_eq!(drops, 1);
+    assert_eq!(drops, 0);
 }
 
 /// A registry seed ahead of the store (power loss with

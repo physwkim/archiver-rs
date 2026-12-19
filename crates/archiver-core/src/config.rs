@@ -6,6 +6,7 @@ use crate::storage::partition::PartitionGranularity;
 
 /// Top-level archiver configuration (TOML-based).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchiverConfig {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
@@ -49,6 +50,7 @@ fn default_listen_port() -> u16 {
 
 /// 3-tier storage configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     pub sts: TierConfig,
     pub mts: TierConfig,
@@ -72,9 +74,24 @@ pub struct StorageConfig {
     /// crash but not an OS crash / power loss).
     #[serde(default)]
     pub fsync_on_flush: bool,
+    /// The PV registry (SQLite). It holds every archived PV and its
+    /// settings, so it must live on persistent storage; unset, it is
+    /// `archiver.db` beside the STS root folder.
+    #[serde(default)]
+    pub registry_path: Option<PathBuf>,
+}
+
+impl StorageConfig {
+    pub fn registry_path(&self) -> PathBuf {
+        self.registry_path.clone().unwrap_or_else(|| {
+            let sts = &self.sts.root_folder;
+            sts.parent().unwrap_or(sts).join("archiver.db")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TierConfig {
     pub root_folder: PathBuf,
     pub partition_granularity: PartitionGranularity,
@@ -104,6 +121,7 @@ fn default_gather() -> u32 {
 
 /// EPICS CA engine configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     /// Write period in seconds — how often buffered samples flush to storage.
     #[serde(default = "default_write_period")]
@@ -172,6 +190,7 @@ impl Default for EngineConfig {
 
 /// Security configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// CORS allowed origins. Empty = same-origin only (strict).
     #[serde(default)]
@@ -218,6 +237,7 @@ fn default_max_body_size() -> usize {
 
 /// TLS configuration for HTTPS support.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
@@ -225,6 +245,7 @@ pub struct TlsConfig {
 
 /// Identity of this appliance in a cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplianceIdentity {
     pub name: String,
     pub mgmt_url: String,
@@ -235,6 +256,7 @@ pub struct ApplianceIdentity {
 
 /// A remote peer appliance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerConfig {
     pub name: String,
     pub mgmt_url: String,
@@ -247,6 +269,7 @@ pub struct PeerConfig {
 
 /// Cluster configuration for multi-appliance mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub identity: ApplianceIdentity,
     #[serde(default = "default_cache_ttl")]
@@ -285,6 +308,7 @@ fn default_peer_timeout() -> u64 {
 /// the results with the local stream, dropping samples with duplicate
 /// timestamps.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverConfig {
     /// Per-peer retrieval base URLs (e.g. `https://archiver-b.example/retrieval`).
     /// `getData.raw` is appended automatically.
@@ -300,6 +324,7 @@ fn default_failover_timeout() -> u64 {
 
 /// PVA retrieval RPC server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PvaConfig {
     /// TCP port the PVA server listens on (default 5075).
     #[serde(default = "default_pva_tcp_port")]
@@ -409,6 +434,71 @@ impl ArchiverConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIN_STORAGE: &str = r#"
+[storage.sts]
+root_folder = "/tmp/sts"
+partition_granularity = "hour"
+
+[storage.mts]
+root_folder = "/tmp/mts"
+partition_granularity = "day"
+
+[storage.lts]
+root_folder = "/tmp/lts"
+partition_granularity = "year"
+"#;
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        let toml = format!("{MIN_STORAGE}\n[engine]\napi_keys = [\"secret\"]\n");
+        let err = ArchiverConfig::from_toml(&toml).unwrap_err();
+        assert!(err.to_string().contains("api_keys"), "{err}");
+
+        let toml = format!("listen_prot = 1\n{MIN_STORAGE}");
+        let err = ArchiverConfig::from_toml(&toml).unwrap_err();
+        assert!(err.to_string().contains("listen_prot"), "{err}");
+    }
+
+    #[test]
+    fn shipped_config_examples_parse() {
+        let readme = include_str!("../../../README.md");
+        let blocks = readme
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|b| b.split("```").next())
+            .filter(|b| !b.starts_with("[dependencies]") && !b.contains("[[policy]]"));
+        for block in blocks {
+            let toml = if block.contains("[storage") {
+                block.to_string()
+            } else {
+                format!("{block}\n{MIN_STORAGE}")
+            };
+            let config =
+                ArchiverConfig::from_toml(&toml).unwrap_or_else(|e| panic!("{e}\n{block}"));
+            if block.contains("api_keys") {
+                assert!(config.api_keys.is_some(), "api_keys lost in:\n{block}");
+            }
+        }
+        ArchiverConfig::from_toml(include_str!("../../../archiver.toml")).unwrap();
+    }
+
+    #[test]
+    fn registry_path_is_explicit_or_beside_sts() {
+        let config = ArchiverConfig::from_toml(MIN_STORAGE).unwrap();
+        assert_eq!(
+            config.storage.registry_path(),
+            PathBuf::from("/tmp/archiver.db")
+        );
+
+        let toml =
+            format!("[storage]\nregistry_path = \"/var/lib/archiver/pvs.db\"\n{MIN_STORAGE}");
+        let config = ArchiverConfig::from_toml(&toml).unwrap();
+        assert_eq!(
+            config.storage.registry_path(),
+            PathBuf::from("/var/lib/archiver/pvs.db")
+        );
+    }
 
     #[test]
     fn parse_config_without_cluster() {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use archiver_core::registry::{PvRecord, PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{ImportOver, Protocol, PvRecord, PvRegistry, PvStatus, SampleMode};
 use archiver_core::types::ArchDbType;
 
 use crate::services::traits::{PvCommandRepository, PvQueryRepository};
@@ -49,10 +49,6 @@ impl PvQueryRepository for RegistryRepository {
         self.inner.recently_modified_pvs(since)
     }
 
-    fn silent_pvs(&self, threshold: Duration) -> anyhow::Result<Vec<PvRecord>> {
-        self.inner.silent_pvs(threshold)
-    }
-
     fn canonical_name(&self, name: &str) -> anyhow::Result<String> {
         self.inner.canonical_name(name)
     }
@@ -82,7 +78,9 @@ impl PvCommandRepository for RegistryRepository {
         mode: &SampleMode,
         element_count: i32,
     ) -> anyhow::Result<()> {
-        self.inner.register_pv(pv, dbr_type, mode, element_count)
+        self.inner
+            .register_pv(pv, dbr_type, mode, element_count)
+            .map(drop)
     }
 
     fn remove_pv(&self, pv: &str) -> anyhow::Result<bool> {
@@ -117,19 +115,22 @@ impl PvCommandRepository for RegistryRepository {
     fn import_pv(
         &self,
         pv: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
-        status: PvStatus,
+        status: Option<PvStatus>,
         created_at: Option<&str>,
         prec: Option<&str>,
         egu: Option<&str>,
         alias_for: Option<&str>,
         archive_fields: &[String],
         policy_name: Option<&str>,
-    ) -> anyhow::Result<()> {
+        protocol: Protocol,
+    ) -> anyhow::Result<bool> {
         self.inner.import_pv(
             pv,
+            over,
             dbr_type,
             mode,
             element_count,
@@ -140,7 +141,12 @@ impl PvCommandRepository for RegistryRepository {
             alias_for,
             archive_fields,
             policy_name,
+            protocol,
         )
+    }
+
+    fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool> {
+        self.inner.retype_pv(pv, dbr_type)
     }
 
     fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<bool> {

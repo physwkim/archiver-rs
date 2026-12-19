@@ -1,5 +1,6 @@
 use axum::extract::{Query, State};
-use axum::response::IntoResponse;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -13,17 +14,46 @@ pub struct AliasParams {
     pub aliasname: String,
 }
 
+/// The request `endpoint` for `params`, sent to the appliance that
+/// archives the alias's PV, as Java's Add/RemoveAliasAction route it.
+async fn to_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+    endpoint: &str,
+    params: &AliasParams,
+) -> Option<Response> {
+    let qs = format!(
+        "pv={}&aliasname={}",
+        urlencoding::encode(&params.pv),
+        urlencoding::encode(&params.aliasname),
+    );
+    super::try_mgmt_dispatch(state, &params.pv, endpoint, &qs, headers).await
+}
+
 /// `GET /mgmt/bpl/addAlias?pv=<target>&aliasname=<alias>`
 /// Java-compatible: `pv` is the real PV, `aliasname` is the alias.
 pub async fn add_alias(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AliasParams>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     if params.pv.is_empty() || params.aliasname.is_empty() {
         return Err(ApiError::BadRequest(
             "pv and aliasname are required".to_string(),
         ));
     }
+    if let Some(resp) = to_owner(&state, &headers, "addAlias", &params).await {
+        return Ok(resp);
+    }
+    // Not while the PV is reassigned or deleted, which would leave the
+    // alias here and the PV nowhere or on the peer.
+    let _held = state
+        .archiver_cmd
+        .hold_pvs(&[&params.pv, &params.aliasname])
+        .await
+        .map_err(ApiError::internal)?;
+    super::pv_control::refuse_alias_claimed_elsewhere(&state, &params.aliasname, &params.pv)
+        .await?;
     state
         .pv_cmd
         .add_alias(&params.aliasname, &params.pv)
@@ -33,7 +63,7 @@ pub async fn add_alias(
         "pv": params.pv,
         "aliasname": params.aliasname,
     });
-    Ok(axum::Json(resp))
+    Ok(axum::Json(resp).into_response())
 }
 
 /// `GET /mgmt/bpl/removeAlias?pv=<target>&aliasname=<alias>`
@@ -43,49 +73,64 @@ pub async fn add_alias(
 /// an unrelated alias and getting back a misleading "ok" response.
 pub async fn remove_alias(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<AliasParams>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     if params.pv.is_empty() || params.aliasname.is_empty() {
         return Err(ApiError::BadRequest(
             "pv and aliasname are required".to_string(),
         ));
     }
-    // Validate the alias actually targets `pv` BEFORE deleting. If the row
-    // doesn't exist at all, fall through to the existing idempotent
-    // "not_found" response — repeated deletes are valid. But if it does
-    // exist and targets a different PV (or isn't an alias), reject so the
-    // caller doesn't silently destroy unrelated routing.
-    if let Some(row) = state
-        .pv_query
-        .get_pv(&params.aliasname)
-        .map_err(ApiError::internal)?
-    {
-        match row.alias_for.as_deref() {
-            None => {
-                return Err(ApiError::BadRequest(format!(
-                    "'{}' is a real PV, not an alias",
-                    params.aliasname
-                )));
-            }
-            Some(target) if target != params.pv => {
-                return Err(ApiError::BadRequest(format!(
-                    "alias '{}' targets '{}', not '{}'",
-                    params.aliasname, target, params.pv
-                )));
-            }
-            Some(_) => {}
-        }
-    }
-    let removed = state
-        .pv_cmd
-        .remove_alias(&params.aliasname)
-        .map_err(ApiError::internal)?;
+    // An alias is removed where its row is: here, or with its PV. A
+    // request the cluster leaves here looks again, for a reassign may
+    // have brought the row meanwhile.
+    let removed = match remove_here(&state, &params).await? {
+        Some(removed) => removed,
+        None => match to_owner(&state, &headers, "removeAlias", &params).await {
+            Some(resp) => return Ok(resp),
+            None => remove_here(&state, &params).await?.unwrap_or(false),
+        },
+    };
     let resp = serde_json::json!({
         "status": if removed { "ok" } else { "not_found" },
         "pv": params.pv,
         "aliasname": params.aliasname,
     });
-    Ok(axum::Json(resp))
+    Ok(axum::Json(resp).into_response())
+}
+
+/// Remove `params`' alias if its row is here, `None` if not, deciding
+/// while holding its PV, which a reassign takes the row along with.
+async fn remove_here(state: &AppState, params: &AliasParams) -> Result<Option<bool>, ApiError> {
+    let _held = state
+        .archiver_cmd
+        .hold_pvs(&[&params.pv])
+        .await
+        .map_err(ApiError::internal)?;
+    let Some(row) = state
+        .pv_query
+        .get_pv(&params.aliasname)
+        .map_err(ApiError::internal)?
+    else {
+        return Ok(None);
+    };
+    // A row that is not an alias of `pv` is refused, not removed: the
+    // caller named something else.
+    match row.alias_for.as_deref() {
+        None => Err(ApiError::BadRequest(format!(
+            "'{}' is a real PV, not an alias",
+            params.aliasname
+        ))),
+        Some(target) if target != params.pv => Err(ApiError::BadRequest(format!(
+            "alias '{}' targets '{}', not '{}'",
+            params.aliasname, target, params.pv
+        ))),
+        Some(_) => state
+            .pv_cmd
+            .remove_alias(&params.aliasname)
+            .map(Some)
+            .map_err(ApiError::internal),
+    }
 }
 
 /// `GET /mgmt/bpl/getAllAliases`

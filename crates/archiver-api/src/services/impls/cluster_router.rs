@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::cluster::{ClusterClient, RemoteStatusOutcome};
+use crate::cluster::{ClusterClient, PeerLookup, RemoteStatusOutcome, ResolvedPeer};
 use crate::services::traits::{
-    ApplianceIdentityDto, ClusterRouter, PeerDto, RemoteStatusOutcomeDto, ResolvedPeerDto,
+    ApplianceIdentityDto, ClusterRouter, PeerDto, PeerLookupDto, RemoteStatusOutcomeDto,
+    ResolvedPeerDto,
 };
 
 pub struct ClusterClientRouter {
@@ -19,11 +20,22 @@ impl ClusterClientRouter {
 
 #[async_trait]
 impl ClusterRouter for ClusterClientRouter {
-    async fn resolve_peer(&self, pv: &str) -> Option<ResolvedPeerDto> {
-        self.inner.resolve_peer(pv).await.map(|r| ResolvedPeerDto {
-            mgmt_url: r.mgmt_url,
-            retrieval_url: r.retrieval_url,
-        })
+    async fn resolve_peers(&self, pvs: &[String]) -> Vec<Option<ResolvedPeerDto>> {
+        let owners = self.inner.resolve_peers(pvs).await;
+        owners.into_iter().map(|r| r.map(resolved_dto)).collect()
+    }
+
+    async fn locate_peer(&self, pv: &str) -> PeerLookupDto {
+        lookup_dto(self.inner.locate_pv(pv).await)
+    }
+
+    fn forget_owner(&self, pv: &str) {
+        self.inner.forget_owner(pv);
+    }
+
+    async fn locate_peers(&self, pvs: &[String]) -> Vec<PeerLookupDto> {
+        let found = self.inner.locate_pvs(pvs).await;
+        found.into_iter().map(lookup_dto).collect()
     }
 
     fn identity_name(&self) -> &str {
@@ -79,6 +91,18 @@ impl ClusterRouter for ClusterClientRouter {
         self.inner.proxy_mgmt_post(mgmt_url, endpoint, body).await
     }
 
+    async fn proxy_mgmt_post_within(
+        &self,
+        mgmt_url: &str,
+        endpoint: &str,
+        body: axum::body::Bytes,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<axum::response::Response> {
+        self.inner
+            .proxy_mgmt_post_within(mgmt_url, endpoint, body, timeout)
+            .await
+    }
+
     async fn aggregate_all_pvs(&self) -> Vec<String> {
         self.inner.aggregate_all_pvs().await
     }
@@ -110,11 +134,12 @@ impl ClusterRouter for ClusterClientRouter {
     }
 
     async fn remote_pv_status_detailed(&self, pv: &str) -> RemoteStatusOutcomeDto {
-        match self.inner.remote_pv_status_detailed(pv).await {
-            RemoteStatusOutcome::Found(v) => RemoteStatusOutcomeDto::Found(v),
-            RemoteStatusOutcome::NotArchived => RemoteStatusOutcomeDto::NotArchived,
-            RemoteStatusOutcome::ApplianceDown => RemoteStatusOutcomeDto::ApplianceDown,
-        }
+        outcome_dto(self.inner.remote_pv_status_detailed(pv).await)
+    }
+
+    async fn remote_pv_statuses_detailed(&self, pvs: &[String]) -> Vec<RemoteStatusOutcomeDto> {
+        let outcomes = self.inner.remote_pv_statuses_detailed(pvs).await;
+        outcomes.into_iter().map(outcome_dto).collect()
     }
 
     async fn proxy_retrieval(
@@ -137,5 +162,28 @@ impl ClusterRouter for ClusterClientRouter {
         self.inner
             .proxy_data_at_time(peer_retrieval_url, at, pvs)
             .await
+    }
+}
+
+fn resolved_dto(r: ResolvedPeer) -> ResolvedPeerDto {
+    ResolvedPeerDto {
+        mgmt_url: r.mgmt_url,
+        retrieval_url: r.retrieval_url,
+    }
+}
+
+fn lookup_dto(lookup: PeerLookup) -> PeerLookupDto {
+    match lookup {
+        PeerLookup::Owner(peer) => PeerLookupDto::Owner(resolved_dto(peer)),
+        PeerLookup::NotArchived => PeerLookupDto::NotArchived,
+        PeerLookup::Unknown => PeerLookupDto::Unknown,
+    }
+}
+
+fn outcome_dto(outcome: RemoteStatusOutcome) -> RemoteStatusOutcomeDto {
+    match outcome {
+        RemoteStatusOutcome::Found(v) => RemoteStatusOutcomeDto::Found(v),
+        RemoteStatusOutcome::NotArchived => RemoteStatusOutcomeDto::NotArchived,
+        RemoteStatusOutcome::ApplianceDown => RemoteStatusOutcomeDto::ApplianceDown,
     }
 }

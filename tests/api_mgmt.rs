@@ -10,7 +10,8 @@ use tower::ServiceExt;
 use archiver_api::services::impls::{ChannelArchiverControl, RegistryRepository};
 use archiver_api::{AppState, build_router};
 use archiver_core::config::SecurityConfig;
-use archiver_core::registry::{PvRegistry, PvStatus, SampleMode};
+use archiver_core::etl::pv_locks::PvFileLocks;
+use archiver_core::registry::{PvRegistry, PvStatus, RequestedSampling, SampleMode};
 use archiver_core::storage::partition::PartitionGranularity;
 use archiver_core::storage::plainpb::PlainPbStoragePlugin;
 use archiver_core::storage::traits::StoragePlugin as _;
@@ -44,6 +45,101 @@ async fn build_test_app() -> (axum::Router, tempfile::TempDir) {
         reassign_appliance_enabled: false,
     };
     (build_router(state, &SecurityConfig::default()), dir)
+}
+
+/// An archive request of a PV held here answers at once, as Java does,
+/// and does not wait for the PV's op lock: a reassign that holds it would
+/// leave the PV archived here again once it moved it away.
+#[tokio::test]
+async fn test_archive_pv_answers_a_held_pv_without_its_op_lock() {
+    use archiver_api::services::traits::ArchiverCommand as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "HELD:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver.clone(),
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let _held = archiver.hold_pvs(&["HELD:PV"]).await.unwrap();
+
+    for body in [
+        r#"{"pv":"HELD:PV"}"#,
+        r#"[{"pv":"HELD:PV"}]"#,
+        r#"[{"pv":"HELD:PV","appliance":"any"}]"#,
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/archivePV")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+            .await
+            .expect("archivePV waited for the op lock")
+            .unwrap();
+        let text = String::from_utf8(body_to_bytes(resp.into_body()).await).unwrap();
+        assert!(text.to_lowercase().contains("already submitted"), "{text}");
+    }
+
+    let req = get_request("/mgmt/bpl/appendAndAliasPV?pv=HELD:PV&aliasname=HELD:ALIAS");
+    let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+        .await
+        .expect("appendAndAliasPV waited for the op lock")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// A PVA PV's fields change under the hold modifyMetaFields takes, not
+/// waiting on that hold for its resubscription.
+#[tokio::test]
+async fn test_modify_meta_fields_of_a_pva_pv_does_not_wait_on_its_own_hold() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    reg.register_pv_with_protocol(
+        "PVA:Fields",
+        archiver_core::types::ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+        archiver_core::registry::Protocol::Pva,
+    )
+    .unwrap();
+    reg.set_status("PVA:Fields", PvStatus::Paused).unwrap();
+    let req = get_request("/mgmt/bpl/modifyMetaFields?pv=PVA:Fields&command=add,HIHI");
+    let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+        .await
+        .expect("modifyMetaFields waited on its own hold")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let row = reg.get_pv("PVA:Fields").unwrap().unwrap();
+    assert_eq!(row.archive_fields, ["HIHI"]);
 }
 
 async fn build_test_app_with_pvs() -> (axum::Router, Arc<PvRegistry>, tempfile::TempDir) {
@@ -122,6 +218,54 @@ async fn body_to_json(body: Body) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn build_test_app_with_fake_engine() -> (
+    axum::Router,
+    Arc<archiver_api::services::fakes::FakeArchiverControl>,
+    Arc<PvRegistry>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let repo = Arc::new(RegistryRepository::new(registry.clone()));
+    let engine = Arc::new(archiver_api::services::fakes::FakeArchiverControl::new());
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: engine.clone(),
+        archiver_cmd: engine.clone(),
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    (
+        build_router(state, &SecurityConfig::default()),
+        engine,
+        registry,
+        dir,
+    )
+}
+
 // --- Tests ---
 
 #[tokio::test]
@@ -197,6 +341,45 @@ async fn test_get_pv_status_found() {
     assert!(json["samplingMethod"].is_string());
 }
 
+/// A field name is answered as Java's determineAppropriatePVTypeInfo
+/// finds it: by its PV when that PV archives the field, or by a PV of
+/// the whole name; a field its PV does not archive is not archived.
+#[tokio::test]
+async fn test_get_pv_status_of_a_field_name() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    reg.update_archive_fields("SIM:Sine", &["HIHI".to_string()])
+        .unwrap();
+    reg.register_pv(
+        "OWN:PV.LOLO",
+        archiver_core::types::ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+    )
+    .unwrap();
+    for (pv, status) in [
+        ("SIM:Sine.HIHI", "Being archived"),
+        ("SIM:Sine.LOLO", "Not being archived"),
+        ("OWN:PV.LOLO", "Being archived"),
+    ] {
+        let one = app
+            .clone()
+            .oneshot(get_request(&format!("/mgmt/bpl/getPVStatus?pv={pv}")))
+            .await
+            .unwrap();
+        let one = body_to_json(one.into_body()).await;
+        assert_eq!(one["pvName"], pv, "{one}");
+        assert_eq!(one["status"], status, "{pv}: {one}");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/getPVStatus")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!([pv]).to_string()))
+            .unwrap();
+        let bulk = body_to_json(app.clone().oneshot(req).await.unwrap().into_body()).await;
+        assert_eq!(bulk[0], one, "{pv}");
+    }
+}
+
 #[tokio::test]
 async fn test_get_pv_status_not_found() {
     let (app, _dir) = build_test_app().await;
@@ -257,23 +440,35 @@ async fn test_get_recently_added_pvs() {
     assert_eq!(arr.len(), 3);
 }
 
+/// Java's SilentPVReport: every archived PV, the one heard from longest
+/// ago first, one never heard from as `Never`, `limit` of them.
 #[tokio::test]
 async fn test_get_silent_pvs_report() {
-    let (app, reg, _dir) = build_test_app_with_pvs().await;
-    // Set a stale timestamp on one PV.
-    let stale = SystemTime::now() - Duration::from_secs(7200);
-    reg.update_last_timestamp("SIM:Sine", stale).unwrap();
-
-    let resp = app
-        .oneshot(get_request("/mgmt/bpl/getSilentPVsReport"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let json = body_to_json(resp.into_body()).await;
-    let arr = json.as_array().unwrap();
-    // SIM:Sine has a 2-hour-old timestamp → silent.
-    let names: Vec<&str> = arr.iter().map(|v| v["pvName"].as_str().unwrap()).collect();
-    assert!(names.contains(&"SIM:Sine"));
+    use archiver_api::services::traits::PvCountersDto;
+    let (app, engine, _registry, _dir) = build_test_app_with_fake_engine().await;
+    let heard = |secs| PvCountersDto {
+        last_event_unix_secs: secs,
+        ..Default::default()
+    };
+    engine.set_counters("PV:Recent", heard(Some(1_700_000_100)));
+    engine.set_counters("PV:Old", heard(Some(1_700_000_000)));
+    engine.set_counters("PV:Quiet", heard(None));
+    let report = |uri: &'static str| {
+        let app = app.clone();
+        async move { body_to_json(app.oneshot(get_request(uri)).await.unwrap().into_body()).await }
+    };
+    assert_eq!(
+        report("/mgmt/bpl/getSilentPVsReport").await,
+        serde_json::json!([
+            {"pvName": "PV:Quiet", "lastKnownEvent": "Never", "instance": "standalone"},
+            {"pvName": "PV:Old", "lastKnownEvent": "Nov/14/2023 22:13:20 UTC", "instance": "standalone"},
+            {"pvName": "PV:Recent", "lastKnownEvent": "Nov/14/2023 22:15:00 UTC", "instance": "standalone"},
+        ])
+    );
+    assert_eq!(
+        report("/mgmt/bpl/getSilentPVsReport?limit=1").await,
+        serde_json::json!([{"pvName": "PV:Quiet", "lastKnownEvent": "Never", "instance": "standalone"}])
+    );
 }
 
 #[tokio::test]
@@ -281,10 +476,17 @@ async fn test_delete_pv() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
     assert!(reg.get_pv("TEST:Counter").unwrap().is_some());
 
-    let resp = app
-        .oneshot(get_request("/mgmt/bpl/deletePV?pv=TEST:Counter"))
+    // As Java's DeletePV, a PV is deleted only once paused.
+    let call = |uri| app.clone().oneshot(get_request(uri));
+    let refused = call("/mgmt/bpl/deletePV?pv=TEST:Counter").await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(reg.get_pv("TEST:Counter").unwrap().is_some());
+    let paused = call("/mgmt/bpl/pauseArchivingPV?pv=TEST:Counter")
         .await
         .unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+
+    let resp = call("/mgmt/bpl/deletePV?pv=TEST:Counter").await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     // PV should be gone from registry.
     assert!(reg.get_pv("TEST:Counter").unwrap().is_none());
@@ -393,7 +595,6 @@ async fn test_get_pv_details() {
 #[tokio::test]
 async fn test_abort_archiving_pv() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
-    // Pause first, then abort.
     reg.set_status("TEST:Counter", archiver_core::registry::PvStatus::Paused)
         .unwrap();
 
@@ -402,28 +603,60 @@ async fn test_abort_archiving_pv() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    // PV should remain in registry with Inactive status after abort.
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "no");
+    assert_eq!(
+        json["desc"],
+        "Aborted request for archiving PV TEST:Counter"
+    );
     let record = reg
         .get_pv("TEST:Counter")
         .unwrap()
         .expect("PV should still exist");
-    assert_eq!(record.status, archiver_core::registry::PvStatus::Inactive);
+    assert_eq!(record.status, archiver_core::registry::PvStatus::Paused);
 }
 
-/// Java parity (0687be1): abort proceeds regardless of registry status —
-/// the previous "reject active PVs" guard recreated the typeinfo-stuck
-/// bug by forcing operators to pause or delete PVs whose CA channel
-/// never connected.
+/// An archive request still connecting is ended by abortArchivingPV,
+/// and registers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_abort_archiving_ends_a_pending_request() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let started = std::time::Instant::now();
+    let archive = tokio::spawn(app.clone().oneshot(post_json(
+        "/mgmt/bpl/archivePV",
+        serde_json::json!({"pv": "ABORT:Pending"}),
+    )));
+
+    let abort = || async {
+        let resp = app
+            .clone()
+            .oneshot(get_request("/mgmt/bpl/abortArchivingPV?pv=ABORT:Pending"))
+            .await
+            .unwrap();
+        body_to_json(resp.into_body()).await["status"].clone()
+    };
+    while abort().await != "ok" {
+        assert!(started.elapsed() < Duration::from_secs(5), "never pending");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let resp = archive.await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(reg.get_pv("ABORT:Pending").unwrap().is_none());
+    assert_eq!(abort().await, "no");
+}
+
 #[tokio::test]
-async fn test_abort_archiving_active_succeeds() {
+async fn test_abort_archiving_leaves_an_archived_pv_running() {
     let (app, reg, _dir) = build_test_app_with_pvs().await;
     let resp = app
         .oneshot(get_request("/mgmt/bpl/abortArchivingPV?pv=SIM:Sine"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["status"], "no");
     let record = reg.get_pv("SIM:Sine").unwrap().unwrap();
-    assert_eq!(record.status, archiver_core::registry::PvStatus::Inactive);
+    assert_eq!(record.status, archiver_core::registry::PvStatus::Active);
 }
 
 #[tokio::test]
@@ -651,6 +884,46 @@ async fn test_auth_allows_read_without_key() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// A getPVStatus list by POST needs no key, as one PV by GET does; a
+/// getMatchingPVs list, whose patterns each fan out to every peer, does,
+/// as does an engine-value list, each name a live read.
+#[tokio::test]
+async fn test_auth_allows_a_pv_status_list_post_without_key() {
+    let (app, _dir) = build_test_app_with_auth().await;
+    for (path, status) in [
+        ("getPVStatus", StatusCode::OK),
+        ("getEngineDataAction", StatusCode::UNAUTHORIZED),
+        ("getDataAtTimeEngine", StatusCode::UNAUTHORIZED),
+        ("getMatchingPVs", StatusCode::UNAUTHORIZED),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/mgmt/bpl/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"["SOME:PV"]"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn test_auth_allows_the_dropped_events_reports_without_key() {
+    let (app, _dir) = build_test_app_with_auth().await;
+    for path in [
+        "getPVsByDroppedEventsBuffer",
+        "getPVsByDroppedEventsTimestamp",
+        "getPVsByDroppedEventsTypeChange",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(get_request(&format!("/mgmt/bpl/{path}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -1098,6 +1371,8 @@ async fn test_rename_pv_after_pause_creates_destination() {
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["from"], "SIM:Cosine");
     assert_eq!(body["to"], "SIM:CosineRenamed");
+    assert!(body["partitions_copied"].is_u64(), "{body}");
+    assert!(body.get("files_moved").is_none(), "{body}");
 
     // Both should exist and be paused.
     let src = registry.get_pv("SIM:Cosine").unwrap().unwrap();
@@ -1202,6 +1477,19 @@ async fn test_consolidate_data_for_pv() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["pv"], "SIM:Sine");
     assert!(body["tiers"].is_array());
+}
+
+/// A target tier the chain does not reach is refused before any file
+/// moves.
+#[tokio::test]
+async fn test_consolidate_data_for_pv_refuses_an_unknown_tier_moving_nothing() {
+    let (app, _locks, dir) = app_with_etl_pv_locks().await;
+    let req = get_request("/mgmt/bpl/consolidateDataForPV?pv=SIM:Sine&storage=xts");
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert!(sts.file_path_for("SIM:Sine", ts).exists());
 }
 
 #[tokio::test]
@@ -1673,13 +1961,9 @@ async fn test_p2_change_type_for_pv_refuses_a_scalar_type_for_an_array_pv() {
     );
 }
 
-/// changeTypeForPV must serialize with the ETL chain's move gate. The
-/// ETL skips paused PVs only when a run starts, so a move that began
-/// before the pause could delete the source partition after the
-/// conversion opened it; the converted rewrite would then resurrect
-/// the partition next to the coarser tier's old-type copy.
-#[tokio::test]
-async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
+/// An app whose ETL chain has one executor, and the locks on PVs' files
+/// that executor takes; `SIM:Sine` is paused with one sample in the STS.
+async fn app_with_etl_pv_locks() -> (axum::Router, PvFileLocks, tempfile::TempDir) {
     use archiver_core::etl::executor::EtlExecutor;
     use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
 
@@ -1715,7 +1999,7 @@ async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
     sts.flush_writes().await.unwrap();
 
     let executor = Arc::new(EtlExecutor::new(sts.clone(), mts.clone(), 3600, 5, 3));
-    let gate = executor.move_gate();
+    let locks = executor.pv_locks();
     let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
     let repo = Arc::new(RegistryRepository::new(registry.clone()));
     let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
@@ -1736,32 +2020,466 @@ async fn test_p2_change_type_for_pv_waits_for_the_etl_move_gate() {
         reassign_appliance_enabled: false,
     };
     let app = build_router(state, &SecurityConfig::default());
+    (app, locks, dir)
+}
 
-    // An ETL move in flight holds the gate.
-    let in_flight_move = gate.lock().await;
-    let app_for_req = app.clone();
-    let newtype = ArchDbType::ScalarInt as i32;
-    let request = tokio::spawn(async move {
-        app_for_req
-            .oneshot(get_request(&format!(
-                "/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"
-            )))
-            .await
-            .unwrap()
-    });
+/// Waits until `request` is answered, after checking it was not while
+/// the test holds `pv`'s files, as an ETL move of it in flight does.
+async fn answered_after_the_move(
+    app: &axum::Router,
+    locks: &PvFileLocks,
+    pv: &str,
+    uri: String,
+) -> axum::response::Response {
+    let in_flight_move = locks.lock(pv).await;
+    let app = app.clone();
+    let request = tokio::spawn(async move { app.oneshot(get_request(&uri)).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !request.is_finished(),
-        "changeTypeForPV must wait for the in-flight ETL move"
-    );
+    assert!(!request.is_finished(), "answered during the move");
     drop(in_flight_move);
-    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+    tokio::time::timeout(Duration::from_secs(5), request)
         .await
-        .expect("request completes once the move gate is released")
-        .unwrap();
+        .expect("answered once the PV's files are free")
+        .unwrap()
+}
+
+/// changeTypeForPV must serialize with an ETL move of the PV. The
+/// ETL skips paused PVs only when a run starts, so a move that began
+/// before the pause could delete the source partition after the
+/// conversion opened it; the converted rewrite would then resurrect
+/// the partition next to the coarser tier's old-type copy.
+#[tokio::test]
+async fn test_p2_change_type_for_pv_waits_for_the_pvs_etl_move() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    let resp = answered_after_the_move(
+        &app,
+        &locks,
+        "SIM:Sine",
+        format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["partitionsConverted"], 1);
+}
+
+/// renamePV and deletePV with its data change a PV's files as
+/// changeTypeForPV does, so they too wait for a move in flight; a rename
+/// for a move of either name.
+#[tokio::test]
+async fn test_rename_and_delete_with_data_wait_for_the_pvs_etl_move() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    for (pv, uri) in [
+        (
+            "SIM:Renamed",
+            "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
+        ),
+        (
+            "SIM:Renamed",
+            "/mgmt/bpl/deletePV?pv=SIM:Renamed&deleteData=true",
+        ),
+    ] {
+        let resp = answered_after_the_move(&app, &locks, pv, uri.to_string()).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    }
+}
+
+/// A change to one PV's files waits on no move of another PV.
+#[tokio::test]
+async fn test_a_delete_with_data_waits_on_no_other_pvs_move() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let _other = locks.lock("OTHER:Pv").await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.oneshot(get_request(
+            "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
+        )),
+    )
+    .await
+    .expect("answered while another PV's files are held")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// Sends `uri` while the test holds `pv`'s files, as an ETL move of it in
+/// flight does, drops the request before it is answered, and waits until
+/// the files are free again.
+async fn dropped_during_the_move(app: &axum::Router, locks: &PvFileLocks, pv: &str, uri: &str) {
+    let in_flight_move = locks.lock(pv).await;
+    let (app, uri) = (app.clone(), uri.to_string());
+    let request = tokio::spawn(async move { app.oneshot(get_request(&uri)).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    request.abort();
+    drop(in_flight_move);
+    // The lock is fair: this waits for whatever queued on it first.
+    let _after = tokio::time::timeout(Duration::from_secs(5), locks.lock(pv))
+        .await
+        .expect("PV's files freed");
+}
+
+/// A PV resumed while changeTypeForPV or renamePV waits on its files is
+/// left as it is: the change checks the PV is paused once it holds it.
+#[tokio::test]
+async fn test_a_pv_resumed_while_a_change_waits_on_its_files_is_left_unchanged() {
+    let (app, locks, dir) = app_with_etl_pv_locks().await;
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    let call = |uri: String| {
+        let app = app.clone();
+        async move { app.oneshot(get_request(&uri)).await.unwrap() }
+    };
+    for uri in [
+        format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed".to_string(),
+    ] {
+        let paused = call("/mgmt/bpl/pauseArchivingPV?pv=SIM:Sine".to_string()).await;
+        assert_eq!(paused.status(), StatusCode::OK, "{uri}");
+        let in_flight_move = locks.lock("SIM:Sine").await;
+        let request = tokio::spawn(call(uri.clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!request.is_finished(), "{uri}: answered during the move");
+        let resumed = call("/mgmt/bpl/resumeArchivingPV?pv=SIM:Sine".to_string()).await;
+        assert_eq!(resumed.status(), StatusCode::OK, "{uri}");
+        drop(in_flight_move);
+        let resp = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("answered once the files are free")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+    }
+
+    let info = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine".to_string()).await;
+    assert_eq!(
+        body_to_json(info.into_body()).await["DBRType"],
+        archiver_core::types::ArchDbType::ScalarDouble as i32
+    );
+    // A pause moves the PV's partitions down a tier; each stays as it was.
+    let partitions = pb_files(dir.path());
+    assert!(!partitions.is_empty());
+    for path in partitions {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("Sine:"), "{path:?}");
+        let reader = archiver_core::storage::plainpb::reader::PbFileReader::open(&path).unwrap();
+        assert_eq!(
+            archiver_core::storage::traits::EventStream::description(&reader).db_type,
+            archiver_core::types::ArchDbType::ScalarDouble,
+            "{path:?}"
+        );
+    }
+    let renamed = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Renamed".to_string()).await;
+    assert_eq!(renamed.status(), StatusCode::NOT_FOUND);
+}
+
+/// A PV paused while changeArchivalParameters waits on its operation
+/// stays paused: the change reads the status once it holds the PV.
+#[tokio::test]
+async fn test_a_pv_paused_while_a_parameter_change_waits_stays_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "SIM:Sine",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_pv("SIM:Sine").unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let channel_mgr = Arc::new(channel_mgr);
+    let repo = Arc::new(RegistryRepository::new(registry.clone()));
+    let archiver = Arc::new(ChannelArchiverControl::new(channel_mgr.clone()));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+
+    let held = channel_mgr.hold_ops(&["SIM:Sine"]).await.unwrap();
+    let request = tokio::spawn(app.oneshot(get_request(
+        "/mgmt/bpl/changeArchivalParameters?pv=SIM:Sine&samplingperiod=2&samplingmethod=SCAN",
+    )));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished(), "answered while the PV was held");
+    channel_mgr.pause_pv_held(&held, "SIM:Sine").await.unwrap();
+    drop(held);
+    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("answered once the PV is free")
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let record = registry.get_pv("SIM:Sine").unwrap().unwrap();
+    assert_eq!(record.status, PvStatus::Paused);
+    assert_eq!(record.sample_mode, SampleMode::Scan { period_secs: 2.0 });
+}
+
+/// A PV resumed while deletePV waits on it is not deleted: the delete
+/// reads that the PV is paused once it holds it.
+#[tokio::test]
+async fn test_a_pv_resumed_while_a_delete_waits_is_kept() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let call = |uri: &'static str| {
+        let app = app.clone();
+        async move { app.oneshot(get_request(uri)).await.unwrap() }
+    };
+    let paused = call("/mgmt/bpl/pauseArchivingPV?pv=SIM:Sine").await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    let in_flight_move = locks.lock("SIM:Sine").await;
+    let request = tokio::spawn(call("/mgmt/bpl/deletePV?pv=SIM:Sine"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished(), "answered during the move");
+    let resumed = call("/mgmt/bpl/resumeArchivingPV?pv=SIM:Sine").await;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    drop(in_flight_move);
+    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("answered once the files are free")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let info = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine").await;
+    assert_eq!(info.status(), StatusCode::OK);
+}
+
+/// changeTypeForPV and renamePV refuse a PV whose ETL move is unfinished:
+/// a dest checkpoint whose owner is still in the source, or a v0.4.0
+/// marker whose source is still there. A torn checkpoint, one whose owner
+/// is gone and a marker whose source is gone leave no move and refuse
+/// nothing.
+#[tokio::test]
+async fn test_a_change_waits_for_an_unfinished_move_of_the_pv() {
+    let (app, _locks, dir) = app_with_etl_pv_locks().await;
+    let tier =
+        |name, granularity| PlainPbStoragePlugin::new(name, dir.path().join(name), granularity);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let source = tier("sts", PartitionGranularity::Hour).file_path_for("SIM:Sine", ts);
+    assert!(source.exists());
+    let dest = tier("mts", PartitionGranularity::Day).file_path_for("SIM:Sine", ts);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let ckpt = dest.with_extension("pb.etl_ckpt");
+    let marker = |source: &std::path::Path| source.with_extension("pb.etl_done");
+    let gone = source.with_file_name("Sine:2023_11_14_21.pb");
+    let checkpoint = |owner: &std::path::Path| {
+        let owner = owner.file_name().unwrap().to_str().unwrap();
+        format!("copying\n0\n{owner}\n0\n")
+    };
+
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    let call = |uri: String| app.clone().oneshot(get_request(&uri));
+    let uris = [
+        format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed".to_string(),
+    ];
+    for (sidecar, contents) in [
+        (ckpt.clone(), checkpoint(&source)),
+        (marker(&source), String::new()),
+    ] {
+        std::fs::write(&sidecar, contents).unwrap();
+        for uri in &uris {
+            let resp = call(uri.clone()).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CONFLICT,
+                "{uri} over {sidecar:?}"
+            );
+        }
+        std::fs::remove_file(&sidecar).unwrap();
+    }
+    let info = call("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine".to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        body_to_json(info.into_body()).await["DBRType"],
+        archiver_core::types::ArchDbType::ScalarDouble as i32
+    );
+
+    std::fs::write(&ckpt, checkpoint(&gone)).unwrap();
+    std::fs::write(marker(&gone), "").unwrap();
+    for uri in &uris {
+        let resp = call(uri.clone()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    }
+    std::fs::write(&ckpt, "torn").unwrap();
+    let resp = call(format!(
+        "/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={}",
+        archiver_core::types::ArchDbType::ScalarDouble as i32
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// Every partition file under `dir`.
+fn pb_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(pb_files(&path));
+        } else if path.extension().is_some_and(|e| e == "pb") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// deletePV whose data cannot be deleted keeps the PV registered, paused,
+/// so a later deletePV still reaches its files.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_delete_pv_keeps_a_pv_whose_data_it_could_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (app, _locks, dir) = app_with_etl_pv_locks().await;
+    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let file = sts.file_path_for("SIM:Sine", ts);
+    let pv_dir = file.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(pv_dir.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: root writes a mode-555 directory");
+        return;
+    }
+    let delete = || {
+        app.clone().oneshot(get_request(
+            "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
+        ))
+    };
+
+    let refused = delete().await.unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(file.exists());
+    let status = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/getPVStatus?pv=SIM:Sine"))
+        .await
+        .unwrap();
+    let status = String::from_utf8(body_to_bytes(status.into_body()).await).unwrap();
+    assert!(status.contains("Paused"), "{status}");
+
+    let deleted = delete().await.unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(!file.exists());
+}
+
+/// receivePVMigration imports a PV while no move or change of that name
+/// works on its files.
+#[tokio::test]
+async fn test_receive_pv_migration_waits_on_the_files_of_the_name() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Held",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5)],
+    })
+    .to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+
+    let in_flight_move = locks.lock("MIGRATED:Held").await;
+    let app2 = app.clone();
+    let request = tokio::spawn(async move { app2.oneshot(request).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished(), "imported during the move");
+    drop(in_flight_move);
+    let resp = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("answered once the files are free")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// A change whose client goes away runs whole: changeTypeForPV, dropped
+/// while it waits on the PV's files, still flips the registry's type
+/// after converting them.
+#[tokio::test]
+async fn test_a_dropped_change_type_still_retypes_the_pv() {
+    let (app, locks, _dir) = app_with_etl_pv_locks().await;
+    let newtype = archiver_core::types::ArchDbType::ScalarInt as i32;
+    dropped_during_the_move(
+        &app,
+        &locks,
+        "SIM:Sine",
+        &format!("/mgmt/bpl/changeTypeForPV?pv=SIM:Sine&newtype={newtype}"),
+    )
+    .await;
+    // The registry flips before the PV is let go.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let resp = app
+                .clone()
+                .oneshot(get_request("/mgmt/bpl/getPVTypeInfo?pv=SIM:Sine"))
+                .await
+                .unwrap();
+            if body_to_json(resp.into_body()).await["DBRType"] == newtype {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the registry's type flipped");
+}
+
+/// A rename or a delete with data whose client goes away still runs its
+/// file work whole: it never frees the PV's files while that work goes on.
+#[tokio::test]
+async fn test_a_dropped_rename_or_delete_with_data_still_runs_whole() {
+    let (app, locks, dir) = app_with_etl_pv_locks().await;
+    let sts = PlainPbStoragePlugin::new("sts", dir.path().join("sts"), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let (from, to) = (
+        sts.file_path_for("SIM:Sine", ts),
+        sts.file_path_for("SIM:Renamed", ts),
+    );
+
+    dropped_during_the_move(
+        &app,
+        &locks,
+        "SIM:Sine",
+        "/mgmt/bpl/renamePV?pv=SIM:Sine&newname=SIM:Renamed",
+    )
+    .await;
+    assert!(to.exists(), "renamed data");
+    dropped_during_the_move(
+        &app,
+        &locks,
+        "SIM:Sine",
+        "/mgmt/bpl/deletePV?pv=SIM:Sine&deleteData=true",
+    )
+    .await;
+    assert!(!from.exists(), "deleted data");
 }
 
 #[tokio::test]
@@ -1977,6 +2695,26 @@ async fn test_engine_get_latest_meta_data_empty_when_no_extras() {
     assert_eq!(body, serde_json::json!({}));
 }
 
+/// The engine's answers are keyed by the name requested, as Java's
+/// GetDataAtTimeEngine keys them (`nameFromUser`).
+#[tokio::test]
+async fn test_engine_answers_are_keyed_by_the_name_requested() {
+    let (app, _reg, _dir) = build_test_app_with_pvs().await;
+    for endpoint in ["getEngineDataAction", "getDataAtTimeEngine"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/mgmt/bpl/{endpoint}?timeout=1"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"["SIM:Sine.VAL"]"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_to_json(resp.into_body()).await;
+        let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["SIM:Sine.VAL"], "{endpoint}");
+    }
+}
+
 #[tokio::test]
 async fn test_engine_data_action_returns_per_pv_entries() {
     let (app, _reg, _dir) = build_test_app_with_pvs().await;
@@ -2042,6 +2780,277 @@ async fn test_receive_pv_migration_requires_proxied_header() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// The mgmt app over `storage`, with no PVs registered.
+async fn app_over(storage: Arc<PlainPbStoragePlugin>) -> axum::Router {
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    build_router(state, &SecurityConfig::default())
+}
+
+/// receivePVMigration answers for the samples it stored, whatever another
+/// PV's writer meets: one whose file is gone fails a flush of every PV's.
+#[tokio::test]
+async fn test_receive_pv_migration_is_not_failed_by_another_pvs_writer() {
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let other = ArchiverSample::new(at, ArchiverValue::ScalarDouble(1.0));
+    storage
+        .append_event("OTHER:Pv", ArchDbType::ScalarDouble, &other)
+        .await
+        .unwrap();
+    std::fs::remove_file(storage.file_path_for("OTHER:Pv", at)).unwrap();
+    let app = app_over(storage.clone()).await;
+
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Clean",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5), bundled(1_700_000_001, 2.5)],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["samplesReceived"], 2);
+    assert!(
+        std::fs::metadata(storage.file_path_for("MIGRATED:Clean", at))
+            .unwrap()
+            .len()
+            > 0
+    );
+}
+
+/// A receivePVMigration that fails keeps nothing of the PV, so the sender,
+/// which keeps its copy, can send it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_failed_receive_pv_migration_can_be_sent_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let app = app_over(storage.clone()).await;
+    let pv_dir = dir.path().join("MIGRATED");
+    std::fs::create_dir(&pv_dir).unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(pv_dir.join("probe"), b"").is_ok() {
+        eprintln!("skipped: root writes a mode-555 directory");
+        return;
+    }
+    let send = || {
+        let body = serde_json::json!({
+            "pvName": "MIGRATED:Again",
+            "dbrType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "samples": [bundled(1_700_000_000, 1.5)],
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/receivePVMigration")
+            .header("content-type", "application/json")
+            .header("X-Archiver-Proxied", "1")
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+
+    let failed = send().await.unwrap();
+    std::fs::set_permissions(&pv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let info = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/getPVTypeInfo?pv=MIGRATED:Again"))
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::NOT_FOUND);
+
+    let again = send().await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+}
+
+/// receivePVMigration refuses a name with data stored here and no PV, as
+/// a failure would delete that data with its own.
+#[tokio::test]
+async fn test_receive_pv_migration_refuses_a_name_with_data_stored_here() {
+    use archiver_core::storage::traits::StoragePlugin;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PlainPbStoragePlugin::new(
+        "sts",
+        dir.path().to_path_buf(),
+        PartitionGranularity::Hour,
+    ));
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    storage
+        .append_event(
+            "MIGRATED:Orphan",
+            ArchDbType::ScalarDouble,
+            &ArchiverSample::new(at, ArchiverValue::ScalarDouble(9.0)),
+        )
+        .await
+        .unwrap();
+    storage.flush_writes().await.unwrap();
+    let app = app_over(storage.clone()).await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Orphan",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5)],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(storage.file_path_for("MIGRATED:Orphan", at).exists());
+    let info = app
+        .oneshot(get_request("/mgmt/bpl/getPVTypeInfo?pv=MIGRATED:Orphan"))
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::NOT_FOUND);
+}
+
+/// A migration sent again, its first answer lost, is answered ok when
+/// this appliance already holds exactly what it sends; anything else
+/// under the name is refused.
+#[tokio::test]
+async fn test_receive_pv_migration_answers_a_retry_of_what_it_holds() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let send = |samples: Vec<serde_json::Value>| {
+        let body = serde_json::json!({
+            "pvName": "MIGRATED:Retry",
+            "dbrType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "samples": samples,
+        })
+        .to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mgmt/bpl/receivePVMigration")
+            .header("content-type", "application/json")
+            .header("X-Archiver-Proxied", "1")
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let sent = || vec![bundled(1_700_000_000, 1.5), bundled(1_700_000_010, 2.5)];
+
+    for _ in 0..2 {
+        let resp = send(sent()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_to_json(resp.into_body()).await["samplesReceived"], 2);
+    }
+    let mut more = sent();
+    more.push(bundled(1_700_000_020, 3.5));
+    for samples in [more, vec![bundled(1_700_000_000, 1.5)]] {
+        assert_eq!(send(samples).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+    registry
+        .set_status("MIGRATED:Retry", archiver_core::registry::PvStatus::Active)
+        .unwrap();
+    assert_eq!(send(sent()).await.unwrap().status(), StatusCode::CONFLICT);
+}
+
+/// receivePVMigration refuses a PV whose alias names another PV here,
+/// storing nothing.
+#[tokio::test]
+async fn test_receive_pv_migration_refuses_an_alias_taken_here() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Aliased",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "aliases": ["SIM:Cosine"],
+        "samples": [bundled(1_700_000_000, 1.5)],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(registry.get_pv("MIGRATED:Aliased").unwrap().is_none());
+    assert!(
+        registry
+            .get_pv("SIM:Cosine")
+            .unwrap()
+            .unwrap()
+            .alias_for
+            .is_none()
+    );
+}
+
+/// A migration bundle's sample: its year and its stored bytes, in hex.
+fn bundled(secs: u64, value: f64) -> serde_json::Value {
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+    let sample = ArchiverSample::new(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+        ArchiverValue::ScalarDouble(value),
+    );
+    let (year, _, _) = sample.decompose_timestamp().unwrap();
+    let pb =
+        archiver_core::storage::plainpb::writer::encode_sample(ArchDbType::ScalarDouble, &sample)
+            .unwrap();
+    let hex: String = pb.iter().map(|b| format!("{b:02x}")).collect();
+    serde_json::json!({ "year": year, "pb": hex })
+}
+
 #[tokio::test]
 async fn test_receive_pv_migration_imports_with_proxied_header() {
     let (app, registry, _dir) = build_test_app_with_pvs().await;
@@ -2052,10 +3061,7 @@ async fn test_receive_pv_migration_imports_with_proxied_header() {
         "samplingPeriod": 0.0,
         "elementCount": 1,
         "archiveFields": ["HIHI"],
-        "samples": [
-            {"secs": 1700000000, "nanos": 0, "value": 1.5, "severity": 0, "status": 0},
-            {"secs": 1700000010, "nanos": 0, "value": 2.5, "severity": 0, "status": 0},
-        ],
+        "samples": [bundled(1_700_000_000, 1.5), bundled(1_700_000_010, 2.5)],
     })
     .to_string();
     let req = Request::builder()
@@ -2078,4 +3084,1235 @@ async fn test_receive_pv_migration_imports_with_proxied_header() {
         r.last_timestamp,
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_010))
     );
+}
+
+/// The sender deletes its copy on the answer, so a bundle with one
+/// sample that does not decode is refused whole: nothing is registered
+/// or stored.
+#[tokio::test]
+async fn test_receive_pv_migration_refuses_a_bundle_with_a_sample_it_cannot_decode() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Bad",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "samples": [bundled(1_700_000_000, 1.5), {"year": 2023, "pb": "zz"}],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(registry.get_pv("MIGRATED:Bad").unwrap().is_none());
+}
+
+/// Java clients name the sampling parameters `samplingmethod` and
+/// `samplingperiod`, send the period as a string, and may use GET.
+#[tokio::test]
+async fn test_archive_pv_honours_java_sampling_parameters() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    let mode = |pv: &str| engine.archive_request(pv).map(|(r, _)| r);
+    let scan = |period_secs| {
+        Some(RequestedSampling::Explicit(SampleMode::Scan {
+            period_secs,
+        }))
+    };
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "JAVA:One", "samplingmethod": "SCAN", "samplingperiod": "2.5"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(mode("JAVA:One"), scan(2.5));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!([{"pv": "JAVA:Two", "samplingmethod": "SCAN", "samplingperiod": "0.5"}]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(mode("JAVA:Two"), scan(0.5));
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/archivePV?pv=JAVA:Three,JAVA:Four&samplingmethod=SCAN&samplingperiod=3",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert_eq!(body.as_array().unwrap().len(), 2);
+    assert_eq!(mode("JAVA:Three"), scan(3.0));
+    assert_eq!(mode("JAVA:Four"), scan(3.0));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "RS:One", "sampling_method": "scan", "sampling_period": 2.0}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(mode("RS:One"), scan(2.0));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "JAVA:NoPeriod", "samplingmethod": "SCAN"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        mode("JAVA:NoPeriod"),
+        Some(RequestedSampling::Fallback(SampleMode::Scan {
+            period_secs: 1.0
+        }))
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/archivePV?pv=JAVA:EmptyPeriod&samplingmethod=SCAN&samplingperiod=",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        mode("JAVA:EmptyPeriod"),
+        Some(RequestedSampling::Fallback(SampleMode::Scan {
+            period_secs: 1.0
+        })),
+        "an empty period is not given"
+    );
+}
+
+#[tokio::test]
+async fn test_archive_pv_refuses_sampling_parameters_it_cannot_honour() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "BAD:One", "samplingmethod": "SCANN"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.archive_request("BAD:One").is_none());
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "BAD:Inf", "samplingmethod": "SCAN", "samplingperiod": "inf"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.archive_request("BAD:Inf").is_none());
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "BAD:Two", "samplingmethod": "SCAN", "samplingperiod": "fast"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.archive_request("BAD:Two").is_none());
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/archivePV?pv=BAD:Three&samplingmethod=sacn",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert!(
+        body[0]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to archive"),
+        "{body}"
+    );
+    assert!(engine.archive_request("BAD:Three").is_none());
+
+    // In a batch an unreadable period fails its own entry alone, as an
+    // unknown method does; Java skips the entry and archives the rest.
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!([
+                {"pv": "BAD:Four", "samplingmethod": "SCAN", "samplingperiod": "fast"},
+                {"pv": "GOOD:Five"},
+            ]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert!(
+        body[0]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to archive"),
+        "{body}"
+    );
+    assert!(engine.archive_request("BAD:Four").is_none());
+    assert!(engine.archive_request("GOOD:Five").is_some());
+}
+
+#[tokio::test]
+async fn test_change_archival_parameters_period_only_keeps_method() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/changeArchivalParameters?pv=TEST:Counter&samplingperiod=5",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reg.get_pv("TEST:Counter").unwrap().unwrap().sample_mode,
+        SampleMode::Scan { period_secs: 5.0 }
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/changeArchivalParameters?pv=SIM:Sine&samplingperiod=5",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reg.get_pv("SIM:Sine").unwrap().unwrap().sample_mode,
+        SampleMode::Monitor
+    );
+}
+
+#[tokio::test]
+async fn test_registry_rewrites_keep_the_pva_protocol() {
+    use archiver_core::registry::Protocol;
+    use archiver_core::types::ArchDbType;
+
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    reg.register_pv_with_protocol(
+        "PVA:Sig",
+        ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+        Protocol::Pva,
+    )
+    .unwrap();
+    reg.set_status("PVA:Sig", PvStatus::Paused).unwrap();
+    let protocol = |pv: &str| reg.get_pv(pv).unwrap().unwrap().protocol;
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=PVA:Sig&override=true",
+            serde_json::json!({"PREC": "2"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["protocol"], "pva");
+    assert_eq!(protocol("PVA:Sig"), Protocol::Pva);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(&format!(
+            "/mgmt/bpl/changeTypeForPV?pv=PVA:Sig&newtype={}",
+            ArchDbType::ScalarInt as i32
+        )))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(protocol("PVA:Sig"), Protocol::Pva);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request(
+            "/mgmt/bpl/renamePV?pv=PVA:Sig&newname=PVA:Renamed",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(protocol("PVA:Renamed"), Protocol::Pva);
+
+    let resp = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/exportConfig"))
+        .await
+        .unwrap();
+    let exported: Vec<serde_json::Value> = body_to_json(resp.into_body())
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["pvName"] == "PVA:Sig")
+        .cloned()
+        .collect();
+    assert_eq!(exported[0]["protocol"], "pva");
+    let (app2, _engine2, reg2, _dir2) = build_test_app_with_fake_engine().await;
+    let resp = app2
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::Value::Array(exported),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reg2.get_pv("PVA:Sig").unwrap().unwrap().protocol,
+        Protocol::Pva
+    );
+}
+
+/// importConfig refuses a record whose DBR type it does not know instead
+/// of archiving the PV as a double.
+#[tokio::test]
+async fn test_import_config_refuses_an_unknown_dbr_type() {
+    let (app, _engine, registry, _dir) = build_test_app_with_fake_engine().await;
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([{
+                "pvName": "IMPORT:Odd",
+                "DBRType": 99,
+                "samplingMethod": "Monitor",
+                "samplingPeriod": 0.0,
+                "elementCount": 1,
+            }]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    assert_eq!(body["imported"], 0);
+    assert_eq!(
+        body["errors"],
+        serde_json::json!(["IMPORT:Odd: unknown DBRType 99"])
+    );
+    assert!(registry.get_pv("IMPORT:Odd").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_receive_pv_migration_keeps_the_protocol() {
+    let (app, registry, _dir) = build_test_app_with_pvs().await;
+    let body = serde_json::json!({
+        "pvName": "MIGRATED:Pva",
+        "dbrType": 6,
+        "samplingMethod": "Monitor",
+        "samplingPeriod": 0.0,
+        "elementCount": 1,
+        "protocol": "pva",
+        "samples": [],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/receivePVMigration")
+        .header("content-type", "application/json")
+        .header("X-Archiver-Proxied", "1")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        registry.get_pv("MIGRATED:Pva").unwrap().unwrap().protocol,
+        archiver_core::registry::Protocol::Pva
+    );
+}
+
+#[tokio::test]
+async fn test_rename_pv_refuses_an_invalid_new_name_before_touching_data() {
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+
+    let (app, reg, dir) = build_test_app_with_pvs().await;
+    let seed =
+        PlainPbStoragePlugin::new("sts", dir.path().to_path_buf(), PartitionGranularity::Hour);
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    seed.append_event(
+        "SIM:Cosine",
+        ArchDbType::ScalarDouble,
+        &ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0)),
+    )
+    .await
+    .unwrap();
+    seed.flush_writes().await.unwrap();
+    reg.set_status("SIM:Cosine", PvStatus::Paused).unwrap();
+
+    for newname in ["SIM:Cosine2%20", "SIM%2FCosine2"] {
+        let resp = app
+            .clone()
+            .oneshot(get_request(&format!(
+                "/mgmt/bpl/renamePV?pv=SIM:Cosine&newname={newname}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{newname}");
+    }
+
+    assert!(seed.file_path_for("SIM:Cosine", ts).exists());
+    assert!(!dir.path().join("__invalid__").exists());
+    assert_eq!(reg.all_pv_names().unwrap().len(), 3);
+    let src = reg.get_pv("SIM:Cosine").unwrap().unwrap();
+    assert_eq!(src.status, PvStatus::Paused);
+}
+
+/// putPVTypeInfo does not convert stored data, so it refuses to change an
+/// archived PV's type; changeTypeForPV does that.
+#[tokio::test]
+async fn test_put_pv_type_info_refuses_a_type_change() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    for body in [
+        serde_json::json!({"DBRType": archiver_core::types::ArchDbType::ScalarInt as i32}),
+        serde_json::json!({"elementCount": 8}),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/mgmt/bpl/putPVTypeInfo?pv=SIM:Sine&override=true",
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        let r = reg.get_pv("SIM:Sine").unwrap().unwrap();
+        assert_eq!(
+            r.dbr_type,
+            archiver_core::types::ArchDbType::ScalarDouble,
+            "{body}"
+        );
+        assert_eq!(r.element_count, 1, "{body}");
+    }
+}
+
+/// An alias is made only of a PV archived here, where removeAlias is sent:
+/// putPVTypeInfo and importConfig refuse one of a PV elsewhere, and an
+/// import takes an alias after the PV it names.
+#[tokio::test]
+async fn test_an_imported_alias_names_a_pv_here() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=NEW:AL&createnew=true",
+            serde_json::json!({"DBRType": 6, "aliasFor": "PEER:T"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(reg.get_pv("NEW:AL").unwrap().is_none());
+
+    let record = |name: &str, alias_for: Option<&str>| {
+        serde_json::json!({
+            "pvName": name,
+            "DBRType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": if alias_for.is_some() { "alias" } else { "inactive" },
+            "aliasFor": alias_for,
+        })
+    };
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([
+                record("NEW:AL2", Some("PEER:T")),
+                record("NEW:AL3", Some("NEW:T")),
+                record("NEW:T", None),
+            ]),
+        ))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 2, "{json}");
+    assert!(reg.get_pv("NEW:AL2").unwrap().is_none());
+    assert_eq!(
+        reg.get_pv("NEW:AL3").unwrap().unwrap().alias_for.as_deref(),
+        Some("NEW:T")
+    );
+}
+
+/// putPVTypeInfo does not make an archived PV an alias: its channel would
+/// keep running under a name pause and delete then route elsewhere.
+#[tokio::test]
+async fn test_put_pv_type_info_refuses_to_make_a_pv_an_alias() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=SIM:Sine&override=true",
+            serde_json::json!({"aliasFor": "SIM:Cosine"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let r = reg.get_pv("SIM:Sine").unwrap().unwrap();
+    assert!(r.alias_for.is_none());
+    assert_eq!(r.status, PvStatus::Active);
+}
+
+#[tokio::test]
+async fn test_put_pv_type_info_pauses_only_a_new_type_info() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=SIM:Sine&override=true",
+            serde_json::json!({"PREC": "4"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_to_json(resp.into_body()).await["status"],
+        "Being archived"
+    );
+    assert_eq!(
+        reg.get_pv("SIM:Sine").unwrap().unwrap().status,
+        PvStatus::Active
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/putPVTypeInfo?pv=NEW:Typeinfo&createnew=true",
+            serde_json::json!({"DBRType": 6}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_to_json(resp.into_body()).await["status"], "Paused");
+}
+
+#[tokio::test]
+async fn test_bulk_pause_resume_delete_act_on_the_alias_target() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let req = get_request("/mgmt/bpl/addAlias?pv=SIM:Sine&aliasname=DEV:Foo");
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let status = |pv: &str| reg.get_pv(pv).unwrap().map(|r| r.status);
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/pauseArchivingPV",
+            serde_json::json!(["DEV:Foo"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), Some(PvStatus::Paused));
+    assert_eq!(status("DEV:Foo"), Some(PvStatus::Alias));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/resumeArchivingPV",
+            serde_json::json!(["DEV:Foo"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), Some(PvStatus::Active));
+    assert_eq!(status("DEV:Foo"), Some(PvStatus::Alias));
+
+    let resp = app
+        .clone()
+        .oneshot(get_request("/mgmt/bpl/pauseArchivingPV?pv=DEV:F*"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), Some(PvStatus::Paused));
+    assert_eq!(status("DEV:Foo"), Some(PvStatus::Alias));
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/deletePV",
+            serde_json::json!(["DEV:Foo"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(status("SIM:Sine"), None);
+    assert_eq!(status("DEV:Foo"), None);
+}
+
+#[tokio::test]
+async fn test_pause_resume_delete_refuse_a_pv_that_is_not_archived() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+
+    for uri in [
+        "/mgmt/bpl/pauseArchivingPV?pv=NOPE:PV",
+        "/mgmt/bpl/resumeArchivingPV?pv=NOPE:PV",
+        "/mgmt/bpl/deletePV?pv=NOPE:PV",
+    ] {
+        let resp = app.clone().oneshot(get_request(uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    for uri in [
+        "/mgmt/bpl/pauseArchivingPV",
+        "/mgmt/bpl/resumeArchivingPV",
+        "/mgmt/bpl/deletePV",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json(uri, serde_json::json!(["NOPE:PV"])))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = body_to_json(resp.into_body()).await;
+        assert_eq!(
+            body[0]["status"], "PV NOPE:PV is not currently being archived",
+            "{uri}"
+        );
+    }
+
+    assert!(reg.get_pv("NOPE:PV").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_import_config_refuses_existing_pvs_and_starts_new_ones() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let record = |pv: &str, dbr: i32, status: &str| {
+        serde_json::json!({
+            "pvName": pv,
+            "DBRType": dbr,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": status,
+        })
+    };
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([
+                record("SIM:Sine", 5, "paused"),
+                record("NEW:Imported", 6, "active"),
+                record("NEW:Kept", 6, "paused"),
+            ]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 2);
+    assert_eq!(
+        json["errors"],
+        serde_json::json!(["SIM:Sine: already being archived"])
+    );
+
+    let sine = reg.get_pv("SIM:Sine").unwrap().unwrap();
+    assert_eq!(sine.status, PvStatus::Active);
+    assert_eq!(
+        sine.dbr_type,
+        archiver_core::types::ArchDbType::ScalarDouble
+    );
+    assert_eq!(
+        reg.get_pv("NEW:Imported").unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    assert_eq!(
+        reg.get_pv("NEW:Kept").unwrap().unwrap().status,
+        PvStatus::Paused
+    );
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/getNeverConnectedPVsForThisAppliance",
+        ))
+        .await
+        .unwrap();
+    let never_connected = body_to_json(resp.into_body()).await;
+    let never_connected = never_connected.as_array().unwrap();
+    assert!(never_connected.contains(&serde_json::json!("NEW:Imported")));
+    assert!(!never_connected.contains(&serde_json::json!("NEW:Kept")));
+}
+
+/// An imported alias is written as an alias and never started, and a
+/// status the archiver does not write is refused, not read as active.
+#[tokio::test]
+async fn test_import_config_starts_no_alias_and_refuses_an_unknown_status() {
+    let (app, reg, _dir) = build_test_app_with_pvs().await;
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/importConfig",
+            serde_json::json!([
+                {
+                    "pvName": "NEW:Alias",
+                    "DBRType": 6,
+                    "samplingMethod": "Monitor",
+                    "samplingPeriod": 0.0,
+                    "elementCount": 1,
+                    "aliasFor": "SIM:Sine",
+                },
+                {
+                    "pvName": "NEW:Caps",
+                    "DBRType": 6,
+                    "samplingMethod": "Monitor",
+                    "samplingPeriod": 0.0,
+                    "elementCount": 1,
+                    "status": "Paused",
+                },
+            ]),
+        ))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 1);
+    assert_eq!(
+        json["errors"],
+        serde_json::json!(["NEW:Caps: unknown status \"Paused\""])
+    );
+    assert_eq!(
+        reg.get_pv("NEW:Alias").unwrap().unwrap().status,
+        PvStatus::Alias
+    );
+    assert!(reg.get_pv("NEW:Caps").unwrap().is_none());
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/getNeverConnectedPVsForThisAppliance",
+        ))
+        .await
+        .unwrap();
+    let never_connected = body_to_json(resp.into_body()).await;
+    assert!(
+        !never_connected
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("NEW:Alias"))
+    );
+}
+
+/// appendAndAliasPV aliases the stored name, not the `pva://` form the
+/// request gave, and archives over the protocol the prefix named.
+#[tokio::test]
+async fn test_append_and_alias_pv_aliases_a_prefixed_name() {
+    let (app, engine, reg, _dir) = build_test_app_with_fake_engine().await;
+    // What the engine's archive_pv leaves in the registry.
+    reg.register_pv(
+        "AA:PVA",
+        archiver_core::types::ArchDbType::ScalarDouble,
+        &SampleMode::Monitor,
+        1,
+    )
+    .unwrap();
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/appendAndAliasPV?pv=pva%3A%2F%2FAA%3APVA&aliasname=AA%3AALIAS",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["pv"], "AA:PVA");
+    assert_eq!(
+        reg.get_pv("AA:ALIAS")
+            .unwrap()
+            .unwrap()
+            .alias_for
+            .as_deref(),
+        Some("AA:PVA")
+    );
+    assert_eq!(
+        engine.archive_request("AA:PVA").map(|(_, p)| p),
+        Some(archiver_core::registry::Protocol::Pva.into())
+    );
+}
+
+/// archivePV tells the client a request whose PV has not connected is
+/// kept, not started.
+#[tokio::test]
+async fn test_archive_pv_reports_a_kept_request() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("LATE:PV");
+    let resp = app
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "LATE:PV"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("Archive request submitted for PV LATE:PV"),
+        "{body}"
+    );
+    assert!(engine.is_kept("LATE:PV"));
+}
+
+/// A second archivePV for a PV with a request in flight is answered
+/// already submitted, single or bulk, as Java's ArchivePVAction does.
+#[tokio::test]
+async fn test_archive_pv_answers_a_second_request_already_submitted() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("LATE:PV");
+    for (i, body) in [
+        serde_json::json!({"pv": "LATE:PV"}),
+        serde_json::json!({"pv": "LATE:PV"}),
+        serde_json::json!([{"pv": "LATE:PV"}]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = app
+            .clone()
+            .oneshot(post_json("/mgmt/bpl/archivePV", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "request {i}");
+        let text = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&text).to_lowercase();
+        assert_eq!(text.contains("already submitted"), i > 0, "{i}: {text}");
+    }
+}
+
+/// getPVStatus answers "Initial sampling" for a PV whose archive request
+/// waits on its connect, as Java does; a peer probing it takes it as
+/// claimed.
+#[tokio::test]
+async fn test_get_pv_status_of_a_kept_request() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("LATE:PV");
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/mgmt/bpl/archivePV",
+            serde_json::json!({"pv": "LATE:PV"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getPVStatus?pv=LATE:PV"))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "Initial sampling", "{json}");
+}
+
+/// appendAndAliasPV withdraws a request whose PV has not connected: the
+/// alias needs the PV registered.
+#[tokio::test]
+async fn test_append_and_alias_pv_withdraws_a_kept_request() {
+    let (app, engine, reg, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_unconnected("AA:LATE");
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/appendAndAliasPV?pv=AA%3ALATE&aliasname=AA%3ALATEALIAS",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!engine.is_kept("AA:LATE"));
+    assert!(reg.get_pv("AA:LATEALIAS").unwrap().is_none());
+}
+
+/// A plain-list archivePV body archives a `pva://` name over PVA.
+#[tokio::test]
+async fn test_archive_pv_plain_list_keeps_the_protocol_prefix() {
+    let (app, engine, _reg, _dir) = build_test_app_with_fake_engine().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mgmt/bpl/archivePV")
+        .header("content-type", "text/plain")
+        .body(Body::from("pva://LIST:PVA\nLIST:BARE"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        engine.archive_request("LIST:PVA").map(|(_, p)| p),
+        Some(archiver_core::registry::Protocol::Pva.into())
+    );
+    assert_eq!(
+        engine.archive_request("LIST:BARE").map(|(_, p)| p),
+        Some(archiver_core::registry::RequestedProtocol::Unnamed)
+    );
+}
+
+/// Java's getPVsByDroppedEvents* reports: `eventsDropped` as a string,
+/// most first and by name on a tie, `limit` of them; a paused PV is in
+/// none, as Java's pause takes it off the engine's channel list.
+#[tokio::test]
+async fn test_pvs_by_dropped_events_reports() {
+    use archiver_api::services::traits::PvCountersDto;
+    let (app, engine, registry, _dir) = build_test_app_with_fake_engine().await;
+    for (pv, drops) in [("PV:A", 3), ("PV:B", 7), ("PV:C", 3), ("PV:None", 0)] {
+        engine.set_counters(
+            pv,
+            PvCountersDto {
+                buffer_overflow_drops: drops,
+                timestamp_drops: drops,
+                type_change_drops: drops,
+                ..Default::default()
+            },
+        );
+        registry
+            .register_pv(
+                pv,
+                archiver_core::types::ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+            )
+            .unwrap();
+    }
+    registry.set_status("PV:C", PvStatus::Paused).unwrap();
+    archiver_api::services::traits::ArchiverCommand::pause_pv(engine.as_ref(), "PV:C")
+        .await
+        .unwrap();
+    let report = |path: &str| {
+        let app = app.clone();
+        let uri = format!("/mgmt/bpl/{path}");
+        async move { body_to_json(app.oneshot(get_request(&uri)).await.unwrap().into_body()).await }
+    };
+    let all = serde_json::json!([
+        {"pvName": "PV:B", "eventsDropped": "7"},
+        {"pvName": "PV:A", "eventsDropped": "3"},
+    ]);
+    assert_eq!(report("getPVsByDroppedEventsBuffer").await, all);
+    assert_eq!(report("getPVsByDroppedEventsTimestamp").await, all);
+    assert_eq!(
+        report("getPVsByDroppedEventsBuffer?limit=2").await,
+        serde_json::json!([
+            {"pvName": "PV:B", "eventsDropped": "7"},
+            {"pvName": "PV:A", "eventsDropped": "3"},
+        ])
+    );
+    assert_eq!(report("getPVsByDroppedEventsTypeChange").await, all);
+}
+
+/// getPVsByWriteErrors lists the PVs whose samples the write path lost or
+/// delayed, most first, `limit` of them, readable without a key.
+#[tokio::test]
+async fn test_pvs_by_write_errors_report() {
+    use archiver_api::services::traits::PvCountersDto;
+    let (app, engine, _registry, _dir) = build_test_app_with_fake_engine().await;
+    engine.set_counters(
+        "PV:Disk",
+        PvCountersDto {
+            storage_write_errors: 4,
+            flush_losses: 1,
+            ..Default::default()
+        },
+    );
+    engine.set_counters(
+        "PV:Slow",
+        PvCountersDto {
+            storage_append_timeouts: 2,
+            ..Default::default()
+        },
+    );
+    engine.set_counters("PV:Fine", PvCountersDto::default());
+    let report = |uri: &'static str| {
+        let app = app.clone();
+        async move { body_to_json(app.oneshot(get_request(uri)).await.unwrap().into_body()).await }
+    };
+    let disk = serde_json::json!({
+        "pvName": "PV:Disk",
+        "storageWriteErrors": 4,
+        "storageAppendTimeouts": 0,
+        "flushLosses": 1,
+        "shardClosedDrops": 0,
+        "shutdownAbandonedDrops": 0,
+    });
+    let slow = serde_json::json!({
+        "pvName": "PV:Slow",
+        "storageWriteErrors": 0,
+        "storageAppendTimeouts": 2,
+        "flushLosses": 0,
+        "shardClosedDrops": 0,
+        "shutdownAbandonedDrops": 0,
+    });
+    assert_eq!(
+        report("/mgmt/bpl/getPVsByWriteErrors").await,
+        serde_json::json!([disk.clone(), slow])
+    );
+    assert_eq!(
+        report("/mgmt/bpl/getPVsByWriteErrors?limit=1").await,
+        serde_json::json!([disk])
+    );
+
+    let (app, _dir) = build_test_app_with_auth().await;
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getPVsByWriteErrors"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// getStorageMetricsForAppliance gives each store's filesystem space in GB,
+/// as Java's numbers are written, without a key.
+#[tokio::test]
+async fn test_storage_metrics_for_appliance() {
+    let (app, _dir) = build_test_app_with_auth().await;
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getStorageMetricsForAppliance"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stores = body_to_json(resp.into_body()).await;
+    let stores = stores.as_array().unwrap();
+    assert!(!stores.is_empty());
+    let number =
+        |v: &serde_json::Value| -> f64 { v.as_str().unwrap().replace(',', "").parse().unwrap() };
+    for store in stores {
+        assert!(store["name"].is_string(), "{store}");
+        let (total, available) = (
+            number(&store["total_space"]),
+            number(&store["available_space"]),
+        );
+        assert!(total > 0.0 && available <= total, "{store}");
+        let percent = number(&store["available_space_percent"]);
+        assert!((0.0..=100.0).contains(&percent), "{store}");
+    }
+}
+
+/// A store whose full walk must not run: the storage report reads only
+/// each store's root.
+struct NoWalkStorage(PlainPbStoragePlugin);
+
+#[async_trait::async_trait]
+impl archiver_core::storage::traits::StoragePlugin for NoWalkStorage {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn partition_granularity(&self) -> PartitionGranularity {
+        self.0.partition_granularity()
+    }
+
+    async fn append_event(
+        &self,
+        pv: &str,
+        dbr_type: archiver_core::types::ArchDbType,
+        sample: &archiver_core::types::ArchiverSample,
+    ) -> anyhow::Result<()> {
+        self.0.append_event(pv, dbr_type, sample).await
+    }
+
+    async fn get_data(
+        &self,
+        pv: &str,
+        start: SystemTime,
+        end: SystemTime,
+    ) -> anyhow::Result<Vec<Box<dyn archiver_core::storage::traits::EventStream>>> {
+        self.0.get_data(pv, start, end).await
+    }
+
+    async fn read_all_pv_data(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Vec<Box<dyn archiver_core::storage::traits::EventStream>>> {
+        self.0.read_all_pv_data(pv).await
+    }
+
+    async fn get_last_known_event(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Option<archiver_core::types::ArchiverSample>> {
+        self.0.get_last_known_event(pv).await
+    }
+
+    fn stores_for_pv(
+        &self,
+        pv: &str,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        self.0.stores_for_pv(pv)
+    }
+
+    async fn appliance_metrics(
+        &self,
+    ) -> anyhow::Result<Vec<archiver_core::storage::traits::StoreSummary>> {
+        panic!("the storage report walked every data file")
+    }
+
+    fn store_roots(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.0.store_roots()
+    }
+}
+
+/// getStorageMetricsForAppliance reads each store's filesystem without
+/// walking the store's data files, as Java asks only the filesystem.
+#[tokio::test]
+async fn test_storage_metrics_for_appliance_walks_no_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let engine = Arc::new(archiver_api::services::fakes::FakeArchiverControl::new());
+    let state = AppState {
+        storage: Arc::new(NoWalkStorage(PlainPbStoragePlugin::new(
+            "sts",
+            dir.path().to_path_buf(),
+            PartitionGranularity::Hour,
+        ))),
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: engine.clone(),
+        archiver_cmd: engine,
+        cluster: None,
+        api_keys: None,
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: Vec::new(),
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getStorageMetricsForAppliance"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stores = body_to_json(resp.into_body()).await;
+    assert_eq!(stores[0]["name"], "sts", "{stores}");
+    assert!(stores[0]["total_space"].is_string(), "{stores}");
+}
+
+/// getETLFailures lists, for each ETL step, the PVs whose latest run
+/// failed, readable without a key.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_etl_failures_report() {
+    use archiver_core::etl::executor::EtlExecutor;
+    use archiver_core::types::{ArchDbType, ArchiverSample, ArchiverValue};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sts = Arc::new(PlainPbStoragePlugin::new(
+        "STS",
+        dir.path().join("sts"),
+        PartitionGranularity::Hour,
+    ));
+    let mts = Arc::new(PlainPbStoragePlugin::new(
+        "MTS",
+        dir.path().join("mts"),
+        PartitionGranularity::Day,
+    ));
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .register_pv(
+            "LOCKED:Pv",
+            ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    sts.append_event(
+        "LOCKED:Pv",
+        ArchDbType::ScalarDouble,
+        &ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0)),
+    )
+    .await
+    .unwrap();
+    sts.flush_writes().await.unwrap();
+    let locked = dir.path().join("sts/LOCKED");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: root reads a mode-000 directory");
+        return;
+    }
+
+    let executor =
+        Arc::new(EtlExecutor::new(sts.clone(), mts, 3600, 5, 3).with_pv_registry(registry.clone()));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let etl = tokio::spawn({
+        let executor = executor.clone();
+        async move { executor.run(stopped).await }
+    });
+    let started = std::time::Instant::now();
+    while executor.failures().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no ETL run failed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(true).unwrap();
+    etl.await.unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (channel_mgr, _rx) = common::manager(registry.clone(), Vec::new(), None).await;
+    let repo = Arc::new(RegistryRepository::new(registry));
+    let archiver = Arc::new(ChannelArchiverControl::new(Arc::new(channel_mgr)));
+    let state = AppState {
+        storage: sts,
+        pv_query: repo.clone(),
+        pv_cmd: repo,
+        archiver_query: archiver.clone(),
+        archiver_cmd: archiver,
+        cluster: None,
+        api_keys: Some(vec!["test-secret-key".to_string()]),
+        cluster_api_key: None,
+        metrics_handle: None,
+        rate_limiter: None,
+        trust_proxy_headers: false,
+        failover: None,
+        etl_chain: vec![executor],
+        reassign_appliance_enabled: false,
+    };
+    let app = build_router(state, &SecurityConfig::default());
+    let resp = app
+        .oneshot(get_request("/mgmt/bpl/getETLFailures"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let report = body_to_json(resp.into_body()).await;
+    let report = report.as_array().unwrap();
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert_eq!(report[0]["pvName"], "LOCKED:Pv");
+    assert_eq!(report[0]["source"], "STS");
+    assert_eq!(report[0]["dest"], "MTS");
+    assert_eq!(report[0]["failedRuns"], 1);
+    assert!(report[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
 }

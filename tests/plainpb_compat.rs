@@ -1193,7 +1193,7 @@ async fn evict_writer_for_path_records_loss_when_dirty() {
     // ETL caller has just `remove_file`-d the path and now wants
     // to drop the cached writer.
     std::fs::remove_file(&path).unwrap();
-    assert!(plugin.evict_writer_for_path(&path));
+    assert!(plugin.evict_writer_for_path(pv, &path));
 
     // The loss was queued at evict time (before this flush); the
     // owner surfaces it via `take_loss_markers`.
@@ -1247,6 +1247,26 @@ async fn delete_pv_data_records_loss_and_tombstones() {
         .expect("post-delete append should succeed on a fresh slot");
 }
 
+/// `delete_pv_data` leaves the PV's directory, which other PVs' keys
+/// share, as Java leaves it.
+#[tokio::test]
+async fn delete_pv_data_leaves_the_directory_other_pvs_share() {
+    let dir = temp_dir();
+    let plugin =
+        PlainPbStoragePlugin::new("test", dir.path().to_path_buf(), PartitionGranularity::Hour);
+    let ts: SystemTime = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap().into();
+    let s = ArchiverSample::new(ts, ArchiverValue::ScalarDouble(1.0));
+    plugin
+        .append_event("SHARED:One", ArchDbType::ScalarDouble, &s)
+        .await
+        .unwrap();
+    plugin.flush_writes().await.unwrap();
+
+    plugin.delete_pv_data("SHARED:One").await.unwrap();
+
+    assert!(dir.path().join("SHARED").is_dir());
+}
+
 /// `rename_pv` source: dirty writer for `from` flushes
 /// successfully (healthy fs), so no loss marker. Verifies the
 /// happy path (loss-on-flush-failure variant requires fault
@@ -1266,8 +1286,8 @@ async fn rename_pv_flushes_source_writer_cleanly() {
         .await
         .unwrap();
 
-    let moved = plugin.rename_pv(from, to).await.unwrap();
-    assert!(moved >= 1, "rename should have moved at least one file");
+    let copied = plugin.rename_pv(from, to).await.unwrap();
+    assert!(copied >= 1, "rename should have copied at least one file");
 
     // Healthy fs: flush succeeds during drop_dirty_writer, no loss
     // marker queued. Assert via the loss queue (`take_loss_markers`)
@@ -1281,11 +1301,11 @@ async fn rename_pv_flushes_source_writer_cleanly() {
         "healthy rename must not record loss for source; got losses={losses:?}"
     );
 
-    // The renamed file must be readable under `to`.
+    // The copy must be readable under `to`.
     let dest_path = plugin.file_path_for(to, ts);
     assert!(
         dest_path.exists(),
-        "rename should have moved bytes to dest path: {dest_path:?}"
+        "rename should have copied bytes to dest path: {dest_path:?}"
     );
 }
 
@@ -1370,7 +1390,7 @@ async fn remove_moved_partition_deletes_non_live() {
     assert!(old.exists() && live.exists());
 
     assert!(
-        plugin.remove_moved_partition(&old).unwrap(),
+        plugin.remove_moved_partition(pv, &old).unwrap(),
         "non-live partition must be removable"
     );
     assert!(!old.exists(), "moved partition file must be gone");
@@ -1405,7 +1425,7 @@ async fn remove_moved_partition_refuses_dirty_live() {
     let path = plugin.file_path_for(pv, ts);
 
     assert!(
-        !plugin.remove_moved_partition(&path).unwrap(),
+        !plugin.remove_moved_partition(pv, &path).unwrap(),
         "a dirty live partition must NOT be deleted"
     );
     assert!(path.exists(), "refused partition file must remain on disk");
@@ -1440,7 +1460,7 @@ async fn remove_moved_partition_drops_clean_live_and_deletes() {
     let path = plugin.file_path_for(pv, ts);
 
     assert!(
-        plugin.remove_moved_partition(&path).unwrap(),
+        plugin.remove_moved_partition(pv, &path).unwrap(),
         "a clean (already-durable) live partition must be removable"
     );
     assert!(!path.exists(), "drained partition file must be gone");
@@ -1869,11 +1889,9 @@ async fn fsync_on_flush_second_pv_sharing_prefix_still_persists() {
 #[tokio::test]
 async fn fsync_on_flush_rename_persists_across_prefix() {
     // Rename across prefixes (SIM:Sine -> RING:Current) under
-    // fsync_on_flush: the dest dir chain is created + synced, the moved
-    // entries are synced in to_dir, and the emptied source prefix dir is
-    // pruned + its parent synced. The renamed data must read back under
-    // the new name and be gone under the old — verifying the fsync
-    // rename path runs without error and preserves the move.
+    // fsync_on_flush: the dest dir chain is created + synced and the
+    // copied entries are synced in to_dir. The data must read back under
+    // both names — renamePV copies, as in Java.
     let dir = temp_dir();
     let plugin =
         PlainPbStoragePlugin::new("test", dir.path().to_path_buf(), PartitionGranularity::Hour)
@@ -1887,21 +1905,68 @@ async fn fsync_on_flush_rename_persists_across_prefix() {
         .unwrap();
     plugin.flush_ingest_writes().await.unwrap();
 
-    let moved = plugin.rename_pv("SIM:Sine", "RING:Current").await.unwrap();
-    assert_eq!(moved, 1, "exactly one partition file must move");
+    let copied = plugin.rename_pv("SIM:Sine", "RING:Current").await.unwrap();
+    assert_eq!(copied, 1, "exactly one partition file must be copied");
 
     let start: SystemTime = Utc.with_ymd_and_hms(2024, 6, 15, 10, 0, 0).unwrap().into();
     let end: SystemTime = Utc.with_ymd_and_hms(2024, 6, 15, 11, 0, 0).unwrap().into();
 
-    let mut streams = plugin.get_data("RING:Current", start, end).await.unwrap();
-    assert!(
-        streams[0].next_event().unwrap().is_some(),
-        "sample must read back under the new name after an fsync rename"
-    );
+    for pv in ["RING:Current", "SIM:Sine"] {
+        let mut streams = plugin.get_data(pv, start, end).await.unwrap();
+        assert!(
+            streams[0].next_event().unwrap().is_some(),
+            "sample must read back under {pv} after an fsync rename"
+        );
+    }
+}
 
-    let mut old = plugin.get_data("SIM:Sine", start, end).await.unwrap();
-    assert!(
-        old.is_empty() || old[0].next_event().unwrap().is_none(),
-        "old name must hold no data after rename"
-    );
+/// Java renamePV copies (RenamePVAction.java:32-35): the old name keeps
+/// its data, and each copy's header names the new PV
+/// (PlainStoragePlugin.renamePV appends the events under the new name).
+#[tokio::test]
+async fn rename_pv_copies_and_names_new_pv_in_header() {
+    let dir = temp_dir();
+    let plugin =
+        PlainPbStoragePlugin::new("test", dir.path().to_path_buf(), PartitionGranularity::Hour);
+    let (from, to) = ("REN:Old", "REN:New");
+    let t0: SystemTime = Utc.with_ymd_and_hms(2024, 6, 15, 10, 30, 0).unwrap().into();
+    let times = [
+        t0,
+        t0 + std::time::Duration::from_secs(5),
+        t0 + std::time::Duration::from_secs(3600),
+    ];
+    for (i, ts) in times.iter().enumerate() {
+        let s = ArchiverSample::new(*ts, ArchiverValue::ScalarDouble(i as f64));
+        plugin
+            .append_event(from, ArchDbType::ScalarDouble, &s)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(plugin.rename_pv(from, to).await.unwrap(), 2);
+
+    let start = t0 - std::time::Duration::from_secs(1);
+    let end = t0 + std::time::Duration::from_secs(7200);
+    for pv in [from, to] {
+        let mut read = Vec::new();
+        for mut stream in plugin.get_data(pv, start, end).await.unwrap() {
+            while let Some(s) = stream.next_event().unwrap() {
+                read.push((s.timestamp, s.value));
+            }
+        }
+        let expected: Vec<_> = times
+            .iter()
+            .enumerate()
+            .map(|(i, ts)| (*ts, ArchiverValue::ScalarDouble(i as f64)))
+            .collect();
+        assert_eq!(read, expected, "{pv} must hold every sample");
+        for ts in [times[0], times[2]] {
+            let header = PbFileReader::open(&plugin.file_path_for(pv, ts)).unwrap();
+            assert_eq!(
+                header.description().pv_name,
+                pv,
+                "header of {pv}'s partition"
+            );
+        }
+    }
 }
