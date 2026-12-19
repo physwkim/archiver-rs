@@ -1249,12 +1249,14 @@ async fn test_a_name_a_peer_claims_gets_no_row_here() {
     }
 }
 
-/// An alias change for a PV a peer archives is made by that peer, and an
-/// alias name a peer has a PV of is refused, as in Java.
+/// An alias change for a PV a peer archives is made by that peer, but for
+/// an alias row this appliance has, and an alias name a peer has a PV of
+/// is refused, as in Java.
 #[tokio::test]
 async fn test_alias_changes_go_to_the_pvs_owner() {
     let taken: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let seen = taken.clone();
+    let (seen, taken_log) = (taken.clone(), taken.clone());
+    let taken_by = |log: &Arc<std::sync::Mutex<Vec<String>>>| log.lock().unwrap().clone();
     let peer = axum::Router::new()
         .route(
             "/mgmt/bpl/getPVStatus",
@@ -1308,6 +1310,7 @@ async fn test_alias_changes_go_to_the_pvs_owner() {
     );
 
     let resp = app
+        .clone()
         .oneshot(get_request(
             "/mgmt/bpl/addAlias?pv=HERE:Target&aliasname=OWNED:Elsewhere",
         ))
@@ -1315,6 +1318,28 @@ async fn test_alias_changes_go_to_the_pvs_owner() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     assert!(local_reg.get_pv("OWNED:Elsewhere").unwrap().is_none());
+
+    // An alias row left here by a PV that went to the peer.
+    local_reg
+        .register_pv(
+            "OWNED:PV",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    local_reg.add_alias("OWNED:Left", "OWNED:PV").unwrap();
+    local_reg.remove_pv("OWNED:PV").unwrap();
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/removeAlias?pv=OWNED:PV&aliasname=OWNED:Left",
+        ))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "ok", "{json}");
+    assert!(local_reg.get_pv("OWNED:Left").unwrap().is_none());
+    assert_eq!(taken_by(&taken_log).len(), 2);
 }
 
 /// A peer that says it archives every PV and drops every other request.
@@ -2828,6 +2853,158 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     for name in ["MOVE:AL", "MOVE:AL0", "MOVE:AL2", "MOVE:AL3", "MOVE:X"] {
         assert!(local_reg.get_pv(name).unwrap().is_none(), "{name}");
     }
+}
+
+/// An alias removed while its PV is reassigned is removed where the
+/// reassign took it, not here only, for the peer to keep it.
+#[tokio::test]
+async fn test_an_alias_removed_during_a_reassign_is_removed_where_it_went() {
+    use std::sync::atomic::Ordering;
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::channel::<()>(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let took = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let removed: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let peer = {
+        let (release, took_pv, took) = (release.clone(), took.clone(), took.clone());
+        let removed = removed.clone();
+        axum::Router::new()
+            .route(
+                "/mgmt/bpl/getPVStatus",
+                axum::routing::get(
+                    move |q: axum::extract::Query<std::collections::HashMap<String, String>>| {
+                        let held = q["pv"] == "MOVE:Y" && took_pv.load(Ordering::SeqCst);
+                        async move {
+                            let status = match held {
+                                true => "Being archived",
+                                false => "Not being archived",
+                            };
+                            axum::Json(serde_json::json!({"pvName": q["pv"], "status": status}))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/mgmt/bpl/receivePVMigration",
+                axum::routing::post(move |axum::Json(bundle): axum::Json<serde_json::Value>| {
+                    let (arrived_tx, release, took) =
+                        (arrived_tx.clone(), release.clone(), took.clone());
+                    async move {
+                        arrived_tx.send(()).await.unwrap();
+                        release.notified().await;
+                        took.store(true, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "status": "ok",
+                            "samplesReceived": 0,
+                            "aliases": bundle["aliases"],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mgmt/bpl/removeAlias",
+                axum::routing::get(
+                    move |q: axum::extract::Query<std::collections::HashMap<String, String>>| {
+                        removed.lock().unwrap().push(q["aliasname"].clone());
+                        async { axum::Json(serde_json::json!({"status": "ok"})) }
+                    },
+                ),
+            )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let _peer = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv(
+            "MOVE:Y",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    local_reg.add_alias("MOVE:OLD", "MOVE:Y").unwrap();
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer_url, true).await;
+
+    let reassign = tokio::spawn(app.clone().oneshot(get_request(
+        "/mgmt/bpl/reassignAppliance?pv=MOVE:Y&appliance=peer0",
+    )));
+    arrived.recv().await.unwrap();
+    let removal = tokio::spawn(app.oneshot(get_request(
+        "/mgmt/bpl/removeAlias?pv=MOVE:Y&aliasname=MOVE:OLD",
+    )));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    release.notify_one();
+
+    let resp = reassign.await.unwrap().unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    let resp = removal.await.unwrap().unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "ok", "{json}");
+    assert_eq!(*removed.lock().unwrap(), ["MOVE:OLD"]);
+    assert!(local_reg.get_pv("MOVE:OLD").unwrap().is_none());
+}
+
+/// An alias removed while its PV is reassigned to this appliance is
+/// removed here, where it arrived while the request went to the peer.
+#[tokio::test]
+async fn test_an_alias_removed_while_its_pv_comes_here_is_removed_here() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    type Params = axum::extract::Query<std::collections::HashMap<String, String>>;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    let gave = Arc::new(AtomicBool::new(false));
+    let peer = {
+        let (gave_status, gave, reg) = (gave.clone(), gave.clone(), local_reg.clone());
+        axum::Router::new()
+            .route(
+                "/mgmt/bpl/getPVStatus",
+                axum::routing::get(move |q: Params| {
+                    let status = match q["pv"] == "COME:T" && !gave_status.load(Ordering::SeqCst) {
+                        true => "Being archived",
+                        false => "Not being archived",
+                    };
+                    async move { axum::Json(serde_json::json!({"pvName": q["pv"], "status": status})) }
+                }),
+            )
+            // The peer hands the PV and its alias over as the request
+            // reaches it, and no longer holds them.
+            .route(
+                "/mgmt/bpl/removeAlias",
+                axum::routing::get(move || {
+                    reg.register_pv(
+                        "COME:T",
+                        archiver_core::types::ArchDbType::ScalarDouble,
+                        &SampleMode::Monitor,
+                        1,
+                    )
+                    .unwrap();
+                    reg.add_alias("COME:AL", "COME:T").unwrap();
+                    gave.store(true, Ordering::SeqCst);
+                    async { (StatusCode::MISDIRECTED_REQUEST, "not here") }
+                }),
+            )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer_url, true).await;
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/removeAlias?pv=COME:T&aliasname=COME:AL",
+        ))
+        .await
+        .unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["status"], "ok", "{json}");
+    assert!(local_reg.get_pv("COME:AL").unwrap().is_none());
+    assert!(local_reg.get_pv("COME:T").unwrap().is_some());
 }
 
 /// A reassign whose PV stays registered here, its row not removed, is
