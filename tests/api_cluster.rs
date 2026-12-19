@@ -2706,6 +2706,130 @@ async fn test_reassign_appliance_carries_the_pvs_aliases() {
     assert!(local_reg.get_pv("MOVE:Named").unwrap().is_none());
 }
 
+/// An alias added while its PV is reassigned, by addAlias, putPVTypeInfo
+/// or importConfig, waits for the reassign: it is not left here, naming a
+/// PV gone to the peer, where no removeAlias sent to the PV's owner
+/// reaches it. Nor is an alias of it pointed elsewhere meanwhile, for the
+/// peer to hold it too.
+#[tokio::test]
+async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::channel::<()>(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let peer = {
+        let release = release.clone();
+        let unknown = |pv: &str| serde_json::json!({"pvName": pv, "status": "Not being archived"});
+        axum::Router::new()
+            .route(
+                "/mgmt/bpl/getPVStatus",
+                axum::routing::get(
+                    move |q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                        axum::Json(unknown(&q["pv"]))
+                    },
+                )
+                .post(move |axum::Json(names): axum::Json<Vec<String>>| async move {
+                    axum::Json(names.iter().map(|pv| unknown(pv)).collect::<Vec<_>>())
+                }),
+            )
+            .route(
+                "/mgmt/bpl/receivePVMigration",
+                axum::routing::post(move |axum::Json(bundle): axum::Json<serde_json::Value>| {
+                    let (arrived_tx, release) = (arrived_tx.clone(), release.clone());
+                    async move {
+                        arrived_tx.send(()).await.unwrap();
+                        release.notified().await;
+                        axum::Json(serde_json::json!({
+                            "status": "ok",
+                            "samplesReceived": 0,
+                            "aliases": bundle["aliases"],
+                        }))
+                    }
+                }),
+            )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    let _peer = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    local_reg
+        .register_pv(
+            "MOVE:X",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    local_reg
+        .register_pv(
+            "MOVE:Y",
+            archiver_core::types::ArchDbType::ScalarDouble,
+            &SampleMode::Monitor,
+            1,
+        )
+        .unwrap();
+    local_reg.add_alias("MOVE:AL0", "MOVE:X").unwrap();
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer_url, true).await;
+
+    let reassign = tokio::spawn(app.clone().oneshot(get_request(
+        "/mgmt/bpl/reassignAppliance?pv=MOVE:X&appliance=peer0",
+    )));
+    arrived.recv().await.unwrap();
+    let post = |uri: &str, body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let alias = tokio::spawn(app.clone().oneshot(get_request(
+        "/mgmt/bpl/addAlias?pv=MOVE:X&aliasname=MOVE:AL",
+    )));
+    let typed = tokio::spawn(app.clone().oneshot(post(
+        "/mgmt/bpl/putPVTypeInfo?pv=MOVE:AL2&createnew=true",
+        serde_json::json!({"DBRType": 6, "aliasFor": "MOVE:X"}),
+    )));
+    let retargeted = tokio::spawn(app.clone().oneshot(post(
+        "/mgmt/bpl/putPVTypeInfo?pv=MOVE:AL0&override=true",
+        serde_json::json!({"aliasFor": "MOVE:Y"}),
+    )));
+    let imported = tokio::spawn(app.oneshot(post(
+        "/mgmt/bpl/importConfig",
+        serde_json::json!([{
+            "pvName": "MOVE:AL3",
+            "DBRType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": "alias",
+            "aliasFor": "MOVE:X",
+        }]),
+    )));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    release.notify_one();
+
+    let resp = reassign.await.unwrap().unwrap();
+    let status = resp.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        body_to_string(resp.into_body()).await
+    );
+    let resp = alias.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = typed.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = retargeted.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = imported.await.unwrap().unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 0, "{json}");
+    for name in ["MOVE:AL", "MOVE:AL0", "MOVE:AL2", "MOVE:AL3", "MOVE:X"] {
+        assert!(local_reg.get_pv(name).unwrap().is_none(), "{name}");
+    }
+}
+
 /// A reassign whose PV stays registered here, its row not removed, is
 /// not answered as done.
 #[tokio::test]

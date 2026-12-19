@@ -56,6 +56,13 @@ pub async fn add_alias(
         let names = super::pv_control::claims(&state, &params.aliasname, Some(&params.pv), &[])?;
         super::pv_control::refuse_any_claimed_elsewhere(&state, names).await?;
     }
+    // Not while the PV is reassigned or deleted, which would leave the
+    // alias here and the PV nowhere or on the peer.
+    let _held = state
+        .archiver_cmd
+        .hold_pvs(&[&params.pv])
+        .await
+        .map_err(ApiError::internal)?;
     state
         .pv_cmd
         .add_alias(&params.aliasname, &params.pv)

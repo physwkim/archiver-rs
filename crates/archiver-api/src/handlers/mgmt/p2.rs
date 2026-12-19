@@ -109,13 +109,24 @@ pub async fn append_and_alias_pv(
         }
         Err(e) => return ApiError::internal(e).into_response(),
     }
-    if let Err(e) = state.pv_cmd.add_alias(&q.aliasname, pv_norm) {
+    // Not while the PV is reassigned or deleted, and rolled back under the
+    // same hold, before another alias of it is added.
+    let held = state.archiver_cmd.hold_pvs(&[pv_norm]).await;
+    let added = match &held {
+        Ok(_) => state.pv_cmd.add_alias(&q.aliasname, pv_norm),
+        Err(e) => Err(anyhow::anyhow!("{e:#}")),
+    };
+    if let Err(e) = added {
         // Roll back the archive so the caller doesn't end up with a
         // half-applied state — they asked for "atomic archive + alias",
         // not "archive without alias". destroy_pv tears down the
         // monitor task and removes the registry row.
         let alias_err = format!("{e}");
-        if let Err(cleanup_err) = state.archiver_cmd.destroy_pv(pv_norm).await {
+        let rolled_back = match &held {
+            Ok(held) => state.archiver_cmd.destroy_held_pv(held, pv_norm).await,
+            Err(_) => state.archiver_cmd.destroy_pv(pv_norm).await,
+        };
+        if let Err(cleanup_err) = rolled_back {
             // Counter so ops dashboards can trip an alert: this is the
             // "archive started, alias failed, rollback also failed" state
             // that needs a human to either delete the channel or manually

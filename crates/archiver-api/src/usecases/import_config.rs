@@ -60,6 +60,18 @@ pub async fn import_config(
         // once its channel has started. An alias is never started.
         let start = status == PvStatus::Active && r.alias_for.is_none();
 
+        // An alias is written while its PV is neither reassigned nor
+        // deleted.
+        let _target_held = match r.alias_for.as_deref() {
+            Some(target) => match archiver_cmd.hold_pvs(&[target]).await {
+                Ok(held) => Some(held),
+                Err(e) => {
+                    errors.push(format!("{}: {e}", r.pv_name));
+                    continue;
+                }
+            },
+            None => None,
+        };
         if let Err(e) = pv_cmd.import_pv(
             &r.pv_name,
             dbr_type,

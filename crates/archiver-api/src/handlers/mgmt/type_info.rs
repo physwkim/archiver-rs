@@ -236,11 +236,28 @@ pub async fn put_pv_type_info(
         )));
     }
 
-    let exists = state
-        .pv_query
-        .get_pv(&q.pv)
-        .map_err(ApiError::internal)?
-        .is_some();
+    // An alias is written while the PVs it names, before and after, are
+    // neither reassigned nor deleted, which read and remove a PV's aliases.
+    let row = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
+    let before = row.and_then(|r| r.alias_for);
+    let targets: Vec<&str> = before
+        .iter()
+        .chain(&parsed.alias_for)
+        .map(String::as_str)
+        .collect();
+    let _targets_held = state
+        .archiver_cmd
+        .hold_pvs(&targets)
+        .await
+        .map_err(ApiError::internal)?;
+    let existing = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
+    if existing.as_ref().and_then(|r| r.alias_for.as_ref()) != before.as_ref() {
+        return Err(ApiError::Conflict(format!(
+            "'{}' changed while this waited; send it again",
+            q.pv
+        )));
+    }
+    let exists = existing.is_some();
 
     if exists && !allow_override {
         return Err(ApiError::Conflict(format!(
@@ -258,12 +275,6 @@ pub async fn put_pv_type_info(
     // Defaults pulled from the existing record on override, or from body alone
     // on create. Required fields (dbr_type, sample mode) must be present on
     // create.
-    let existing = if exists {
-        state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?
-    } else {
-        None
-    };
-
     let dbr_type_i = parsed
         .dbr_type
         .or_else(|| existing.as_ref().map(|r| r.dbr_type as i32))
