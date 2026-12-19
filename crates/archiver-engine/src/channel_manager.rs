@@ -1217,6 +1217,7 @@ struct PendingArchive {
 const PENDING_CONNECTING: u8 = 0;
 const PENDING_COMMITTED: u8 = 1;
 const PENDING_ABORTED: u8 = 2;
+const PENDING_SHELVED: u8 = 3;
 
 impl PendingArchive {
     fn new() -> Self {
@@ -1274,6 +1275,19 @@ impl PendingArchive {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+    }
+
+    /// Leave the request stored for the next start; fails if an abort
+    /// came first, so that an abort answered done is never kept.
+    fn shelve(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                PENDING_CONNECTING,
+                PENDING_SHELVED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     /// Whether this call ended the request.
@@ -1858,7 +1872,13 @@ impl ChannelManager {
                         info!(pv, "Archive request aborted");
                         break;
                     }
-                    _ = mgr.closing.cancelled() => return,
+                    _ = mgr.closing.cancelled() => {
+                        if pending.shelve() {
+                            return;
+                        }
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
                     _ = &mut give_up => {
                         warn!(
                             pv,
@@ -1879,8 +1899,12 @@ impl ChannelManager {
                         break;
                     }
                     Err(e) if mgr.closing.is_cancelled() => {
-                        info!(pv, "Archive request kept for the next start: {e:#}");
-                        return;
+                        if pending.shelve() {
+                            info!(pv, "Archive request kept for the next start: {e:#}");
+                            return;
+                        }
+                        info!(pv, "Archive request aborted");
+                        break;
                     }
                     Err(e) if e.is::<AlreadyArchiving>() => {
                         info!(pv, "Archive request ended: the PV was registered meanwhile");
@@ -3603,6 +3627,26 @@ impl Ticker {
         if due < asked && !first {
             self.interval.tick().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_archive_tests {
+    use super::*;
+
+    /// Of an abort and a shelving at a shutdown, the first wins and the
+    /// other fails, so the abort is answered done only if it ends the
+    /// request.
+    #[test]
+    fn an_abort_and_a_shelving_exclude_each_other() {
+        let aborted_first = PendingArchive::new();
+        assert!(aborted_first.abort());
+        assert!(!aborted_first.shelve());
+
+        let shelved_first = PendingArchive::new();
+        assert!(shelved_first.shelve());
+        assert!(!shelved_first.abort());
+        assert!(!shelved_first.aborted.is_cancelled());
     }
 }
 

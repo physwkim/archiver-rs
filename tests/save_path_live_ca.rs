@@ -1686,6 +1686,97 @@ async fn kept_requests_aborted_as_a_shutdown_begins_are_forgotten() {
     server_task.abort();
 }
 
+/// An abort answered done while the manager shuts down is never undone by
+/// the shutdown keeping its request for the next start, whenever the
+/// two meet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_abort_answered_done_during_a_shutdown_is_kept() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    common::loopback_env();
+    // Nothing serves this port: no PV answers.
+    let search = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 1))];
+    for round in 0..6u64 {
+        let registry = Arc::new(PvRegistry::in_memory().unwrap());
+        let n = 3000;
+        let pvs: Vec<String> = (0..n).map(|i| format!("RACE:R{round}:PV{i}")).collect();
+        for pv in &pvs {
+            registry
+                .put_archive_request(
+                    pv,
+                    &RequestedSampling::Explicit(SampleMode::Monitor),
+                    Protocol::Ca.into(),
+                )
+                .unwrap();
+        }
+        let (mgr, _rx) = common::manager(registry.clone(), search.clone(), None).await;
+        let mgr = Arc::new(mgr);
+        assert_eq!(mgr.resume_archive_requests().unwrap(), n);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let (go, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let aborted = Arc::new(Mutex::new(HashSet::new()));
+        let threads: Vec<_> = (0..3)
+            .map(|t| {
+                let (mgr, pvs, go, stop, aborted) = (
+                    mgr.clone(),
+                    pvs.clone(),
+                    go.clone(),
+                    stop.clone(),
+                    aborted.clone(),
+                );
+                std::thread::spawn(move || {
+                    while !go.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    let mut order: Vec<&String> = pvs.iter().collect();
+                    order.rotate_left(t * n / 3);
+                    while !stop.load(Ordering::Acquire) {
+                        for pv in &order {
+                            if mgr.abort_pending_archive(pv) {
+                                aborted.lock().unwrap().insert((*pv).clone());
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let shutdown = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.shutdown().await }
+        });
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_micros(500 * round) {
+            std::hint::spin_loop();
+        }
+        go.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(60), shutdown)
+            .await
+            .expect("shutdown ends")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.store(true, Ordering::Release);
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        let aborted = aborted.lock().unwrap().clone();
+        let kept: Vec<String> = registry
+            .archive_requests()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.pv_name)
+            .filter(|pv| aborted.contains(pv))
+            .collect();
+        assert!(kept.is_empty(), "round {round}: aborted but kept: {kept:?}");
+    }
+}
+
 /// A kept request whose attempt registered its PV as the manager shut
 /// down is still kept for the next start, and leaves no row: the start
 /// it could not make gives the request back.
