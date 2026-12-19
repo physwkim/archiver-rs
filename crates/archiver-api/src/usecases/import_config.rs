@@ -3,6 +3,7 @@ use archiver_core::registry::{ImportOver, PvStatus};
 use crate::dto::mgmt::{ExportRecord, parse_sample_mode};
 use crate::errors::ApiError;
 use crate::services::traits::{ArchiverCommand, PvCommandRepository};
+use archiver_engine::channel_manager::PvOpsHeld;
 
 pub struct ImportResult {
     pub imported: u64,
@@ -13,6 +14,7 @@ pub struct ImportResult {
 pub async fn import_config(
     pv_cmd: &dyn PvCommandRepository,
     archiver_cmd: &dyn ArchiverCommand,
+    held: &PvOpsHeld,
     records: &[ExportRecord],
 ) -> Result<ImportResult, ApiError> {
     let mut imported = 0u64;
@@ -21,17 +23,6 @@ pub async fn import_config(
     // An alias is taken after the PVs, one of which may be its target.
     let (pvs, aliases): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.alias_for.is_none());
     for r in pvs.into_iter().chain(aliases) {
-        // A record is written holding its name and an alias's PV.
-        let names: Vec<&str> = std::iter::once(r.pv_name.as_str())
-            .chain(r.alias_for.as_deref())
-            .collect();
-        let held = match archiver_cmd.hold_pvs(&names).await {
-            Ok(held) => held,
-            Err(e) => {
-                errors.push(format!("{}: {e}", r.pv_name));
-                continue;
-            }
-        };
         let Some(dbr_type) = archiver_core::types::ArchDbType::from_i32(r.dbr_type) else {
             errors.push(format!("{}: unknown DBRType {}", r.pv_name, r.dbr_type));
             continue;
@@ -88,7 +79,7 @@ pub async fn import_config(
                 continue;
             }
         }
-        if start && let Err(e) = archiver_cmd.resume_held_pv(&held, &r.pv_name).await {
+        if start && let Err(e) = archiver_cmd.resume_held_pv(held, &r.pv_name).await {
             tracing::warn!(pv = r.pv_name, "Import could not start archiving: {e}");
             errors.push(format!(
                 "{}: imported paused, failed to start archiving: {e}",

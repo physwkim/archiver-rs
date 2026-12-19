@@ -102,6 +102,24 @@ async fn build_cluster_test_app_with_peers(
     reassign_appliance_enabled: bool,
     etl_chain: Vec<Arc<archiver_core::etl::executor::EtlExecutor>>,
 ) -> axum::Router {
+    let state = cluster_test_state(
+        local_registry,
+        local_storage,
+        peer_urls,
+        reassign_appliance_enabled,
+        etl_chain,
+    )
+    .await;
+    build_router(state, &SecurityConfig::default())
+}
+
+async fn cluster_test_state(
+    local_registry: Arc<PvRegistry>,
+    local_storage: Arc<dyn archiver_core::storage::traits::StoragePlugin>,
+    peer_urls: &[&str],
+    reassign_appliance_enabled: bool,
+    etl_chain: Vec<Arc<archiver_core::etl::executor::EtlExecutor>>,
+) -> AppState {
     let (channel_mgr, _rx) = common::manager(local_registry.clone(), Vec::new(), None).await;
     let channel_mgr = Arc::new(channel_mgr);
 
@@ -131,7 +149,7 @@ async fn build_cluster_test_app_with_peers(
 
     let repo = Arc::new(RegistryRepository::new(local_registry));
     let archiver = Arc::new(ChannelArchiverControl::new(channel_mgr));
-    let state = AppState {
+    AppState {
         storage: local_storage,
         pv_query: repo.clone(),
         pv_cmd: repo,
@@ -148,8 +166,7 @@ async fn build_cluster_test_app_with_peers(
         failover: None,
         etl_chain,
         reassign_appliance_enabled,
-    };
-    build_router(state, &SecurityConfig::default())
+    }
 }
 
 fn get_request(uri: &str) -> Request<Body> {
@@ -2835,17 +2852,22 @@ fn register_scalar(reg: &PvRegistry, pv: &str) {
 }
 
 /// A change written while its PV is reassigned waits for the reassign,
-/// and is then answered by what is here: an alias added by addAlias,
-/// putPVTypeInfo or importConfig is not left here naming a PV gone to the
-/// peer, where no removeAlias sent to the PV's owner reaches it; an alias
-/// of it is not pointed elsewhere for the peer to hold it too; and the PV
-/// itself is not written back here.
+/// and is then answered by what is here and at the peer: an alias added
+/// by addAlias, putPVTypeInfo or importConfig is not left here naming a
+/// PV gone to the peer, where no removeAlias sent to the PV's owner
+/// reaches it; an alias of it is not pointed elsewhere for the peer to
+/// hold it too; and the PV's name is not written back here, by
+/// putPVTypeInfo, importConfig, renamePV or addAlias.
 #[tokio::test]
 async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     let mut peer = start_held_reassign_peer("MOVE:X", true).await;
     let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
     register_scalar(&local_reg, "MOVE:X");
     register_scalar(&local_reg, "MOVE:Y");
+    register_scalar(&local_reg, "MOVE:P");
+    local_reg
+        .set_status("MOVE:P", archiver_core::registry::PvStatus::Paused)
+        .unwrap();
     local_reg.add_alias("MOVE:AL0", "MOVE:X").unwrap();
     let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer.url, true).await;
 
@@ -2868,7 +2890,7 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
         "/mgmt/bpl/putPVTypeInfo?pv=MOVE:X&override=true",
         serde_json::json!({"archiveFields": ["HIHI"]}),
     )));
-    let imported = tokio::spawn(app.oneshot(post_json_request(
+    let imported = tokio::spawn(app.clone().oneshot(post_json_request(
         "/mgmt/bpl/importConfig",
         serde_json::json!([{
             "pvName": "MOVE:AL3",
@@ -2878,8 +2900,21 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
             "elementCount": 1,
             "status": "alias",
             "aliasFor": "MOVE:X",
+        }, {
+            "pvName": "MOVE:X",
+            "DBRType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": "Paused",
         }]),
     )));
+    let renamed = tokio::spawn(
+        app.clone()
+            .oneshot(get_request("/mgmt/bpl/renamePV?pv=MOVE:P&newname=MOVE:X")),
+    );
+    let named =
+        tokio::spawn(app.oneshot(get_request("/mgmt/bpl/addAlias?pv=MOVE:Y&aliasname=MOVE:X")));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     peer.release.notify_one();
 
@@ -2902,16 +2937,27 @@ async fn test_an_alias_added_during_a_reassign_is_not_left_behind() {
     let resp = imported.await.unwrap().unwrap();
     let json = body_to_json(resp.into_body()).await;
     assert_eq!(json["imported"], 0, "{json}");
+    assert!(
+        json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("MOVE:X is already archived")),
+        "{json}"
+    );
+    let resp = renamed.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = named.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
     for name in ["MOVE:AL", "MOVE:AL0", "MOVE:AL2", "MOVE:AL3", "MOVE:X"] {
         assert!(local_reg.get_pv(name).unwrap().is_none(), "{name}");
     }
 }
 
-/// An import decides whether its name is taken once it holds the PVs it
-/// names: an alias added meanwhile under that name is not pointed at the
-/// import's PV.
+/// An alias of a name an import holds waits for the import, and is then
+/// refused, not written over or over it.
 #[tokio::test]
-async fn test_an_import_does_not_point_elsewhere_an_alias_added_while_it_waited() {
+async fn test_an_alias_of_a_name_an_import_holds_waits_for_it() {
     let mut peer = start_held_reassign_peer("MOVE:X", false).await;
     let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
     register_scalar(&local_reg, "MOVE:X");
@@ -2935,29 +2981,28 @@ async fn test_an_import_does_not_point_elsewhere_an_alias_added_while_it_waited(
         }]),
     )));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let resp = app
-        .oneshot(get_request(
-            "/mgmt/bpl/addAlias?pv=MOVE:Y&aliasname=MOVE:AL",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let named = tokio::spawn(app.oneshot(get_request(
+        "/mgmt/bpl/addAlias?pv=MOVE:Y&aliasname=MOVE:AL",
+    )));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!named.is_finished());
     peer.release.notify_one();
 
     let resp = reassign.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     let resp = imported.await.unwrap().unwrap();
     let json = body_to_json(resp.into_body()).await;
-    assert_eq!(json["imported"], 0, "{json}");
+    assert_eq!(json["imported"], 1, "{json}");
+    let resp = named.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let alias = local_reg.get_pv("MOVE:AL").unwrap().unwrap();
-    assert_eq!(alias.alias_for.as_deref(), Some("MOVE:Y"));
+    assert_eq!(alias.alias_for.as_deref(), Some("MOVE:X"));
 }
 
-/// A new type info is written only where its name is still free: an
-/// alias added under the name while it asked the peers is not written
-/// over.
+/// An alias of a name a new type info holds waits while the type info
+/// asks the peers, and is then refused, not written over or over it.
 #[tokio::test]
-async fn test_a_new_type_info_does_not_write_over_an_alias_added_meanwhile() {
+async fn test_an_alias_of_a_name_a_type_info_holds_waits_for_it() {
     type Params = axum::extract::Query<std::collections::HashMap<String, String>>;
     let (asked_tx, mut asked) = tokio::sync::mpsc::channel::<()>(1);
     let release = Arc::new(tokio::sync::Notify::new());
@@ -2996,19 +3041,80 @@ async fn test_a_new_type_info_does_not_write_over_an_alias_added_meanwhile() {
         serde_json::json!({"DBRType": 6, "aliasFor": "RACE:X"}),
     )));
     asked.recv().await.unwrap();
-    let resp = app
-        .oneshot(get_request(
-            "/mgmt/bpl/addAlias?pv=RACE:Y&aliasname=RACE:AL",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let named = tokio::spawn(app.oneshot(get_request(
+        "/mgmt/bpl/addAlias?pv=RACE:Y&aliasname=RACE:AL",
+    )));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!named.is_finished());
     release.notify_one();
 
     let resp = typed.await.unwrap().unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = named.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let alias = local_reg.get_pv("RACE:AL").unwrap().unwrap();
-    assert_eq!(alias.alias_for.as_deref(), Some("RACE:Y"));
+    assert_eq!(alias.alias_for.as_deref(), Some("RACE:X"));
+}
+
+/// appendAndAliasPV asks the peers about its alias name again once it
+/// holds it, its PV started: a name a peer took meanwhile is refused and
+/// the PV rolled back.
+#[tokio::test]
+async fn test_append_and_alias_pv_asks_about_its_alias_under_its_hold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Params = axum::extract::Query<std::collections::HashMap<String, String>>;
+    let asks = Arc::new(AtomicUsize::new(0));
+    let status = {
+        let asks = asks.clone();
+        move |pv: &str| {
+            let taken = pv == "APP:AL" && asks.fetch_add(1, Ordering::SeqCst) > 0;
+            let status = match taken {
+                true => "Being archived",
+                false => "Not being archived",
+            };
+            serde_json::json!({"pvName": pv, "status": status})
+        }
+    };
+    let (status_get, status_post) = (status.clone(), status);
+    let peer = axum::Router::new().route(
+        "/mgmt/bpl/getPVStatus",
+        axum::routing::get(move |q: Params| async move { axum::Json(status_get(&q["pv"])) }).post(
+            move |axum::Json(names): axum::Json<Vec<String>>| async move {
+                axum::Json(names.iter().map(|pv| status_post(pv)).collect::<Vec<_>>())
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    // What the engine's archive_pv leaves in the registry.
+    register_scalar(&local_reg, "APP:PV");
+    let engine = Arc::new(archiver_api::services::fakes::FakeArchiverControl::new());
+    let mut state = cluster_test_state(
+        local_reg.clone(),
+        local_storage,
+        &[&peer_url],
+        false,
+        Vec::new(),
+    )
+    .await;
+    state.archiver_query = engine.clone();
+    state.archiver_cmd = engine;
+    let app = build_router(state, &SecurityConfig::default());
+
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/appendAndAliasPV?pv=APP:PV&aliasname=APP:AL",
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = body_to_string(resp.into_body()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("APP:AL is already archived"), "{text}");
+    assert_eq!(asks.load(Ordering::SeqCst), 2);
+    assert!(local_reg.get_pv("APP:AL").unwrap().is_none());
 }
 
 /// An alias removed while its PV is reassigned is removed where the

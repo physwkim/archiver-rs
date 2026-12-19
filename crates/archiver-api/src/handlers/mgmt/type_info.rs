@@ -548,16 +548,9 @@ pub async fn rename_pv(
         ))
         .into_response();
     }
-    let claimed = async {
-        let names = super::pv_control::claims(&state, &q.newname, None, &source.archive_fields)?;
-        super::pv_control::refuse_any_claimed_elsewhere(&state, names).await
-    };
-    if let Err(e) = claimed.await {
-        return e.into_response();
-    }
-    // Both names are held from the checks on: a resume of the source, or
-    // an archive of the destination, waits until the copy and both rows
-    // are done.
+    // Both names are held from the checks on, the peers' included: a
+    // resume of the source, or an archive or reassign of the destination,
+    // waits until the copy and both rows are done.
     let (st, from, to) = (state.clone(), q.pv.clone(), q.newname.clone());
     let copied = state
         .with_pvs_held(&[&q.pv, &q.newname], move |held| async move {
@@ -582,6 +575,8 @@ pub async fn rename_pv(
                     "destination '{to}' already exists"
                 )));
             }
+            let names = super::pv_control::claims(&st, &to, None, &source.archive_fields)?;
+            super::pv_control::refuse_any_claimed_elsewhere(&st, names).await?;
             for pv in [&from, &to] {
                 super::refuse_unfinished_moves(&st, &held, pv).await?;
             }

@@ -52,6 +52,18 @@ pub async fn import_config(
         .map_err(|e| ApiError::BadRequest(format!("Invalid JSON: {e}")))?;
     let total = records.len();
 
+    // Every record's name and alias target is held from the peers'
+    // answers to the writes, so that none moves to a peer meanwhile.
+    let names: Vec<&str> = records
+        .iter()
+        .flat_map(|r| std::iter::once(r.pv_name.as_str()).chain(r.alias_for.as_deref()))
+        .collect();
+    let held = state
+        .archiver_cmd
+        .hold_pvs(&names)
+        .await
+        .map_err(ApiError::internal)?;
+
     // A record another appliance holds is not taken here, as Java's
     // ImportConfigForAppliance refuses it (l.52-63), nor one a silent
     // peer might hold, nor one whose archived field gives this appliance
@@ -90,6 +102,7 @@ pub async fn import_config(
     let result = crate::usecases::import_config::import_config(
         state.pv_cmd.as_ref(),
         state.archiver_cmd.as_ref(),
+        &held,
         &records,
     )
     .await?;

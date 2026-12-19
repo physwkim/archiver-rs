@@ -37,6 +37,22 @@ pub(super) async fn refuse_claimed_elsewhere(state: &AppState, pv: &str) -> Resu
     claim_refused(pv, cluster.remote_pv_status_detailed(pv).await).map_err(ApiError::Conflict)
 }
 
+/// Refuse a new alias `alias` of `pv` while a peer holds a name it would
+/// have this appliance answer for, or one that might did not answer.
+/// Asked holding both, so that neither moves to a peer meanwhile.
+pub(super) async fn refuse_alias_claimed_elsewhere(
+    state: &AppState,
+    alias: &str,
+    pv: &str,
+) -> Result<(), ApiError> {
+    // Java refuses an alias name any appliance has a PV of.
+    if state.pv_query.get_pv(alias).ok().flatten().is_some() {
+        return Ok(());
+    }
+    let names = claims(state, alias, Some(pv), &[])?;
+    refuse_any_claimed_elsewhere(state, names).await
+}
+
 /// The names a row `pv` has this appliance answer for, as getPVStatus
 /// finds them (`requested_here`): its own and `NAME.FIELD` for each field
 /// archived under it, with, for a PV, each of its aliases, and for an

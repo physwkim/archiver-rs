@@ -111,9 +111,16 @@ pub async fn append_and_alias_pv(
     }
     // Not while the PV is reassigned or deleted, and rolled back under the
     // same hold, before another alias of it is added.
-    let held = state.archiver_cmd.hold_pvs(&[pv_norm]).await;
+    let held = state.archiver_cmd.hold_pvs(&[pv_norm, &q.aliasname]).await;
     let added = match &held {
-        Ok(_) => state.pv_cmd.add_alias(&q.aliasname, pv_norm),
+        Ok(_) => {
+            match super::pv_control::refuse_alias_claimed_elsewhere(&state, &q.aliasname, pv_norm)
+                .await
+            {
+                Ok(()) => state.pv_cmd.add_alias(&q.aliasname, pv_norm),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        }
         Err(e) => Err(anyhow::anyhow!("{e:#}")),
     };
     if let Err(e) = added {

@@ -45,24 +45,15 @@ pub async fn add_alias(
     if let Some(resp) = to_owner(&state, &headers, "addAlias", &params).await {
         return Ok(resp);
     }
-    // Java refuses an alias name any appliance has a PV of.
-    if state
-        .pv_query
-        .get_pv(&params.aliasname)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        let names = super::pv_control::claims(&state, &params.aliasname, Some(&params.pv), &[])?;
-        super::pv_control::refuse_any_claimed_elsewhere(&state, names).await?;
-    }
     // Not while the PV is reassigned or deleted, which would leave the
     // alias here and the PV nowhere or on the peer.
     let _held = state
         .archiver_cmd
-        .hold_pvs(&[&params.pv])
+        .hold_pvs(&[&params.pv, &params.aliasname])
         .await
         .map_err(ApiError::internal)?;
+    super::pv_control::refuse_alias_claimed_elsewhere(&state, &params.aliasname, &params.pv)
+        .await?;
     state
         .pv_cmd
         .add_alias(&params.aliasname, &params.pv)
