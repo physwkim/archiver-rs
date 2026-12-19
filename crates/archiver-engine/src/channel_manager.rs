@@ -1850,12 +1850,15 @@ impl ChannelManager {
                     }
                     mgr.wait_answering(pv, protocol).await;
                 };
+                // An abort answered done ends the request, a shutdown
+                // under way or not.
                 tokio::select! {
-                    _ = mgr.closing.cancelled() => return,
+                    biased;
                     _ = pending.aborted.cancelled() => {
                         info!(pv, "Archive request aborted");
                         break;
                     }
+                    _ = mgr.closing.cancelled() => return,
                     _ = &mut give_up => {
                         warn!(
                             pv,
@@ -1871,16 +1874,16 @@ impl ChannelManager {
                     .await
                 {
                     Ok(()) => break,
+                    Err(_) if pending.aborted.is_cancelled() => {
+                        info!(pv, "Archive request aborted");
+                        break;
+                    }
                     Err(e) if mgr.closing.is_cancelled() => {
                         info!(pv, "Archive request kept for the next start: {e:#}");
                         return;
                     }
                     Err(e) if e.is::<AlreadyArchiving>() => {
                         info!(pv, "Archive request ended: the PV was registered meanwhile");
-                        break;
-                    }
-                    Err(_) if pending.aborted.is_cancelled() => {
-                        info!(pv, "Archive request aborted");
                         break;
                     }
                     Err(e) if e.is::<NotConnected>() => debug!(pv, "{e:#}; retrying"),

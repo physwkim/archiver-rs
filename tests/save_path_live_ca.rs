@@ -1581,6 +1581,111 @@ async fn a_request_whose_pv_is_not_up_is_kept_until_aborted() {
     s.finish().await;
 }
 
+/// A kept request aborted while the manager shuts down is not kept for
+/// the next start: the abort was answered done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_request_aborted_during_a_shutdown_is_forgotten() {
+    const PV: &str = "SMOKE:CA:ABORTEDSHUTDOWN";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    server
+        .database()
+        .add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+
+    // The attempt waits on the PV's op lock until the shutdown began.
+    let held = mgr.hold_ops(&[PV]).await.unwrap();
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let shutdown = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mgr.abort_pending_archive(PV));
+    tokio::time::timeout(Duration::from_secs(30), shutdown)
+        .await
+        .expect("shutdown ends")
+        .unwrap();
+    drop(held);
+
+    assert!(registry.get_pv(PV).unwrap().is_none(), "row left");
+    assert!(
+        registry.archive_requests().unwrap().is_empty(),
+        "the aborted request is kept for the next start"
+    );
+    server_task.abort();
+}
+
+/// Kept requests aborted as the manager shuts down, while they wait for
+/// their PVs, are not kept for the next start, whichever the waiting
+/// request sees first.
+#[tokio::test(flavor = "current_thread")]
+async fn kept_requests_aborted_as_a_shutdown_begins_are_forgotten() {
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let pvs: Vec<String> = (0..8).map(|i| format!("SMOKE:CA:UNSERVED{i}")).collect();
+    for pv in &pvs {
+        registry
+            .put_archive_request(
+                pv,
+                &RequestedSampling::Explicit(SampleMode::Monitor),
+                Protocol::Ca.into(),
+            )
+            .unwrap();
+    }
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), pvs.len());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // On this one thread no request runs between the aborts and the
+    // shutdown's start: each sees both at once.
+    for pv in &pvs {
+        assert!(mgr.abort_pending_archive(pv));
+    }
+    tokio::time::timeout(Duration::from_secs(30), mgr.shutdown())
+        .await
+        .expect("shutdown ends");
+
+    let kept: Vec<String> = registry
+        .archive_requests()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.pv_name)
+        .collect();
+    assert!(kept.is_empty(), "aborted requests kept: {kept:?}");
+    server_task.abort();
+}
+
 /// A kept request whose attempt registered its PV as the manager shut
 /// down is still kept for the next start, and leaves no row: the start
 /// it could not make gives the request back.
