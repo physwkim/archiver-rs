@@ -1,5 +1,76 @@
 # Changelog
 
+## v0.6.0 — 2026-12-19
+
+Correctness release from a by-area review of the engine, storage,
+retrieval and management code, each finding fixed at its cause in its
+own commit; where the two differed, behaviour now follows the Java
+Archiver Appliance. `archiver-core`'s and `archiver-api`'s public APIs
+change (`PvRegistry::import_pv`, the `services::traits` command traits),
+hence the minor bump.
+
+### Upgrade notes
+
+- A config file with an unknown or misplaced key no longer loads; such
+  keys were ignored without a word (the README's example put `api_keys`
+  under `[engine]`, which left key checks off).
+- Storage keys follow Java's `ConvertPVNameToKey` (`:` and `-` become
+  `/`). Startup moves partitions written under the old key by rename
+  before the engine starts, and refuses to start while two PVs share a
+  key.
+- `StorageConfig::registry_path` places the PV registry; the default is
+  where it was.
+
+### Changed
+
+- getData answers 404 for a PV no appliance archives or stores (a
+  retired PV's stored data stays readable, as Java's
+  `SearchStoreForRetiredPvs`), 502 while the PV's peer is silent and 500
+  on a registry read error; `timeranges` replaces the window.
+- A management change answers 409 when a peer did not answer, when a
+  peer holds the name, or when its PV moved, was deleted or became an
+  alias while the change waited for it. A request proxied to an
+  appliance that no longer holds the PV gets 421, and the sender asks
+  the new owner once.
+- archivePV reads Java's `samplingmethod` and `samplingperiod`, refuses
+  an unknown method, and keeps a request whose PV does not connect,
+  retrying it every 10 s until it connects, is aborted or 24 h pass,
+  across restarts.
+- deletePV deletes only a paused PV, as Java's DeletePV.
+- CA monitors subscribe with `DBE_LOG | DBE_ALARM`, so the IOC's ADEL
+  applies.
+- importConfig holds and writes 100 records at a time.
+
+### Added
+
+- `getPVsByDroppedEvents*`, `getPVsByWriteErrors`,
+  `getStorageMetricsForAppliance` and `getETLFailures`.
+
+### Fixed
+
+- Engine: missed scan periods are skipped, not burst; scanned samples
+  carry the IOC's time, severity and status; a lost CA circuit is a
+  disconnect; pause, resume, delete, rename, retype, reassign and field
+  changes each run whole under the PV's lock. A kept archive request
+  ends only archived, registered elsewhere, aborted or given up, and an
+  abort answered ok is never undone by a shutdown.
+- Shutdown: SIGTERM, and Ctrl-C from startup on, drain the write pool
+  and commit before exit, also when serving fails.
+- Retrieval: raw, JSON and CSV answers send every sample, with the one
+  before `from`; post-processors (`optimized_N`, the summaries,
+  `nCount`) parse and bin as Java does; getDataAtTime answers the value
+  at or before the time; PVA reads a PV another appliance archives
+  from its owner.
+- Storage and ETL: converted and migrated partitions are synced around
+  their renames; ETL moves by partition time, locks one PV's files
+  rather than the chain, fails a PV whose files it cannot read and
+  finishes a paused PV's begun move; a PV's ETL sidecars are deleted
+  with its data.
+- Cluster: reassignAppliance hands a PV over with every sample in time
+  order, all or none, and its aliases, and resumes it here only after
+  the peer refused it; alias, type-info and import writes ask the peers
+  under the PV's hold, so no name is archived on two appliances.
+
 ## v0.5.2 — 2026-12-17
 
 Builds against `epics-rs` 0.38.2 (from 0.38.1), a patch release with no API

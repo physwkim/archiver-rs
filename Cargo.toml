@@ -9,7 +9,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -87,10 +87,10 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 # Internal crates
-archiver-proto = { path = "crates/archiver-proto", version = "0.5.2" }
-archiver-core = { path = "crates/archiver-core", version = "0.5.2" }
-archiver-engine = { path = "crates/archiver-engine", version = "0.5.2" }
-archiver-api = { path = "crates/archiver-api", version = "0.5.2" }
+archiver-proto = { path = "crates/archiver-proto", version = "0.6.0" }
+archiver-core = { path = "crates/archiver-core", version = "0.6.0" }
+archiver-engine = { path = "crates/archiver-engine", version = "0.6.0" }
+archiver-api = { path = "crates/archiver-api", version = "0.6.0" }
 
 [package]
 name = "epics-archiver"
@@ -100,7 +100,7 @@ name = "epics-archiver"
 # the four library crates aligned (the epics-rs 0.20.4 → 0.28.1 bump
 # touches every crate); future binary-only patch releases may diverge
 # again.
-version = "0.5.2"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

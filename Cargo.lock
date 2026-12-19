@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "archiver-api"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "archiver-core",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "archiver-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "archiver-proto",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "archiver-engine"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "archiver-core",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "archiver-proto"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -814,7 +814,7 @@ checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
 
 [[package]]
 name = "epics-archiver"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "archiver-api",
