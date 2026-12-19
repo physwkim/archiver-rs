@@ -236,18 +236,20 @@ pub async fn put_pv_type_info(
         )));
     }
 
-    // An alias is written while the PVs it names, before and after, are
-    // neither reassigned nor deleted, which read and remove a PV's aliases.
+    // Written holding the PV and the PVs an alias of it names, before and
+    // after, and decided from what is read under that hold: a reassign or
+    // delete, which reads and removes a PV and its aliases, runs wholly
+    // before or after it.
     let row = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;
     let before = row.and_then(|r| r.alias_for);
-    let targets: Vec<&str> = before
-        .iter()
+    let names: Vec<&str> = std::iter::once(&q.pv)
+        .chain(&before)
         .chain(&parsed.alias_for)
         .map(String::as_str)
         .collect();
-    let _targets_held = state
+    let _held = state
         .archiver_cmd
-        .hold_pvs(&targets)
+        .hold_pvs(&names)
         .await
         .map_err(ApiError::internal)?;
     let existing = state.pv_query.get_pv(&q.pv).map_err(ApiError::internal)?;

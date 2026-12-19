@@ -22,6 +22,18 @@ pub async fn import_config(
     // An alias is taken after the PVs, one of which may be its target.
     let (pvs, aliases): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.alias_for.is_none());
     for r in pvs.into_iter().chain(aliases) {
+        // A record is written holding its name and an alias's PV, and
+        // whether the name is taken is read under that hold.
+        let names: Vec<&str> = std::iter::once(r.pv_name.as_str())
+            .chain(r.alias_for.as_deref())
+            .collect();
+        let held = match archiver_cmd.hold_pvs(&names).await {
+            Ok(held) => held,
+            Err(e) => {
+                errors.push(format!("{}: {e}", r.pv_name));
+                continue;
+            }
+        };
         if pv_query
             .get_pv(&r.pv_name)
             .map_err(ApiError::internal)?
@@ -60,18 +72,6 @@ pub async fn import_config(
         // once its channel has started. An alias is never started.
         let start = status == PvStatus::Active && r.alias_for.is_none();
 
-        // An alias is written while its PV is neither reassigned nor
-        // deleted.
-        let _target_held = match r.alias_for.as_deref() {
-            Some(target) => match archiver_cmd.hold_pvs(&[target]).await {
-                Ok(held) => Some(held),
-                Err(e) => {
-                    errors.push(format!("{}: {e}", r.pv_name));
-                    continue;
-                }
-            },
-            None => None,
-        };
         if let Err(e) = pv_cmd.import_pv(
             &r.pv_name,
             dbr_type,
@@ -90,7 +90,7 @@ pub async fn import_config(
             errors.push(format!("{}: {e}", r.pv_name));
             continue;
         }
-        if start && let Err(e) = archiver_cmd.resume_pv(&r.pv_name).await {
+        if start && let Err(e) = archiver_cmd.resume_held_pv(&held, &r.pv_name).await {
             tracing::warn!(pv = r.pv_name, "Import could not start archiving: {e}");
             errors.push(format!(
                 "{}: imported paused, failed to start archiving: {e}",
