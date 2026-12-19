@@ -15,14 +15,12 @@ pub async fn import_config(
     pv_cmd: &dyn PvCommandRepository,
     archiver_cmd: &dyn ArchiverCommand,
     held: &PvOpsHeld,
-    records: &[ExportRecord],
+    records: &[&ExportRecord],
 ) -> Result<ImportResult, ApiError> {
     let mut imported = 0u64;
     let mut errors = Vec::new();
 
-    // An alias is taken after the PVs, one of which may be its target.
-    let (pvs, aliases): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.alias_for.is_none());
-    for r in pvs.into_iter().chain(aliases) {
+    for r in records {
         let Some(dbr_type) = archiver_core::types::ArchDbType::from_i32(r.dbr_type) else {
             errors.push(format!("{}: unknown DBRType {}", r.pv_name, r.dbr_type));
             continue;

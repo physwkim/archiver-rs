@@ -2908,7 +2908,7 @@ async fn test_a_change_sent_during_a_reassign_waits_for_it() {
             "samplingMethod": "Monitor",
             "samplingPeriod": 0.0,
             "elementCount": 1,
-            "status": "Paused",
+            "status": "paused",
         }]),
     )));
     let renamed = tokio::spawn(
@@ -3136,6 +3136,62 @@ async fn test_append_and_alias_pv_asks_about_its_alias_under_its_hold() {
     assert!(text.contains("APP:AL is already archived"), "{text}");
     assert_eq!(asks.load(Ordering::SeqCst), 2);
     assert!(local_reg.get_pv("APP:AL").unwrap().is_none());
+}
+
+/// An import holds its records a hundred at a time: one whose later
+/// records wait on a reassign does not keep the PVs it already wrote
+/// from their other changes meanwhile.
+#[tokio::test]
+async fn test_a_long_import_does_not_hold_what_it_already_wrote() {
+    let mut peer = start_held_reassign_peer("MOVE:X", true).await;
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    register_scalar(&local_reg, "MOVE:X");
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer.url, true).await;
+
+    let reassign = tokio::spawn(app.clone().oneshot(get_request(
+        "/mgmt/bpl/reassignAppliance?pv=MOVE:X&appliance=peer0",
+    )));
+    peer.arrived.recv().await.unwrap();
+    let record = |pv: &str| {
+        serde_json::json!({
+            "pvName": pv,
+            "DBRType": 6,
+            "samplingMethod": "Monitor",
+            "samplingPeriod": 0.0,
+            "elementCount": 1,
+            "status": "paused",
+        })
+    };
+    let records: Vec<_> = (0..100)
+        .map(|i| record(&format!("LONG:{i:03}")))
+        .chain([record("MOVE:X")])
+        .collect();
+    let imported = tokio::spawn(app.clone().oneshot(post_json_request(
+        "/mgmt/bpl/importConfig",
+        serde_json::Value::Array(records),
+    )));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while local_reg.get_pv("LONG:099").unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first records were not written"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let paused = app.oneshot(get_request("/mgmt/bpl/pauseArchivingPV?pv=LONG:000"));
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), paused)
+        .await
+        .expect("the pause waited for the rest of the import")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    peer.release.notify_one();
+
+    let resp = reassign.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = imported.await.unwrap().unwrap();
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(json["imported"], 100, "{json}");
+    assert!(local_reg.get_pv("MOVE:X").unwrap().is_none());
 }
 
 /// An alias removed while its PV is reassigned is removed where the
