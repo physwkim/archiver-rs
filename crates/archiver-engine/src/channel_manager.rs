@@ -1265,6 +1265,17 @@ impl PendingArchive {
             .map_err(|_| anyhow::anyhow!("archive request for {pv_name} aborted"))
     }
 
+    /// Back before [`Self::commit`], for an attempt that passed it and
+    /// failed: the request is tried again, and an abort can stop it.
+    fn reopen(&self) {
+        let _ = self.phase.compare_exchange(
+            PENDING_COMMITTED,
+            PENDING_CONNECTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     /// Whether this call ended the request.
     fn abort(&self) -> bool {
         let ended = self
@@ -1802,10 +1813,14 @@ impl ChannelManager {
         }
         let protocol = protocol.protocol();
 
-        match protocol {
+        let attempt = match protocol {
             Protocol::Ca => self.archive_pv_inner(pv_name, requested, pending).await,
             Protocol::Pva => self.archive_pv_inner_pva(pv_name, requested, pending).await,
+        };
+        if attempt.is_err() {
+            pending.reopen();
         }
+        attempt
     }
 
     /// Try a kept archive request each time its PV answers until it is
@@ -1864,11 +1879,14 @@ impl ChannelManager {
                         info!(pv, "Archive request ended: the PV was registered meanwhile");
                         break;
                     }
-                    Err(e) if e.is::<NotConnected>() => debug!(pv, "{e:#}; retrying"),
-                    Err(e) => {
-                        warn!(pv, "Archive request ended: {e:#}");
+                    Err(_) if pending.aborted.is_cancelled() => {
+                        info!(pv, "Archive request aborted");
                         break;
                     }
+                    Err(e) if e.is::<NotConnected>() => debug!(pv, "{e:#}; retrying"),
+                    // Java's workflow logs a step that failed and tries it
+                    // again at its next tick, until it is given up.
+                    Err(e) => warn!(pv, "{e:#}; retrying"),
                 }
             }
             if let Err(e) = mgr.registry.remove_archive_request(pv) {

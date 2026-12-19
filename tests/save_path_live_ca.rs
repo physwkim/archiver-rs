@@ -1959,6 +1959,136 @@ async fn a_request_after_a_row_came_and_went_is_taken() {
     server_task.abort();
 }
 
+/// A kept request whose try fails on the registry is tried again, not
+/// ended: it archives its PV once the registry reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_request_outlives_a_registry_error() {
+    const PV: &str = "SMOKE:CA:UNREADABLE";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.db");
+    let registry = Arc::new(PvRegistry::open(&path).unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+
+    let rename = |from: &str, to: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("pv_info", "pv_info_away");
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let kept = registry.archive_requests().unwrap();
+        assert_eq!(kept.len(), 1, "the request ended on a registry error");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rename("pv_info_away", "pv_info");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while registry.get_pv(PV).unwrap().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the kept request was not tried again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        registry.get_pv(PV).unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    assert!(registry.archive_requests().unwrap().is_empty());
+    mgr.shutdown().await;
+    server_task.abort();
+}
+
+/// A kept request whose try connected and then could not register its
+/// PV is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_request_whose_registration_failed_is_tried_again() {
+    const PV: &str = "SMOKE:CA:UNWRITABLE";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.db");
+    let registry = Arc::new(PvRegistry::open(&path).unwrap());
+    registry
+        .put_archive_request(
+            PV,
+            &RequestedSampling::Explicit(SampleMode::Monitor),
+            Protocol::Ca.into(),
+        )
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+
+    let sql = |batch: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(batch)
+            .unwrap();
+    };
+    sql("CREATE TRIGGER refused BEFORE INSERT ON pv_info
+         BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let kept = registry.archive_requests().unwrap();
+        assert_eq!(kept.len(), 1, "the request ended on a failed registration");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sql("DROP TRIGGER refused");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while registry.get_pv(PV).unwrap().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the kept request was not tried again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        registry.get_pv(PV).unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    mgr.shutdown().await;
+    server_task.abort();
+}
+
 /// A request kept by an earlier run resumes, and archives its PV soon
 /// after an IOC serves it, not at a later retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
