@@ -820,9 +820,11 @@ pub async fn receive_pv_migration(
                     "'{pv}' has data stored on this appliance"
                 )));
             }
-            st.pv_cmd
+            let written = st
+                .pv_cmd
                 .import_pv(
                     &pv,
+                    archiver_core::registry::ImportOver::Nothing,
                     dbr_type,
                     &sample_mode,
                     element_count,
@@ -836,6 +838,11 @@ pub async fn receive_pv_migration(
                     protocol,
                 )
                 .map_err(ApiError::internal)?;
+            if !written {
+                return Err(ApiError::Conflict(format!(
+                    "'{pv}' already exists on this appliance"
+                )));
+            }
 
             let stored = async {
                 let since = st.storage.loss_epoch(&pv);

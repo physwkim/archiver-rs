@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use archiver_core::registry::{PvRecord, PvStatus, SampleMode};
+use archiver_core::registry::{ImportOver, PvRecord, PvStatus, SampleMode};
 use archiver_core::types::ArchDbType;
 
 use crate::services::traits::{PvCommandRepository, PvQueryRepository};
@@ -272,6 +272,7 @@ impl PvCommandRepository for InMemoryPvRepository {
     fn import_pv(
         &self,
         pv: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
@@ -283,7 +284,7 @@ impl PvCommandRepository for InMemoryPvRepository {
         archive_fields: &[String],
         policy_name: Option<&str>,
         protocol: archiver_core::registry::Protocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let created = created_at
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc))
@@ -297,6 +298,9 @@ impl PvCommandRepository for InMemoryPvRepository {
             && !pvs.get(target).is_some_and(|r| r.alias_for.is_none())
         {
             anyhow::bail!("alias target '{target}' is not a PV here");
+        }
+        if pvs.contains_key(pv) != (over == ImportOver::Row) {
+            return Ok(false);
         }
         let (last_timestamp, stored_status) = match pvs.get(pv) {
             Some(stored) if stored.alias_for.is_some() != alias_for.is_some() => {
@@ -327,7 +331,7 @@ impl PvCommandRepository for InMemoryPvRepository {
             protocol,
         };
         pvs.insert(pv.to_string(), record);
-        Ok(())
+        Ok(true)
     }
 
     fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool> {
@@ -426,6 +430,7 @@ mod tests {
         let import = |pv: &str, alias_for| {
             repo.import_pv(
                 pv,
+                ImportOver::Nothing,
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
@@ -440,19 +445,20 @@ mod tests {
             )
         };
         assert!(import("PV:Alias", Some("PV:Real")).is_err());
-        import("PV:Real", None).unwrap();
-        import("PV:Alias", Some("PV:Real")).unwrap();
+        assert!(import("PV:Real", None).unwrap());
+        assert!(import("PV:Alias", Some("PV:Real")).unwrap());
         assert!(import("PV:Twice", Some("PV:Alias")).is_err());
     }
 
-    /// An import over a row keeps its committed timestamp and type, as the
-    /// registry's does.
+    /// An import writes only over the row it was told of, and over a row
+    /// keeps its committed timestamp and type, as the registry's does.
     #[test]
     fn an_import_keeps_what_the_registry_keeps() {
         let repo = InMemoryPvRepository::new();
-        let import = |dbr_type| {
+        let import = |over, dbr_type| {
             repo.import_pv(
                 "PV:Imported",
+                over,
                 dbr_type,
                 &SampleMode::Monitor,
                 1,
@@ -466,13 +472,15 @@ mod tests {
                 Protocol::Ca,
             )
         };
-        import(ArchDbType::ScalarDouble).unwrap();
+        assert!(!import(ImportOver::Row, ArchDbType::ScalarDouble).unwrap());
+        assert!(import(ImportOver::Nothing, ArchDbType::ScalarDouble).unwrap());
+        assert!(!import(ImportOver::Nothing, ArchDbType::ScalarDouble).unwrap());
         let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         repo.update_last_timestamp("PV:Imported", ts).unwrap();
 
-        import(ArchDbType::ScalarDouble).unwrap();
+        assert!(import(ImportOver::Row, ArchDbType::ScalarDouble).unwrap());
         let record = repo.get_pv("PV:Imported").unwrap().unwrap();
         assert_eq!(record.last_timestamp, Some(ts));
-        assert!(import(ArchDbType::ScalarInt).is_err());
+        assert!(import(ImportOver::Row, ArchDbType::ScalarInt).is_err());
     }
 }

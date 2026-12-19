@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
-use archiver_core::registry::{Protocol, PvStatus, SampleMode};
+use archiver_core::registry::{ImportOver, Protocol, PvStatus, SampleMode};
 
 use crate::AppState;
 use crate::dto::mgmt::{ClusterParam, PvNameParam, record_to_type_info};
@@ -387,10 +387,15 @@ pub async fn put_pv_type_info(
     super::pv_control::refuse_any_claimed_elsewhere(&state, after.difference(&before).cloned())
         .await?;
 
-    state
+    let over = match exists {
+        true => ImportOver::Row,
+        false => ImportOver::Nothing,
+    };
+    let written = state
         .pv_cmd
         .import_pv(
             &q.pv,
+            over,
             dbr_type,
             &mode,
             element_count,
@@ -406,6 +411,12 @@ pub async fn put_pv_type_info(
             protocol,
         )
         .map_err(ApiError::internal)?;
+    if !written {
+        return Err(ApiError::Conflict(format!(
+            "'{}' changed while this waited; send it again",
+            q.pv
+        )));
+    }
 
     let record = state
         .pv_query
@@ -581,9 +592,11 @@ pub async fn rename_pv(
             // reports (silent PVs, recently added) don't reclassify the
             // renamed PV as brand-new.
             let created_at_str = source.created_at.to_rfc3339();
-            st.pv_cmd
+            let written = st
+                .pv_cmd
                 .import_pv(
                     &to,
+                    ImportOver::Nothing,
                     source.dbr_type,
                     &source.sample_mode,
                     source.element_count,
@@ -597,6 +610,11 @@ pub async fn rename_pv(
                     source.protocol,
                 )
                 .map_err(ApiError::internal)?;
+            if !written {
+                return Err(ApiError::Conflict(format!(
+                    "destination '{to}' already exists"
+                )));
+            }
             // The destination row is written before the data, as Java does
             // (RenamePVAction.java:136-143): storage never writes under a
             // name the registry refused, and a failed copy leaves a paused

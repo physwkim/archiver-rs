@@ -27,6 +27,7 @@ fn register_paused(registry: &PvRegistry, pv: &str) {
     registry
         .import_pv(
             pv,
+            archiver_core::registry::ImportOver::Nothing,
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,

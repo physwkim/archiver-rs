@@ -401,6 +401,14 @@ pub struct PvRegistry {
     conn: Mutex<Connection>,
 }
 
+/// The row [`PvRegistry::import_pv`] writes over: none, for a name no
+/// row has, or the one already under the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOver {
+    Nothing,
+    Row,
+}
+
 impl PvRegistry {
     fn lock_conn(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn
@@ -857,11 +865,13 @@ impl PvRegistry {
     /// Import a PV with all fields in a single SQL operation.
     /// Used during config import to atomically set status, created_at, and metadata.
     /// With no `status`, a row already there keeps its own and a new one
-    /// starts paused.
+    /// starts paused. Writes only over what `over` names, and is false,
+    /// writing nothing, when the name's row is otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn import_pv(
         &self,
         pv_name: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         sample_mode: &SampleMode,
         element_count: i32,
@@ -873,7 +883,7 @@ impl PvRegistry {
         archive_fields: &[String],
         policy_name: Option<&str>,
         protocol: Protocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         if !is_valid_pv_name(pv_name) {
             anyhow::bail!("invalid PV name: {pv_name:?}");
         }
@@ -918,6 +928,11 @@ impl PvRegistry {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // Decided under the lock the write takes: a row made or removed
+        // since the caller looked is neither written over nor made again.
+        if stored.is_some() != (over == ImportOver::Row) {
+            return Ok(false);
+        }
         // A PV's channel keeps running under its name, which an alias row
         // would route elsewhere; only addAlias, removeAlias and deletePV
         // change what a name is.
@@ -989,7 +1004,7 @@ impl PvRegistry {
                 keep_status,
             ],
         )?;
-        end_archive_request(&conn, pv_name).map(drop)
+        end_archive_request(&conn, pv_name).map(|_| true)
     }
 
     /// Set or clear the archive_fields list for a PV.
@@ -1467,6 +1482,7 @@ mod tests {
         let import = |pv: &str, alias_for: Option<&str>| {
             reg.import_pv(
                 pv,
+                ImportOver::Row,
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
@@ -1487,7 +1503,7 @@ mod tests {
             reg.get_pv("OLD:Name").unwrap().unwrap().status,
             PvStatus::Alias
         );
-        import("REAL:PV", None).unwrap();
+        assert!(import("REAL:PV", None).unwrap());
     }
 
     /// A kept archive request reads back as made, keeps the time it was
@@ -1543,21 +1559,24 @@ mod tests {
         assert!(!reg.has_archive_request("REQ:Registered").unwrap());
 
         request("REQ:Imported");
-        reg.import_pv(
-            "REQ:Imported",
-            ArchDbType::ScalarDouble,
-            &monitor,
-            1,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            None,
-            Protocol::Ca,
-        )
-        .unwrap();
+        let imported = reg
+            .import_pv(
+                "REQ:Imported",
+                ImportOver::Nothing,
+                ArchDbType::ScalarDouble,
+                &monitor,
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+            .unwrap();
+        assert!(imported);
         assert!(!reg.has_archive_request("REQ:Imported").unwrap());
 
         request("REQ:Alias");
@@ -1576,6 +1595,7 @@ mod tests {
         let import = |pv: &str, status, alias_for| {
             reg.import_pv(
                 pv,
+                ImportOver::Nothing,
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
@@ -1589,8 +1609,8 @@ mod tests {
                 Protocol::Ca,
             )
         };
-        import("PV:Real", PvStatus::Active, None).unwrap();
-        import("PV:Alias", PvStatus::Active, Some("PV:Real")).unwrap();
+        assert!(import("PV:Real", PvStatus::Active, None).unwrap());
+        assert!(import("PV:Alias", PvStatus::Active, Some("PV:Real")).unwrap());
         assert_eq!(
             reg.get_pv("PV:Alias").unwrap().unwrap().status,
             PvStatus::Alias
@@ -1631,9 +1651,10 @@ mod tests {
         let reg = PvRegistry::in_memory().unwrap();
         let register =
             |pv: &str| reg.register_pv(pv, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1);
-        let import = |pv: &str, alias_for: Option<&str>| {
+        let import = |pv: &str, over, alias_for: Option<&str>| {
             reg.import_pv(
                 pv,
+                over,
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
@@ -1650,13 +1671,13 @@ mod tests {
         register("A:B-C").unwrap();
         for clash in ["A-B:C", "A:B:C", "A-B-C", "A--B-C"] {
             assert!(register(clash).is_err(), "{clash}");
-            assert!(import(clash, None).is_err(), "{clash}");
+            assert!(import(clash, ImportOver::Nothing, None).is_err(), "{clash}");
             assert!(reg.get_pv(clash).unwrap().is_none(), "{clash}");
         }
         register("A:B-C").unwrap();
-        import("A:B-C", None).unwrap();
+        assert!(import("A:B-C", ImportOver::Row, None).unwrap());
         register("AB:C").unwrap();
-        import("A-B-C", Some("A:B-C")).unwrap();
+        assert!(import("A-B-C", ImportOver::Nothing, Some("A:B-C")).unwrap());
     }
 
     #[test]
@@ -1981,31 +2002,37 @@ mod tests {
     #[test]
     fn an_import_without_a_status_keeps_the_rows() {
         let reg = PvRegistry::in_memory().unwrap();
-        let import = |pv: &str, status: Option<PvStatus>| {
-            reg.import_pv(
-                pv,
-                ArchDbType::ScalarDouble,
-                &SampleMode::Monitor,
-                1,
-                status,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                None,
-                Protocol::Ca,
-            )
-            .unwrap();
+        let import = |pv: &str, over, status: Option<PvStatus>| {
+            let written = reg
+                .import_pv(
+                    pv,
+                    over,
+                    ArchDbType::ScalarDouble,
+                    &SampleMode::Monitor,
+                    1,
+                    status,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    Protocol::Ca,
+                )
+                .unwrap();
+            assert!(written);
             reg.get_pv(pv).unwrap().unwrap().status
         };
         reg.register_pv("PV:Kept", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
             .unwrap();
         let registered = reg.get_pv("PV:Kept").unwrap().unwrap().status;
-        assert_eq!(import("PV:Kept", None), registered);
-        assert_eq!(import("PV:New", None), PvStatus::Paused);
+        assert_eq!(import("PV:Kept", ImportOver::Row, None), registered);
         assert_eq!(
-            import("PV:Kept", Some(PvStatus::Inactive)),
+            import("PV:New", ImportOver::Nothing, None),
+            PvStatus::Paused
+        );
+        assert_eq!(
+            import("PV:Kept", ImportOver::Row, Some(PvStatus::Inactive)),
             PvStatus::Inactive
         );
     }
@@ -2018,6 +2045,7 @@ mod tests {
         let fields = vec!["HIHI".to_string(), "LOLO".to_string()];
         reg.import_pv(
             "PV:Aliased",
+            ImportOver::Nothing,
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
@@ -2040,6 +2068,46 @@ mod tests {
         assert_eq!(r.egu.as_deref(), Some("mA"));
     }
 
+    /// An import writes only over the row it was told of: a new row not
+    /// over one made meanwhile, nor a row back where it was removed.
+    #[test]
+    fn import_pv_writes_only_over_the_row_it_expects() {
+        let reg = PvRegistry::in_memory().unwrap();
+        reg.register_pv("PV:Real", ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+            .unwrap();
+        reg.add_alias("PV:Taken", "PV:Real").unwrap();
+        let import = |pv: &str, over| {
+            reg.import_pv(
+                pv,
+                over,
+                ArchDbType::ScalarDouble,
+                &SampleMode::Monitor,
+                1,
+                None,
+                None,
+                Some("7"),
+                None,
+                None,
+                &[],
+                None,
+                Protocol::Ca,
+            )
+            .unwrap()
+        };
+        assert!(!import("PV:Taken", ImportOver::Nothing));
+        let taken = reg.get_pv("PV:Taken").unwrap().unwrap();
+        assert_eq!(taken.alias_for.as_deref(), Some("PV:Real"));
+        assert!(!import("PV:Gone", ImportOver::Row));
+        assert!(reg.get_pv("PV:Gone").unwrap().is_none());
+        assert!(!import("PV:Real", ImportOver::Nothing));
+        assert!(reg.get_pv("PV:Real").unwrap().unwrap().prec.is_none());
+        assert!(import("PV:Real", ImportOver::Row));
+        assert_eq!(
+            reg.get_pv("PV:Real").unwrap().unwrap().prec.as_deref(),
+            Some("7")
+        );
+    }
+
     /// An imported alias names a PV here, not one elsewhere or an alias.
     #[test]
     fn import_pv_refuses_an_alias_of_no_pv_here() {
@@ -2050,6 +2118,7 @@ mod tests {
         let import = |target| {
             reg.import_pv(
                 "PV:New",
+                ImportOver::Nothing,
                 ArchDbType::ScalarDouble,
                 &SampleMode::Monitor,
                 1,
@@ -2066,7 +2135,7 @@ mod tests {
         assert!(import("PV:Elsewhere").is_err());
         assert!(import("PV:Alias").is_err());
         assert!(reg.get_pv("PV:New").unwrap().is_none());
-        import("PV:Real").unwrap();
+        assert!(import("PV:Real").unwrap());
     }
 
     /// An import owns the metadata columns only: the committed
@@ -2087,6 +2156,7 @@ mod tests {
 
         reg.import_pv(
             "PV:Imported",
+            ImportOver::Row,
             ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
@@ -2125,6 +2195,7 @@ mod tests {
         let import = |dbr_type, element_count| {
             reg.import_pv(
                 "PV:Typed",
+                ImportOver::Row,
                 dbr_type,
                 &SampleMode::Monitor,
                 element_count,
@@ -2373,6 +2444,7 @@ mod tests {
         // The import writer applies the same rule.
         reg.import_pv(
             "PV:Imp",
+            ImportOver::Nothing,
             ArchDbType::ScalarInt,
             &SampleMode::Monitor,
             5,

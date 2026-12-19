@@ -88,7 +88,6 @@ pub async fn import_config(
     };
 
     let result = crate::usecases::import_config::import_config(
-        state.pv_query.as_ref(),
         state.pv_cmd.as_ref(),
         state.archiver_cmd.as_ref(),
         &records,

@@ -1205,6 +1205,7 @@ async fn test_a_name_a_peer_claims_gets_no_row_here() {
     local_reg
         .import_pv(
             "HERE:Source",
+            archiver_core::registry::ImportOver::Nothing,
             archiver_core::types::ArchDbType::ScalarDouble,
             &SampleMode::Monitor,
             1,
@@ -2950,6 +2951,64 @@ async fn test_an_import_does_not_point_elsewhere_an_alias_added_while_it_waited(
     assert_eq!(json["imported"], 0, "{json}");
     let alias = local_reg.get_pv("MOVE:AL").unwrap().unwrap();
     assert_eq!(alias.alias_for.as_deref(), Some("MOVE:Y"));
+}
+
+/// A new type info is written only where its name is still free: an
+/// alias added under the name while it asked the peers is not written
+/// over.
+#[tokio::test]
+async fn test_a_new_type_info_does_not_write_over_an_alias_added_meanwhile() {
+    type Params = axum::extract::Query<std::collections::HashMap<String, String>>;
+    let (asked_tx, mut asked) = tokio::sync::mpsc::channel::<()>(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let unknown = |pv: &str| serde_json::json!({"pvName": pv, "status": "Not being archived"});
+    let peer = {
+        let release = release.clone();
+        axum::Router::new().route(
+            "/mgmt/bpl/getPVStatus",
+            axum::routing::get(move |q: Params| async move { axum::Json(unknown(&q["pv"])) }).post(
+                move |axum::Json(names): axum::Json<Vec<String>>| {
+                    let (asked_tx, release) = (asked_tx.clone(), release.clone());
+                    async move {
+                        if names.iter().any(|n| n == "RACE:AL.HIHI") {
+                            asked_tx.send(()).await.unwrap();
+                            release.notified().await;
+                        }
+                        axum::Json(names.iter().map(|pv| unknown(pv)).collect::<Vec<_>>())
+                    }
+                },
+            ),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+    let (local_reg, local_storage, _local_dir) = new_registry_and_storage();
+    register_scalar(&local_reg, "RACE:X");
+    register_scalar(&local_reg, "RACE:Y");
+    local_reg
+        .update_archive_fields("RACE:X", &["HIHI".to_string()])
+        .unwrap();
+    let app = build_cluster_test_app_with(local_reg.clone(), local_storage, &peer_url, true).await;
+
+    let typed = tokio::spawn(app.clone().oneshot(post_json_request(
+        "/mgmt/bpl/putPVTypeInfo?pv=RACE:AL&createnew=true",
+        serde_json::json!({"DBRType": 6, "aliasFor": "RACE:X"}),
+    )));
+    asked.recv().await.unwrap();
+    let resp = app
+        .oneshot(get_request(
+            "/mgmt/bpl/addAlias?pv=RACE:Y&aliasname=RACE:AL",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    release.notify_one();
+
+    let resp = typed.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let alias = local_reg.get_pv("RACE:AL").unwrap().unwrap();
+    assert_eq!(alias.alias_for.as_deref(), Some("RACE:Y"));
 }
 
 /// An alias removed while its PV is reassigned is removed where the

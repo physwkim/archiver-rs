@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use archiver_core::registry::{Protocol, PvRecord, PvRegistry, PvStatus, SampleMode};
+use archiver_core::registry::{ImportOver, Protocol, PvRecord, PvRegistry, PvStatus, SampleMode};
 use archiver_core::types::ArchDbType;
 
 use crate::services::traits::{PvCommandRepository, PvQueryRepository};
@@ -115,6 +115,7 @@ impl PvCommandRepository for RegistryRepository {
     fn import_pv(
         &self,
         pv: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
@@ -126,9 +127,10 @@ impl PvCommandRepository for RegistryRepository {
         archive_fields: &[String],
         policy_name: Option<&str>,
         protocol: Protocol,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.inner.import_pv(
             pv,
+            over,
             dbr_type,
             mode,
             element_count,

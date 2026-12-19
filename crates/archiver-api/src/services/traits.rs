@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 
 use archiver_core::registry::{
-    Archived, Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode,
+    Archived, ImportOver, Protocol, PvRecord, PvStatus, RequestedSampling, SampleMode,
 };
 use archiver_core::types::ArchDbType;
 use archiver_engine::channel_manager::PvOpsHeld;
@@ -61,6 +61,7 @@ pub trait PvCommandRepository: Send + Sync {
     fn import_pv(
         &self,
         pv: &str,
+        over: ImportOver,
         dbr_type: ArchDbType,
         mode: &SampleMode,
         element_count: i32,
@@ -72,7 +73,7 @@ pub trait PvCommandRepository: Send + Sync {
         archive_fields: &[String],
         policy_name: Option<&str>,
         protocol: Protocol,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<bool>;
 
     fn retype_pv(&self, pv: &str, dbr_type: ArchDbType) -> anyhow::Result<bool>;
     fn update_archive_fields(&self, pv: &str, fields: &[String]) -> anyhow::Result<bool>;

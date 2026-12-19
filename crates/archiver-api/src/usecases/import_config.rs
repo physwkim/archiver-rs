@@ -1,8 +1,8 @@
-use archiver_core::registry::PvStatus;
+use archiver_core::registry::{ImportOver, PvStatus};
 
 use crate::dto::mgmt::{ExportRecord, parse_sample_mode};
 use crate::errors::ApiError;
-use crate::services::traits::{ArchiverCommand, PvCommandRepository, PvQueryRepository};
+use crate::services::traits::{ArchiverCommand, PvCommandRepository};
 
 pub struct ImportResult {
     pub imported: u64,
@@ -11,7 +11,6 @@ pub struct ImportResult {
 }
 
 pub async fn import_config(
-    pv_query: &dyn PvQueryRepository,
     pv_cmd: &dyn PvCommandRepository,
     archiver_cmd: &dyn ArchiverCommand,
     records: &[ExportRecord],
@@ -22,8 +21,7 @@ pub async fn import_config(
     // An alias is taken after the PVs, one of which may be its target.
     let (pvs, aliases): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.alias_for.is_none());
     for r in pvs.into_iter().chain(aliases) {
-        // A record is written holding its name and an alias's PV, and
-        // whether the name is taken is read under that hold.
+        // A record is written holding its name and an alias's PV.
         let names: Vec<&str> = std::iter::once(r.pv_name.as_str())
             .chain(r.alias_for.as_deref())
             .collect();
@@ -34,14 +32,6 @@ pub async fn import_config(
                 continue;
             }
         };
-        if pv_query
-            .get_pv(&r.pv_name)
-            .map_err(ApiError::internal)?
-            .is_some()
-        {
-            errors.push(format!("{}: already being archived", r.pv_name));
-            continue;
-        }
         let Some(dbr_type) = archiver_core::types::ArchDbType::from_i32(r.dbr_type) else {
             errors.push(format!("{}: unknown DBRType {}", r.pv_name, r.dbr_type));
             continue;
@@ -72,8 +62,9 @@ pub async fn import_config(
         // once its channel has started. An alias is never started.
         let start = status == PvStatus::Active && r.alias_for.is_none();
 
-        if let Err(e) = pv_cmd.import_pv(
+        match pv_cmd.import_pv(
             &r.pv_name,
+            ImportOver::Nothing,
             dbr_type,
             &sample_mode,
             r.element_count,
@@ -86,9 +77,16 @@ pub async fn import_config(
             r.policy_name.as_deref(),
             r.protocol,
         ) {
-            tracing::warn!(pv = r.pv_name, "Import failed: {e}");
-            errors.push(format!("{}: {e}", r.pv_name));
-            continue;
+            Ok(true) => {}
+            Ok(false) => {
+                errors.push(format!("{}: already being archived", r.pv_name));
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(pv = r.pv_name, "Import failed: {e}");
+                errors.push(format!("{}: {e}", r.pv_name));
+                continue;
+            }
         }
         if start && let Err(e) = archiver_cmd.resume_held_pv(&held, &r.pv_name).await {
             tracing::warn!(pv = r.pv_name, "Import could not start archiving: {e}");
