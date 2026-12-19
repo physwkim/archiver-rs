@@ -4,7 +4,7 @@
 //! This is metadata only — time-series data lives in PlainPB files.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -168,24 +168,6 @@ pub fn is_valid_pv_name(name: &str) -> bool {
             // could surprise downstream tools that re-parse the name.
             || matches!(c, '|' | '&' | ';' | '`' | '$' | '"' | '\'' | '*' | '?')
     })
-}
-
-/// A name with a row is no longer waiting to be archived; the request it
-/// ended, if one was kept.
-fn end_archive_request(conn: &Connection, pv: &str) -> anyhow::Result<Option<ArchiveRequest>> {
-    let request = conn
-        .query_row(
-            "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
-             FROM archive_requests WHERE pv_name = ?1",
-            params![pv],
-            row_to_archive_request,
-        )
-        .optional()?;
-    conn.execute(
-        "DELETE FROM archive_requests WHERE pv_name = ?1",
-        params![pv],
-    )?;
-    Ok(request)
 }
 
 /// Keep `pv`'s archive request, made at `requested_at`, unless one is
@@ -399,7 +381,12 @@ pub struct PvRecord {
 /// SQLite-backed PV metadata registry.
 pub struct PvRegistry {
     conn: Mutex<Connection>,
+    /// Told the name of each kept archive request a row for the name
+    /// ends, whoever wrote the row: the engine keeps the request too.
+    request_ended: RwLock<Option<RequestEnded>>,
 }
+
+type RequestEnded = Box<dyn Fn(&str) + Send + Sync>;
 
 /// The row [`PvRegistry::import_pv`] writes over: none, for a name no
 /// row has, or the one already under the name.
@@ -421,6 +408,7 @@ impl PvRegistry {
         let conn = Connection::open(path)?;
         let registry = Self {
             conn: Mutex::new(conn),
+            request_ended: RwLock::new(None),
         };
         registry.init_schema()?;
         Ok(registry)
@@ -431,6 +419,7 @@ impl PvRegistry {
         let conn = Connection::open_in_memory()?;
         let registry = Self {
             conn: Mutex::new(conn),
+            request_ended: RwLock::new(None),
         };
         registry.init_schema()?;
         Ok(registry)
@@ -620,7 +609,7 @@ impl PvRegistry {
                  protocol = excluded.protocol",
             params![pv_name, dbr_type as i32, mode_str, period, element_count, now, protocol.as_str()],
         )?;
-        end_archive_request(&conn, pv_name)
+        self.end_archive_request(&conn, pv_name)
     }
 
     /// Update PV status (active, paused, error).
@@ -1004,7 +993,7 @@ impl PvRegistry {
                 keep_status,
             ],
         )?;
-        end_archive_request(&conn, pv_name).map(|_| true)
+        self.end_archive_request(&conn, pv_name).map(|_| true)
     }
 
     /// Set or clear the archive_fields list for a PV.
@@ -1091,7 +1080,46 @@ impl PvRegistry {
              VALUES (?1, ?2, ?3, ?4, 'alias', ?5, ?6, ?6, ?7)",
             params![alias, dbr_type, mode, period, ec, now, target],
         )?;
-        end_archive_request(&conn, alias).map(drop)
+        self.end_archive_request(&conn, alias).map(drop)
+    }
+
+    /// Tell `ended` the name of each kept archive request a row for the
+    /// name ends from now on, in place of whatever was told before.
+    pub fn on_archive_request_ended(&self, ended: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .request_ended
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(ended));
+    }
+
+    /// A name with a row is no longer waiting to be archived; the request
+    /// it ended, if one was kept.
+    fn end_archive_request(
+        &self,
+        conn: &Connection,
+        pv: &str,
+    ) -> anyhow::Result<Option<ArchiveRequest>> {
+        let request = conn
+            .query_row(
+                "SELECT pv_name, sample_mode, sample_period, explicit, protocol, requested_at
+                 FROM archive_requests WHERE pv_name = ?1",
+                params![pv],
+                row_to_archive_request,
+            )
+            .optional()?;
+        conn.execute(
+            "DELETE FROM archive_requests WHERE pv_name = ?1",
+            params![pv],
+        )?;
+        if request.is_some()
+            && let Some(ended) = &*self
+                .request_ended
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+        {
+            ended(pv);
+        }
+        Ok(request)
     }
 
     /// Keep `pv`'s archive request until its PV connects; a request
@@ -1539,11 +1567,17 @@ mod tests {
         assert_eq!(reg.archive_requests().unwrap().len(), 1);
     }
 
-    /// Every way a name gets a row ends the request kept for it, so the
-    /// request cannot outlive a PV registered and removed meanwhile.
+    /// Every way a name gets a row ends the request kept for it, and says
+    /// so, so the request cannot outlive a PV registered and removed
+    /// meanwhile.
     #[test]
     fn a_row_for_the_name_ends_its_archive_request() {
         let reg = PvRegistry::in_memory().unwrap();
+        let told = std::sync::Arc::new(Mutex::new(Vec::new()));
+        reg.on_archive_request_ended({
+            let told = told.clone();
+            move |pv| told.lock().unwrap().push(pv.to_string())
+        });
         let request = |pv: &str| {
             reg.put_archive_request(
                 pv,
@@ -1585,6 +1619,12 @@ mod tests {
 
         request("REQ:Other");
         assert!(reg.has_archive_request("REQ:Other").unwrap());
+        reg.register_pv("REQ:Unrequested", ArchDbType::ScalarDouble, &monitor, 1)
+            .unwrap();
+        assert_eq!(
+            *told.lock().unwrap(),
+            ["REQ:Registered", "REQ:Imported", "REQ:Alias"]
+        );
     }
 
     /// An alias row always has the status every other-status query
@@ -2251,6 +2291,7 @@ mod tests {
 
         let reg = PvRegistry {
             conn: Mutex::new(conn),
+            request_ended: RwLock::new(None),
         };
         // Re-running init_schema should add the new columns without dropping data.
         reg.init_schema().unwrap();

@@ -1897,6 +1897,68 @@ async fn a_kept_request_ends_when_its_pv_was_registered_meanwhile() {
     server_task.abort();
 }
 
+/// A kept request whose name got a row elsewhere ends then, not when its
+/// PV next answers: a new request after that row is deleted is taken, and
+/// archives the PV once it is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_after_a_row_came_and_went_is_taken() {
+    const PV: &str = "SMOKE:CA:CAMEANDWENT";
+    common::loopback_env();
+    let server = CaServer::builder()
+        .port(0)
+        .build()
+        .await
+        .expect("CA server");
+    let port = server.udp_port();
+    let db = server.database().clone();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let registry = Arc::new(PvRegistry::in_memory().unwrap());
+    let monitor = RequestedSampling::Explicit(SampleMode::Monitor);
+    registry
+        .put_archive_request(PV, &monitor, Protocol::Ca.into())
+        .unwrap();
+    let (mgr, _rx) = common::manager(registry.clone(), loopback(port), None).await;
+    let mgr = Arc::new(mgr);
+    assert_eq!(mgr.resume_archive_requests().unwrap(), 1);
+
+    registry
+        .register_pv(PV, ArchDbType::ScalarDouble, &SampleMode::Monitor, 1)
+        .unwrap();
+    registry.set_status(PV, PvStatus::Paused).unwrap();
+    mgr.destroy_pv(PV).await.unwrap();
+    assert!(registry.get_pv(PV).unwrap().is_none());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while mgr.archive_requested(PV) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ended request still holds the name"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let again = mgr.archive_pv(PV, &monitor, Protocol::Ca).await.unwrap();
+    assert_eq!(again, Archived::Kept);
+
+    db.add_pv(PV, EpicsValue::Double(1.0))
+        .await
+        .expect("serve PV");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while registry.get_pv(PV).unwrap().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the new request did not archive its PV"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        registry.get_pv(PV).unwrap().unwrap().status,
+        PvStatus::Active
+    );
+    mgr.shutdown().await;
+    server_task.abort();
+}
+
 /// A request kept by an earlier run resumes, and archives its PV soon
 /// after an IOC serves it, not at a later retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

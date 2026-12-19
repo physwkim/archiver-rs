@@ -1525,11 +1525,24 @@ impl ChannelManager {
     ) -> (Self, mpsc::Receiver<PvSample>) {
         let (tx, rx) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
 
+        // A row written for a name ends its kept archive request, by
+        // whatever path the row came; the request held here ends with it.
+        let pending_archives: Arc<DashMap<String, Arc<PendingArchive>>> = Arc::new(DashMap::new());
+        let pending = Arc::downgrade(&pending_archives);
+        registry.on_archive_request_ended(move |pv| {
+            let request = pending
+                .upgrade()
+                .and_then(|p| p.get(pv).map(|r| r.value().clone()));
+            if let Some(request) = request {
+                request.abort();
+            }
+        });
+
         let mgr = Self {
             ca_client,
             pva_client,
             channels: DashMap::new(),
-            pending_archives: Arc::new(DashMap::new()),
+            pending_archives,
             op_locks: DashMap::new(),
             registry,
             sample_tx: tx,
